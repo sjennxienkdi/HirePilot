@@ -212,3 +212,52 @@ def test_full_end_to_end_real_jds_resumes_interview_and_feishu(client: TestClien
     co = client.post("/api/feishu/chatops/simulate", json={"text": "@HirePilot /统计"})
     assert co.status_code == 200
     assert "实时招聘漏斗播报" in co.json()["reply"]
+
+    # 7. Official lark-cli (@larksuite/cli) Suite Endpoints (Docs, Calendar Agenda, Schedule, IM)
+    cli_st = client.get("/api/feishu/cli/status")
+    assert cli_st.status_code == 200
+    assert "install_guide" in cli_st.json()
+
+    cli_doc = client.post(
+        "/api/feishu/cli/create-doc",
+        json={"candidate_id": top_cand["id"], "dry_run": True},
+    )
+    assert cli_doc.status_code == 200
+    doc_data = cli_doc.json()
+    assert doc_data["ok"] is True
+    assert "lark-cli docs +create" in doc_data["command"]
+    assert "--as user" in doc_data["command"]
+    assert "--dry-run" in doc_data["command"]
+    assert "Q10." in doc_data["markdown_preview"]
+
+    cli_ag = client.post(
+        "/api/feishu/cli/calendar-agenda",
+        json={"dry_run": True, "interviewer_name": "陈锋"},
+    )
+    assert cli_ag.status_code == 200
+    slots = cli_ag.json()["recommended_slots"]
+    assert len(slots) == 3
+    assert "lark-cli calendar +agenda" in cli_ag.json()["command"]
+
+    cli_sched = client.post(
+        "/api/feishu/cli/schedule-interview",
+        json={
+            "candidate_id": cands[1]["id"],
+            "slot_start": slots[0]["start"],
+            "slot_end": slots[0]["end"],
+            "interviewer_name": "陈锋",
+            "doc_url": doc_data["doc_url"],
+            "dry_run": False,
+        },
+    )
+    assert cli_sched.status_code == 200
+    assert cli_sched.json()["pipeline_status"] == "advance_interview"
+    assert "/open-apis/calendar/v4/calendars/primary/events" in cli_sched.json()["command"]
+
+    cli_im = client.post(
+        "/api/feishu/cli/send-im",
+        json={"candidate_id": top_cand["id"], "doc_url": doc_data["doc_url"], "dry_run": True},
+    )
+    assert cli_im.status_code == 200
+    assert "lark-cli im +messages-send" in cli_im.json()["command"]
+    assert "--as bot" in cli_im.json()["command"]

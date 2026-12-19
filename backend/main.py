@@ -49,6 +49,10 @@ from backend.models.schemas import (
     InterviewMessageRequest,
     InterviewStartRequest,
     JDCreateRequest,
+    LarkCLIAgendaRequest,
+    LarkCLIDocRequest,
+    LarkCLIIMRequest,
+    LarkCLIScheduleRequest,
     ParsedJD,
     ParsedResume,
     TTSRequest,
@@ -63,6 +67,13 @@ from backend.services.feishu import (
     handle_chatops_command,
     push_interactive_card,
     sync_candidate_to_bitable,
+)
+from backend.services.lark_cli import (
+    create_interview_guide_doc,
+    get_lark_cli_status,
+    query_interviewer_agenda,
+    schedule_interview_via_cli,
+    send_im_summary_via_cli,
 )
 from backend.services.sample_data import (
     SAMPLE_DIR,
@@ -1002,6 +1013,82 @@ def feishu_chatops_simulate(req: FeishuChatOpsRequest, db: Session = Depends(get
 def list_feishu_logs(db: Session = Depends(get_db)):
     logs = db.query(FeishuEventLog).order_by(FeishuEventLog.created_at.desc()).limit(50).all()
     return {"items": [_serialize_feishu_log(l) for l in logs]}
+
+
+# ---------- Official lark-cli (`@larksuite/cli`) Suite Endpoints ----------
+
+@app.get("/api/feishu/cli/status")
+def feishu_cli_status():
+    """Probe local `lark-cli` binary & OAuth authentication status."""
+    return get_lark_cli_status()
+
+
+@app.post("/api/feishu/cli/create-doc")
+def feishu_cli_create_doc(req: LarkCLIDocRequest, db: Session = Depends(get_db)):
+    """Create a Feishu Cloud Doc interview guide via `lark-cli docs +create --as user`."""
+    cand = db.query(Candidate).filter(Candidate.id == req.candidate_id).first()
+    if not cand:
+        raise HTTPException(status_code=404, detail="候选人不存在")
+    jd = db.query(JobDescription).filter(JobDescription.id == cand.jd_id).first()
+    if not jd:
+        raise HTTPException(status_code=404, detail="关联岗位 JD 不存在")
+    return create_interview_guide_doc(
+        db,
+        candidate=cand,
+        jd=jd,
+        dry_run=req.dry_run,
+        folder_token=req.folder_token,
+    )
+
+
+@app.post("/api/feishu/cli/calendar-agenda")
+def feishu_cli_calendar_agenda(req: LarkCLIAgendaRequest, db: Session = Depends(get_db)):
+    """Inspect interviewer Feishu Calendar & recommend conflict-free interview slots via `lark-cli calendar +agenda`."""
+    return query_interviewer_agenda(
+        db,
+        dry_run=req.dry_run,
+        interviewer_name=req.interviewer_name,
+    )
+
+
+@app.post("/api/feishu/cli/schedule-interview")
+def feishu_cli_schedule_interview(req: LarkCLIScheduleRequest, db: Session = Depends(get_db)):
+    """Schedule Feishu Calendar interview event (with VC meeting + Doc link) via `lark-cli api`."""
+    cand = db.query(Candidate).filter(Candidate.id == req.candidate_id).first()
+    if not cand:
+        raise HTTPException(status_code=404, detail="候选人不存在")
+    jd = db.query(JobDescription).filter(JobDescription.id == cand.jd_id).first()
+    if not jd:
+        raise HTTPException(status_code=404, detail="关联岗位 JD 不存在")
+    return schedule_interview_via_cli(
+        db,
+        candidate=cand,
+        jd=jd,
+        slot_start=req.slot_start,
+        slot_end=req.slot_end,
+        interviewer_name=req.interviewer_name,
+        doc_url=req.doc_url,
+        dry_run=req.dry_run,
+    )
+
+
+@app.post("/api/feishu/cli/send-im")
+def feishu_cli_send_im(req: LarkCLIIMRequest, db: Session = Depends(get_db)):
+    """Send structured hiring summary via `lark-cli im +messages-send --as bot`."""
+    cand = db.query(Candidate).filter(Candidate.id == req.candidate_id).first()
+    if not cand:
+        raise HTTPException(status_code=404, detail="候选人不存在")
+    jd = db.query(JobDescription).filter(JobDescription.id == cand.jd_id).first()
+    if not jd:
+        raise HTTPException(status_code=404, detail="关联岗位 JD 不存在")
+    return send_im_summary_via_cli(
+        db,
+        candidate=cand,
+        jd=jd,
+        chat_id=req.chat_id,
+        doc_url=req.doc_url,
+        dry_run=req.dry_run,
+    )
 
 
 # ============================================================

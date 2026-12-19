@@ -209,6 +209,100 @@ export const api = {
       body: JSON.stringify({ text, operator }),
     }),
 
+  // Official lark-cli (@larksuite/cli) Suite Endpoints
+  getLarkCliStatus: () =>
+    request<{
+      installed: boolean;
+      authenticated: boolean;
+      executable: string;
+      version: string;
+      auth_summary: string;
+      mode: string;
+      install_guide: { step: string; cmd: string }[];
+    }>('/api/feishu/cli/status'),
+
+  larkCliCreateDoc: (candidate_id: string, dry_run = true, folder_token = '') =>
+    request<{
+      ok: boolean;
+      mode: string;
+      dry_run: boolean;
+      executed_live: boolean;
+      command: string;
+      title: string;
+      doc_url: string;
+      doc_token: string;
+      markdown_preview: string;
+      cli_output: string;
+    }>('/api/feishu/cli/create-doc', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ candidate_id, dry_run, folder_token }),
+    }),
+
+  larkCliCalendarAgenda: (dry_run = true, interviewer_name = '技术面试官') =>
+    request<{
+      ok: boolean;
+      mode: string;
+      dry_run: boolean;
+      executed_live: boolean;
+      command: string;
+      interviewer_name: string;
+      busy_events: { title: string; start: string; end: string }[];
+      recommended_slots: { slot_id: string; label: string; start: string; end: string }[];
+      cli_output: string;
+    }>('/api/feishu/cli/calendar-agenda', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ dry_run, interviewer_name }),
+    }),
+
+  larkCliScheduleInterview: (payload: {
+    candidate_id: string;
+    slot_start: string;
+    slot_end: string;
+    interviewer_name?: string;
+    doc_url?: string;
+    dry_run?: boolean;
+  }) =>
+    request<{
+      ok: boolean;
+      mode: string;
+      dry_run: boolean;
+      executed_live: boolean;
+      command: string;
+      event_id: string;
+      summary: string;
+      slot_start: string;
+      slot_end: string;
+      pipeline_status: string;
+      pipeline_status_label: string;
+      cli_output: string;
+    }>('/api/feishu/cli/schedule-interview', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
+  larkCliSendIM: (payload: {
+    candidate_id: string;
+    chat_id?: string;
+    doc_url?: string;
+    dry_run?: boolean;
+  }) =>
+    request<{
+      ok: boolean;
+      mode: string;
+      dry_run: boolean;
+      executed_live: boolean;
+      command: string;
+      cli_output: string;
+      message_text: string;
+    }>('/api/feishu/cli/send-im', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
   // Settings & Prompts
   getSettings: () => request<any>('/api/settings'),
   updateSettings: (patch: Record<string, any>) =>

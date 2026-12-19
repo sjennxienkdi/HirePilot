@@ -267,6 +267,33 @@ class FeishuChatOpsRequest(BaseModel):
     operator: str = "招聘负责人(演示)"
 
 
+class LarkCLIDocRequest(BaseModel):
+    candidate_id: str
+    dry_run: bool = True
+    folder_token: str = ""
+
+
+class LarkCLIAgendaRequest(BaseModel):
+    dry_run: bool = True
+    interviewer_name: str = "技术面试官"
+
+
+class LarkCLIScheduleRequest(BaseModel):
+    candidate_id: str
+    slot_start: str
+    slot_end: str
+    interviewer_name: str = "技术面试官"
+    doc_url: str = ""
+    dry_run: bool = True
+
+
+class LarkCLIIMRequest(BaseModel):
+    candidate_id: str
+    chat_id: str = "oc_recruitment_demo_group"
+    doc_url: str = ""
+    dry_run: bool = True
+
+
 class VectorSearchRequest(BaseModel):
     query: str = Field(..., min_length=2, max_length=500)
     top_k: int = Field(default=5, ge=1, le=20)

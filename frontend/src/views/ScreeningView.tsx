@@ -68,6 +68,7 @@ export function ScreeningView({
   const [qDifficulty, setQDifficulty] = useState('全部');
   const [expandedQ, setExpandedQ] = useState<number | null>(1);
   const [pushingFeishu, setPushingFeishu] = useState(false);
+  const [creatingDoc, setCreatingDoc] = useState(false);
 
   const resumeInputRef = useRef<HTMLInputElement>(null);
   const jdFileInputRef = useRef<HTMLInputElement>(null);
@@ -222,6 +223,24 @@ export function ScreeningView({
       onToast(`已将「${cand.name}」同步至飞书多维表格`, 'success');
     } catch (err: any) {
       onToast(err.message, 'error');
+    }
+  };
+
+  const handleCreateFeishuDoc = async (cand: CandidateItem) => {
+    setCreatingDoc(true);
+    try {
+      const res = await api.larkCliCreateDoc(cand.id, true);
+      await onRefresh();
+      onToast(
+        res.executed_live
+          ? `已通过 lark-cli 创建真实飞书云文档题本：${res.doc_url}`
+          : `已通过 lark-cli 生成「${cand.name}」飞书云文档题本（Dry-Run 预览），可前往飞书协同中心查看与约面`,
+        'success',
+      );
+    } catch (err: any) {
+      onToast(err.message || '生成飞书云文档失败', 'error');
+    } finally {
+      setCreatingDoc(false);
     }
   };
 
@@ -460,6 +479,14 @@ export function ScreeningView({
                   >
                     <Table2 className="h-3.5 w-3.5" />
                     同步飞书多维表格
+                  </button>
+                  <button
+                    onClick={() => handleCreateFeishuDoc(activeCandidate)}
+                    disabled={creatingDoc}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-200 bg-emerald-50/70 px-3 py-2 text-xs font-semibold text-emerald-700 transition hover:bg-emerald-100 disabled:opacity-50"
+                  >
+                    {creatingDoc ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <FileText className="h-3.5 w-3.5" />}
+                    生成飞书云文档题本
                   </button>
                   <select
                     value={activeCandidate.pipeline_status}

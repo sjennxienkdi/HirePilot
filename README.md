@@ -36,12 +36,15 @@
 3. **多模态语音交互**：接入 **Edge Neural TTS** 为 4 位面试官匹配不同中式拟人音色（带本地音频缓存与浏览器 Web Speech API 无缝降级），配合动态声波头像及浏览器原生麦克风语音识别（STT）。
 4. **实时评估报告**：面试结束自动产出五维能力雷达图、岗位匹配复核、沟通能力专评、**附带对话轮次引用的亮点与潜在风险**，以及下一轮面试官定向考察建议。
 
-### 加分项：飞书（Lark）企业招聘深度融合
-1. **交互式审批卡片推送**：支持将简历初筛结果与 AI 面试评估报告按真实飞书 Card JSON 2.0 协议推送至招聘群，携带 `✅ 推进正式面试`、`🗂 放入人才库`、`❌ 暂不合适` 按钮。
-2. **双向回调实时改写状态**：实现标准 `POST /api/feishu/webhook/card`（完整支持 `url_verification` 握手与点击回调），点击按钮即刻更新本地 SQLite 招聘状态。
-3. **飞书多维表格（Bitable）同步**：封装飞书 Open API v3 `tenant_access_token` 与 `bitable/v1` 写入/更新接口。
-4. **群聊 ChatOps 机器人**：实现 `POST /api/feishu/webhook/event`，支持 `@HirePilot /统计`、`@HirePilot /高分候选人`、`@HirePilot /推进 <姓名>`、`@HirePilot /淘汰 <姓名>`。
-5. **交互式全真飞书沙盒**：未填写企业飞书密钥时，可在「飞书协同中心」实时渲染真实卡片效果并直接点击按钮触发真实回调接口，填入 `.env` 凭证即秒切企业生产环境。
+### 加分项：飞书（Lark）企业招聘深度融合（Open API + 官方 `lark-cli` 套件双轨）
+1. **官方 `lark-cli`（`@larksuite/cli`）办公套件闭环**（[lark_cli.py](backend/services/lark_cli.py)）：
+   - **一键生成飞书云文档面试题本**（`lark-cli docs +create --doc-format markdown --as user`）：将 5 维证据报告 + 12 道定制题与评分标准直接生成排版精美的飞书云文档，面试官边看题本边记录；
+   - **面试官日历忙闲扫描 & 智能约面**（`lark-cli calendar +agenda --as user` → `lark-cli api POST /open-apis/calendar/v4/calendars/primary/events`）：自动避让冲突推荐 60 分钟空档，一键预约带**飞书视频会议 + 云文档题本直链**的正式面试日程；
+   - **双身份隔离与安全闸门**：个人日程/文档走 `--as user`，群速报（`im +messages-send`）走 `--as bot`，全面支持 **`--dry-run` 安全预演闸门** 与无 shell 注入风险的 `argv` 执行；自动探测本机 `lark-cli auth status`，授权即跑真飞书、未授权自动降级全真预演沙盒。
+2. **交互式审批卡片推送**：支持将简历初筛结果与 AI 面试评估报告按真实飞书 Card JSON 2.0 协议推送至招聘群，携带 `✅ 推进正式面试`、`🗂 放入人才库`、`❌ 暂不合适` 按钮。
+3. **双向回调实时改写状态**：实现标准 `POST /api/feishu/webhook/card`（完整支持 `url_verification` 握手与点击回调），点击按钮即刻更新本地 SQLite 招聘状态。
+4. **飞书多维表格（Bitable）同步**：封装飞书 Open API v3 `tenant_access_token` 与 `bitable/v1` 写入/更新接口。
+5. **群聊 ChatOps 机器人**：实现 `POST /api/feishu/webhook/event`，支持 `@HirePilot /统计`、`@HirePilot /高分候选人`、`@HirePilot /推进 <姓名>`、`@HirePilot /淘汰 <姓名>`。
 
 ---
 
@@ -205,11 +208,15 @@ uv run python run.py
 1. **通过 `.env` 文件**（推荐用于部署）：将 `DEMO_MODE=false`，填入对应厂商的 `LLM_PROVIDER`、`LLM_BASE_URL`、`LLM_MODEL` 与 `LLM_API_KEY` 后重启 `python run.py`。
 2. **通过 Web UI「模型与 Prompt」设置页**：一键选择厂商预设、输入 API Key、关闭「免 Key 演示模式」并点击「测试模型连通性」，即时热切换生效。
 
-### 接入企业真实飞书（可选）
-在 `.env` 或「模型与 Prompt」设置页中填入：
-- `FEISHU_WEBHOOK_URL`（及可选 `FEISHU_WEBHOOK_SECRET`）：启用群机器人真实交互式卡片推送；
-- `FEISHU_APP_ID` / `FEISHU_APP_SECRET` / `FEISHU_BITABLE_APP_TOKEN` / `FEISHU_BITABLE_TABLE_ID`：启用飞书多维表格真实读写同步；
-- 在飞书开放平台配置卡片回调地址 `https://<your-domain>/api/feishu/webhook/card` 与事件订阅地址 `https://<your-domain>/api/feishu/webhook/event`。
+### 接入企业真实飞书（可选，推荐 `lark-cli` 极速接入）
+- **方式一（推荐 · 2 分钟跑通云文档/日历/群消息）**：
+  ```bash
+  npm install -g @larksuite/cli
+  lark-cli config init --new
+  lark-cli auth login --recommend
+  ```
+  完成后在 Web 端「飞书协同中心」点击「探测 CLI 与同步状态」，关闭 `--dry-run` 开关即可真实操作飞书云文档、日历和群消息。
+- **方式二（企业自建应用 Webhook & 多维表格直连）**：在 `.env` 或「模型与 Prompt」设置页填入 `FEISHU_WEBHOOK_URL`、`FEISHU_APP_ID` / `FEISHU_APP_SECRET` / `FEISHU_BITABLE_APP_TOKEN` / `FEISHU_BITABLE_TABLE_ID`，并在飞书开放平台配置卡片回调 `/api/feishu/webhook/card` 与事件订阅 `/api/feishu/webhook/event`。
 
 ---
 
