@@ -312,7 +312,7 @@ export function ScreeningView({
                 onChange={(e) => setAutoPushFeishu(e.target.checked)}
                 className="rounded border-slate-300 text-brand-600 focus:ring-brand-500"
               />
-              高分（≥68）自动推飞书
+              高分（≥6.8/10）自动推飞书
             </label>
             <input
               ref={resumeInputRef}
@@ -637,7 +637,7 @@ export function ScreeningView({
                             </div>
                             <div className="flex items-center gap-2">
                               <VerificationBadge status={dim.verification_status} />
-                              <span className="text-sm font-bold tabular-nums text-brand-600">{dim.score} 分</span>
+                              <span className="text-sm font-bold tabular-nums text-brand-600">{dim.score.toFixed(1)} / 10</span>
                             </div>
                           </div>
                           <p className="mt-2 text-xs leading-relaxed text-slate-600">{dim.reasoning}</p>

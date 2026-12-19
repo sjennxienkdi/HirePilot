@@ -48,11 +48,11 @@ def _sign_webhook(timestamp: str, secret: str) -> str:
 
 
 def _header_template_for_score(score: float) -> str:
-    if score >= 82:
+    if score >= 8.2:
         return "green"
-    if score >= 68:
+    if score >= 6.8:
         return "blue"
-    if score >= 55:
+    if score >= 5.5:
         return "orange"
     return "red"
 
@@ -84,7 +84,7 @@ def build_screening_card(
             "template": _header_template_for_score(score),
             "title": {
                 "tag": "plain_text",
-                "content": f"📋 简历初筛审批卡片 · {candidate.name}（{score:.1f}分）",
+                "content": f"📋 简历初筛审批卡片 · {candidate.name}（{score:.1f} / 10）",
             },
             "subtitle": {
                 "tag": "plain_text",
@@ -95,7 +95,7 @@ def build_screening_card(
             {
                 "tag": "div",
                 "fields": [
-                    {"is_short": True, "text": {"tag": "lark_md", "content": f"**AI 综合评分**\n**{score:.1f} / 100**"}},
+                    {"is_short": True, "text": {"tag": "lark_md", "content": f"**AI 匹配度评分**\n**{score:.1f} / 10**"}},
                     {"is_short": True, "text": {"tag": "lark_md", "content": f"**推进结论**\n{rec}"}},
                     {"is_short": True, "text": {"tag": "lark_md", "content": f"**原文证据核验率**\n{grounding_pct}% (Harness Audited)"}},
                     {"is_short": True, "text": {"tag": "lark_md", "content": f"**定制面试题库**\n已生成 {question_count} 道（含评分标准）"}},
@@ -164,7 +164,7 @@ def build_interview_report_card(
             "template": _header_template_for_score(score),
             "title": {
                 "tag": "plain_text",
-                "content": f"🎙️ AI 模拟面试评估报告 · {candidate.name}（{score:.1f}分）",
+                "content": f"🎙️ AI 模拟面试评估报告 · {candidate.name}（{score:.1f} / 10）",
             },
             "subtitle": {
                 "tag": "plain_text",
@@ -175,7 +175,7 @@ def build_interview_report_card(
             {
                 "tag": "div",
                 "fields": [
-                    {"is_short": True, "text": {"tag": "lark_md", "content": f"**面试综合分**\n**{score:.1f} / 100**"}},
+                    {"is_short": True, "text": {"tag": "lark_md", "content": f"**面试综合分**\n**{score:.1f} / 10**"}},
                     {"is_short": True, "text": {"tag": "lark_md", "content": f"**评审结论**\n{rec}"}},
                 ],
             },
@@ -300,13 +300,14 @@ def sync_candidate_to_bitable(
         "应聘岗位": jd.title,
         "工作年限": candidate.years_experience,
         "最高学历": candidate.education_level,
-        "简历匹配分": candidate.overall_score,
+        "简历匹配分(0-10)": round(candidate.overall_score, 1),
+        "简历匹配分展示": f"{candidate.overall_score:.1f} / 10",
         "证据核验率": f"{int(round(candidate.grounding_rate * 100))}%",
         "AI初筛建议": candidate.recommendation,
         "当前流程状态": PIPELINE_STATUS_LABELS.get(candidate.pipeline_status, candidate.pipeline_status),
         "核心命中技能": ", ".join(eval_data.get("matched_skills", [])[:8]),
         "核心风险提示": "；".join(r.get("category", "") for r in eval_data.get("red_flags", [])[:3]) or "无",
-        "AI模拟面试分": interview_score if interview_score is not None else "待面试",
+        "AI模拟面试分(0-10)": f"{interview_score:.1f} / 10" if interview_score is not None else "待面试",
         "联系方式": f"{candidate.phone} / {candidate.email}".strip(" /"),
     }
     payload = {"fields": fields}
@@ -440,7 +441,7 @@ def handle_chatops_command(db: Session, text: str, operator: str = "飞书用户
         avg = round(sum(c.overall_score for c in candidates) / max(1, total), 1)
         reply = (
             f"📊 **实时招聘漏斗播报**\n"
-            f"• 累计解析简历：**{total}** 份（平均匹配分 **{avg}**）\n"
+            f"• 累计解析简历：**{total}** 份（平均匹配分 **{avg:.1f} / 10**）\n"
             f"• 已推进/面试中/录用：**{adv}** 人\n"
             f"• 已开展 AI 模拟面试：**{len(sessions)}** 场\n"
             f"• 状态分布："
@@ -456,7 +457,7 @@ def handle_chatops_command(db: Session, text: str, operator: str = "飞书用户
             reply = "当前人才库暂无候选人，请先在场景一上传 JD 与简历或加载演示包。"
         else:
             lines = [
-                f"{i}. **{c.name}** — **{c.overall_score:.1f}分** | {c.recommendation} | 状态：{PIPELINE_STATUS_LABELS.get(c.pipeline_status, c.pipeline_status)}"
+                f"{i}. **{c.name}** — **{c.overall_score:.1f} / 10** | {c.recommendation} | 状态：{PIPELINE_STATUS_LABELS.get(c.pipeline_status, c.pipeline_status)}"
                 for i, c in enumerate(top, start=1)
             ]
             reply = "🏆 **Top 高匹配候选人榜单**\n" + "\n".join(lines)
@@ -468,7 +469,7 @@ def handle_chatops_command(db: Session, text: str, operator: str = "飞书用户
         else:
             matched.pipeline_status = "advance_interview"
             db.commit()
-            reply = f"✅ 操作成功！已由 {operator} 将候选人 **{matched.name}**（{matched.overall_score:.1f}分）推进至「已推进正式面试」，并可同步至飞书多维表格。"
+            reply = f"✅ 操作成功！已由 {operator} 将候选人 **{matched.name}**（{matched.overall_score:.1f} / 10）推进至「已推进正式面试」，并可同步至飞书多维表格。"
     elif cmd.startswith(("/淘汰", "淘汰")):
         target = cmd.replace("/淘汰", "").replace("淘汰", "").strip()
         matched = next((c for c in candidates if target and target in c.name), None)

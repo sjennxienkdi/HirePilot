@@ -349,7 +349,7 @@ export function InterviewView({
                             : 'bg-violet-50 text-violet-700'
                         }`}
                       >
-                        {s.status === 'completed' ? `${s.overall_score}分` : `第${s.current_turn}/${s.max_turns}轮`}
+                        {s.status === 'completed' ? `${s.overall_score.toFixed(1)}/10` : `第${s.current_turn}/${s.max_turns}轮`}
                       </span>
                     </div>
                     <p className="mt-1 truncate text-[11px] text-slate-500">{s.persona_name}</p>
@@ -411,7 +411,7 @@ export function InterviewView({
                       const jd = jds.find((j) => j.id === c.jd_id);
                       return (
                         <option key={c.id} value={c.id}>
-                          {c.name}（初筛 {c.overall_score}分 · {c.recommendation}） — 岗位：{jd?.title || c.jd_id}
+                          {c.name}（初筛 {c.overall_score.toFixed(1)}/10 · {c.recommendation}） — 岗位：{jd?.title || c.jd_id}
                         </option>
                       );
                     })}
@@ -843,7 +843,7 @@ export function InterviewView({
                                   证据：{d.turn_reference}
                                 </span>
                               )}
-                              <span className="font-bold tabular-nums text-emerald-700">{d.score} 分</span>
+                              <span className="font-bold tabular-nums text-emerald-700">{d.score.toFixed(1)} / 10</span>
                             </div>
                           </div>
                           <p className="mt-1 text-slate-600">{d.comment}</p>

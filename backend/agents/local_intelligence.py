@@ -604,7 +604,8 @@ def demo_match_and_score(
         DimensionScore(
             dimension="核心技能匹配",
             weight=0.30,
-            score=skill_score,
+            score=round(skill_score / 10.0, 1),
+            score_100=skill_score,
             reasoning=(
                 f"命中岗位关键技能 {len(matched_must)}/{len(jd.must_have_skills)} 项"
                 f"（命中：{'、'.join(matched_must[:7]) or '较少'}）；"
@@ -615,7 +616,8 @@ def demo_match_and_score(
         DimensionScore(
             dimension="项目深度与含金量",
             weight=0.25,
-            score=project_score,
+            score=round(project_score / 10.0, 1),
+            score_100=project_score,
             reasoning=(
                 f"提取 {len(resume.projects)} 段核心项目（含 {len(quant_matches)} 处量化指标），"
                 + (track_note or ("具备完整的 0-1 工程落地与业务提效量化闭环。" if has_quant else "量化成果偏少，面试需重点核验深度。"))
@@ -625,7 +627,8 @@ def demo_match_and_score(
         DimensionScore(
             dimension="工作经验契合度",
             weight=0.20,
-            score=exp_score,
+            score=round(exp_score / 10.0, 1),
+            score_100=exp_score,
             reasoning=(
                 f"具备约 {resume.years_experience:g} 年相关经验（岗位要求 {jd.min_years:g} 年+），"
                 f"定位「{resume.current_title}」，"
@@ -636,7 +639,8 @@ def demo_match_and_score(
         DimensionScore(
             dimension="教育与基础素质",
             weight=0.10,
-            score=edu_base,
+            score=round(edu_base / 10.0, 1),
+            score_100=edu_base,
             reasoning=(
                 f"最高学历为{resume.education_level}"
                 + (f"（{resume.education[0].school} · {resume.education[0].major}）" if resume.education else "")
@@ -647,7 +651,8 @@ def demo_match_and_score(
         DimensionScore(
             dimension="加分项与成长潜力",
             weight=0.15,
-            score=bonus_score,
+            score=round(bonus_score / 10.0, 1),
+            score_100=bonus_score,
             reasoning=(
                 f"命中加分项 {'、'.join(matched_nice[:5]) if matched_nice else '前沿 AI 工程栈'}，"
                 + ("具备评测闭环、多模型推理加速或企业生态集成等稀缺加分亮点。" if bonus_hits >= 4 else "在前沿 Agent Runtime 与跨领域产品化方面有持续提升空间。")
@@ -1181,17 +1186,23 @@ def demo_generate_report(
     )
 
     completeness_factor = 1.0 if turn_count >= 3 else (0.92 if turn_count >= 1 else 0.78)
-    overall = round(
+    overall_100 = round(
         (fit_score * 0.25 + tech_score * 0.25 + comm_score * 0.20 + problem_score * 0.15 + biz_score * 0.15)
         * completeness_factor,
         1,
     )
+    overall = round(overall_100 / 10.0, 1)
+    fit_10 = round(fit_score / 10.0, 1)
+    tech_10 = round(tech_score / 10.0, 1)
+    comm_10 = round(comm_score / 10.0, 1)
+    problem_10 = round(problem_score / 10.0, 1)
+    biz_10 = round(biz_score / 10.0, 1)
 
-    if overall >= 83:
+    if overall >= 8.3:
         rec = "强烈推荐进入终面"
-    elif overall >= 72:
+    elif overall >= 7.2:
         rec = "推荐推进下一轮"
-    elif overall >= 60:
+    elif overall >= 6.0:
         rec = "建议加面复核"
     else:
         rec = "暂不推荐"
@@ -1199,37 +1210,37 @@ def demo_generate_report(
     dims = [
         InterviewCompetencyDimension(
             dimension="岗位核心匹配度",
-            score=fit_score,
+            score=fit_10,
             comment=f"结合 {turn_count} 轮实战问答，候选人在「{jd.title}」核心技能与工程落地路径上展现出"
-            + ("较高契合度。" if fit_score >= 75 else "基础匹配度，部分高阶场景需进一步验证。"),
+            + ("较高契合度。" if fit_10 >= 7.5 else "基础匹配度，部分高阶场景需进一步验证。"),
             turn_reference="第 1 轮" if turn_count >= 1 else "综合简历",
         ),
         InterviewCompetencyDimension(
             dimension="专业与技术深度",
-            score=tech_score,
+            score=tech_10,
             comment=f"回答共涉及 {skill_hits} 项专业技术要点及 {quant_hits} 处量化数据，"
-            + ("能讲清底层机制与容错权衡。" if tech_score >= 75 else "偏方案概述，源码级与极端故障推演深度有待加强。"),
+            + ("能讲清底层机制与容错权衡。" if tech_10 >= 7.5 else "偏方案概述，源码级与极端故障推演深度有待加强。"),
             turn_reference=f"第 {min(2, max(1, turn_count))} 轮",
         ),
         InterviewCompetencyDimension(
             dimension="沟通与结构化表达",
-            score=comm_score,
+            score=comm_10,
             comment=f"整体表达清晰度均分 {avg_clarity:.1f}/10，"
             + ("逻辑分层清晰、重点前置，能迅速抓住追问意图。" if avg_clarity >= 7.5 else "表达自然但偶有偏散，建议更严格采用结论先行的 STAR 结构。"),
             turn_reference=f"全流程 {turn_count} 轮",
         ),
         InterviewCompetencyDimension(
             dimension="问题解决与追问抗压",
-            score=problem_score,
+            score=problem_10,
             comment="面对动态追问与边界压测时"
-            + ("保持冷静并能给出务实的降级/自愈思路。" if problem_score >= 74 else "部分追问略显被动，需在真实故障演练中进一步考察。"),
+            + ("保持冷静并能给出务实的降级/自愈思路。" if problem_10 >= 7.4 else "部分追问略显被动，需在真实故障演练中进一步考察。"),
             turn_reference=f"第 {min(3, max(1, turn_count))} 轮",
         ),
         InterviewCompetencyDimension(
             dimension="业务思维与协作潜力",
-            score=biz_score,
+            score=biz_10,
             comment="对 AI 应用如何服务真实业务提效、融入日常工作流"
-            + ("具备清晰的 ROI 与闭环意识。" if biz_score >= 76 else "偏技术交付视角，入职后需加强与业务团队的需求共创。"),
+            + ("具备清晰的 ROI 与闭环意识。" if biz_10 >= 7.6 else "偏技术交付视角，入职后需加强与业务团队的需求共创。"),
             turn_reference=f"第 {max(1, turn_count)} 轮",
         ),
     ]
@@ -1260,17 +1271,17 @@ def demo_generate_report(
         hiring_recommendation=rec,  # type: ignore[arg-type]
         executive_summary=(
             f"本次由「{persona.name}」主持，共完成 {turn_count} 轮互动（含动态追问与边界核验）。"
-            f"候选人「{resume.name}」综合得分 {overall} 分，结论为「{rec}」。"
-            f"其在沟通结构化（{comm_score}分）与岗位核心匹配（{fit_score}分）表现突出，建议结合下方风险点进入下一轮定向复核。"
+            f"候选人「{resume.name}」综合得分 {overall:.1f} / 10，结论为「{rec}」。"
+            f"其在沟通结构化（{comm_10:.1f}/10）与岗位核心匹配（{fit_10:.1f}/10）表现突出，建议结合下方风险点进入下一轮定向复核。"
         ),
         dimensions=dims,
         communication_assessment=(
-            f"候选人沟通表达评分为 {comm_score} 分（清晰度均值 {avg_clarity:.1f}/10，STAR 完整度均值 {avg_star:.1f}/10）。"
+            f"候选人沟通表达评分为 {comm_10:.1f} / 10（清晰度均值 {avg_clarity:.1f}/10，STAR 完整度均值 {avg_star:.1f}/10）。"
             "能够及时响应面试官的连续追问，无明显回避或防御情绪，具备良好的跨团队沟通基础。"
         ),
         job_fit_assessment=(
-            f"结合简历初筛与本轮实测，候选人对「{jd.title}」核心职责理解到位（岗位匹配度 {fit_score} 分），"
-            + ("具备快速上手交付企业级 AI 应用的能力。" if overall >= 72 else "尚需在工程深度与业务匹配度上进一步评估。")
+            f"结合简历初筛与本轮实测，候选人对「{jd.title}」核心职责理解到位（岗位匹配度 {fit_10:.1f} / 10），"
+            + ("具备快速上手交付企业级 AI 应用的能力。" if overall >= 7.2 else "尚需在工程深度与业务匹配度上进一步评估。")
         ),
         highlights=highlights,
         potential_risks=risks,

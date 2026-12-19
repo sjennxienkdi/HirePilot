@@ -24,11 +24,21 @@ class Base(DeclarativeBase):
 
 
 def init_db() -> None:
-    """Initialize all database tables."""
+    """Initialize all database tables and apply safe incremental SQLite column migrations."""
     # Import ORM models so SQLAlchemy metadata registers all tables
+    from sqlalchemy import text
     from backend.models import orm  # noqa: F401
 
     Base.metadata.create_all(bind=engine)
+
+    # Safe incremental migration for existing SQLite files
+    if settings.database_url.startswith("sqlite"):
+        with engine.begin() as conn:
+            cols = {row[1] for row in conn.execute(text("PRAGMA table_info(feishu_event_logs)")).fetchall()}
+            if "idempotency_key" not in cols:
+                conn.execute(text("ALTER TABLE feishu_event_logs ADD COLUMN idempotency_key VARCHAR(128) DEFAULT ''"))
+            if "external_id" not in cols:
+                conn.execute(text("ALTER TABLE feishu_event_logs ADD COLUMN external_id VARCHAR(128) DEFAULT ''"))
 
 
 def get_db() -> Generator[Session, None, None]:

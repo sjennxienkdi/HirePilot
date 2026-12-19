@@ -19,7 +19,7 @@ from typing import Any
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, PlainTextResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy.orm import Session
 
@@ -39,6 +39,11 @@ from backend.core.config import (
 )
 from backend.core.database import get_db, init_db
 from backend.core.document_parser import DocumentParseError, extract_document
+from backend.core.security import (
+    enforce_live_cli_write_policy,
+    require_api_auth,
+    verify_feishu_callback_origin,
+)
 from backend.core.vector_store import vector_store
 from backend.harness.llm_gateway import llm_gateway
 from backend.models.orm import Candidate, FeishuEventLog, InterviewSession, JobDescription
@@ -46,6 +51,7 @@ from backend.models.schemas import (
     CandidateStatusUpdate,
     FeishuChatOpsRequest,
     FeishuPushRequest,
+    FeishuSandboxActionRequest,
     InterviewMessageRequest,
     InterviewStartRequest,
     JDCreateRequest,
@@ -147,6 +153,7 @@ def _serialize_candidate(c: Candidate, include_raw: bool = False) -> dict[str, A
         "questions": json.loads(c.questions_json or "[]"),
         "harness_trace": json.loads(c.harness_trace_json or "[]"),
         "overall_score": c.overall_score,
+        "score_scale": "0-10",
         "semantic_similarity": c.semantic_similarity,
         "grounding_rate": c.grounding_rate,
         "recommendation": c.recommendation,
@@ -177,6 +184,7 @@ def _serialize_session(s: InterviewSession) -> dict[str, Any]:
         "report": json.loads(s.report_json or "{}") if s.report_json and s.report_json != "{}" else None,
         "harness_trace": json.loads(s.harness_trace_json or "[]"),
         "overall_score": s.overall_score,
+        "score_scale": "0-10",
         "recommendation": s.recommendation,
         "created_at": s.created_at.isoformat() if s.created_at else "",
         "completed_at": s.completed_at.isoformat() if s.completed_at else None,
@@ -191,6 +199,8 @@ def _serialize_feishu_log(log: FeishuEventLog) -> dict[str, Any]:
         "mode": log.mode,
         "candidate_id": log.candidate_id,
         "session_id": log.session_id,
+        "idempotency_key": log.idempotency_key,
+        "external_id": log.external_id,
         "title": log.title,
         "status": log.status,
         "payload": json.loads(log.payload_json or "{}"),
@@ -337,15 +347,19 @@ def health_check():
     return {
         "status": "ok",
         "app": "HirePilot AI",
+        "score_scale": "0-10",
         "demo_mode": not settings.is_llm_configured,
         "llm_model": settings.llm_model if settings.is_llm_configured else "Demo 智能分析引擎",
         "vector_store": vector_store.stats(),
+        "api_auth_enabled": settings.is_api_auth_enabled,
+        "enable_live_feishu_cli_writes": settings.enable_live_feishu_cli_writes,
+        "feishu_verification_configured": settings.is_feishu_verification_configured,
         "feishu_webhook_live": settings.is_feishu_webhook_configured,
         "feishu_bitable_live": settings.is_feishu_bitable_configured,
     }
 
 
-@app.get("/api/dashboard")
+@app.get("/api/dashboard", dependencies=[Depends(require_api_auth)])
 def get_dashboard(db: Session = Depends(get_db)):
     jds = db.query(JobDescription).order_by(JobDescription.created_at.desc()).all()
     candidates = db.query(Candidate).order_by(Candidate.overall_score.desc()).all()
@@ -355,7 +369,7 @@ def get_dashboard(db: Session = Depends(get_db)):
     total = len(candidates)
     avg_score = round(sum(c.overall_score for c in candidates) / max(1, total), 1)
     avg_grounding = round(sum(c.grounding_rate for c in candidates) / max(1, total) * 100, 1) if total else 0.0
-    recommended = sum(1 for c in candidates if c.overall_score >= 68)
+    recommended = sum(1 for c in candidates if c.overall_score >= 6.8)
     advanced = sum(1 for c in candidates if c.pipeline_status in ("advance_interview", "interviewing", "offer"))
 
     status_counts = {k: 0 for k in PIPELINE_STATUS_LABELS}
@@ -371,6 +385,7 @@ def get_dashboard(db: Session = Depends(get_db)):
             "total_interviews": len(sessions),
             "completed_interviews": sum(1 for s in sessions if s.status == "completed"),
             "avg_match_score": avg_score,
+            "score_scale": "0-10",
             "avg_grounding_rate": avg_grounding,
             "feishu_events_count": db.query(FeishuEventLog).count(),
         },
@@ -386,7 +401,7 @@ def get_dashboard(db: Session = Depends(get_db)):
     }
 
 
-@app.post("/api/vector/search")
+@app.post("/api/vector/search", dependencies=[Depends(require_api_auth)])
 def vector_search(req: VectorSearchRequest):
     results = vector_store.search_candidates(req.query, top_k=req.top_k, jd_id=req.jd_id)
     return {"query": req.query, "backend": vector_store.backend_name, "results": results}
@@ -396,7 +411,7 @@ def vector_search(req: VectorSearchRequest):
 # 2. Job Description (JD) Endpoints
 # ============================================================
 
-@app.get("/api/jds")
+@app.get("/api/jds", dependencies=[Depends(require_api_auth)])
 def list_jds(db: Session = Depends(get_db)):
     jds = db.query(JobDescription).order_by(JobDescription.created_at.desc()).all()
     items = []
@@ -406,7 +421,7 @@ def list_jds(db: Session = Depends(get_db)):
     return {"items": items}
 
 
-@app.post("/api/jds")
+@app.post("/api/jds", dependencies=[Depends(require_api_auth)])
 def create_jd(req: JDCreateRequest, db: Session = Depends(get_db)):
     parsed, trace = parse_job_description(req.raw_text, req.title, req.department)
     jd = JobDescription(
@@ -422,7 +437,7 @@ def create_jd(req: JDCreateRequest, db: Session = Depends(get_db)):
     return {"jd": _serialize_jd(jd, 0), "trace": trace.model_dump()}
 
 
-@app.post("/api/jds/upload")
+@app.post("/api/jds/upload", dependencies=[Depends(require_api_auth)])
 async def upload_jd_file(
     file: UploadFile = File(...),
     department: str = Form("AI 效能工程部"),
@@ -452,7 +467,7 @@ async def upload_jd_file(
 # 3. Scenario 1: Batch Resume Screening & Question Engine
 # ============================================================
 
-@app.post("/api/screening/upload")
+@app.post("/api/screening/upload", dependencies=[Depends(require_api_auth)])
 async def upload_and_screen_resumes(
     jd_id: str = Form(...),
     files: list[UploadFile] = File(...),
@@ -484,14 +499,14 @@ async def upload_and_screen_resumes(
 
     results: list[dict[str, Any]] = []
     for cand in cands:
-        if auto_push_feishu and cand.overall_score >= 68:
+        if auto_push_feishu and cand.overall_score >= 6.8:
             eval_data = json.loads(cand.evaluation_json or "{}")
             q_list = json.loads(cand.questions_json or "[]")
             card = build_screening_card(cand, jd, eval_data, len(q_list))
             push_interactive_card(
                 db,
                 event_type="screening_card",
-                title=f"自动初筛推送 · {cand.name}（{cand.overall_score:.1f}分）",
+                title=f"自动初筛推送 · {cand.name}（{cand.overall_score:.1f} / 10）",
                 candidate_id=cand.id,
                 payload=card,
             )
@@ -508,7 +523,7 @@ async def upload_and_screen_resumes(
     }
 
 
-@app.get("/api/candidates")
+@app.get("/api/candidates", dependencies=[Depends(require_api_auth)])
 def list_candidates(jd_id: str | None = None, db: Session = Depends(get_db)):
     q = db.query(Candidate)
     if jd_id:
@@ -517,7 +532,7 @@ def list_candidates(jd_id: str | None = None, db: Session = Depends(get_db)):
     return {"items": [_serialize_candidate(c) for c in rows]}
 
 
-@app.get("/api/candidates/{candidate_id}")
+@app.get("/api/candidates/{candidate_id}", dependencies=[Depends(require_api_auth)])
 def get_candidate_detail(candidate_id: str, db: Session = Depends(get_db)):
     cand = db.query(Candidate).filter(Candidate.id == candidate_id).first()
     if not cand:
@@ -529,7 +544,7 @@ def get_candidate_detail(candidate_id: str, db: Session = Depends(get_db)):
     }
 
 
-@app.patch("/api/candidates/{candidate_id}/status")
+@app.patch("/api/candidates/{candidate_id}/status", dependencies=[Depends(require_api_auth)])
 def update_candidate_status(
     candidate_id: str,
     req: CandidateStatusUpdate,
@@ -544,7 +559,7 @@ def update_candidate_status(
     return {"candidate": _serialize_candidate(cand)}
 
 
-@app.delete("/api/candidates/{candidate_id}")
+@app.delete("/api/candidates/{candidate_id}", dependencies=[Depends(require_api_auth)])
 def delete_candidate(candidate_id: str, db: Session = Depends(get_db)):
     cand = db.query(Candidate).filter(Candidate.id == candidate_id).first()
     if not cand:
@@ -554,7 +569,7 @@ def delete_candidate(candidate_id: str, db: Session = Depends(get_db)):
     return {"ok": True, "deleted_id": candidate_id}
 
 
-@app.get("/api/candidates/{candidate_id}/questions/export")
+@app.get("/api/candidates/{candidate_id}/questions/export", dependencies=[Depends(require_api_auth)])
 def export_questions_markdown(candidate_id: str, db: Session = Depends(get_db)):
     cand = db.query(Candidate).filter(Candidate.id == candidate_id).first()
     if not cand:
@@ -563,7 +578,7 @@ def export_questions_markdown(candidate_id: str, db: Session = Depends(get_db)):
     questions = json.loads(cand.questions_json or "[]")
     lines = [
         f"# 定制面试题库：{cand.name}（应聘：{jd.title if jd else ''}）",
-        f"- AI 匹配综合分：**{cand.overall_score:.1f} / 100** | 建议：{cand.recommendation}",
+        f"- AI 匹配度评分：**{cand.overall_score:.1f} / 10** | 建议：{cand.recommendation}",
         f"- 题目总数：**{len(questions)} 道**",
         "",
     ]
@@ -586,12 +601,12 @@ def export_questions_markdown(candidate_id: str, db: Session = Depends(get_db)):
 # 4. Scenario 2: AI Mock Interviewer Agent + Neural Voice TTS
 # ============================================================
 
-@app.get("/api/interview/personas")
+@app.get("/api/interview/personas", dependencies=[Depends(require_api_auth)])
 def get_interview_personas():
     return {"personas": list_personas_public()}
 
 
-@app.post("/api/interview/sessions")
+@app.post("/api/interview/sessions", dependencies=[Depends(require_api_auth)])
 def start_interview(req: InterviewStartRequest, db: Session = Depends(get_db)):
     jd = db.query(JobDescription).filter(JobDescription.id == req.jd_id).first()
     cand = db.query(Candidate).filter(Candidate.id == req.candidate_id).first()
@@ -644,7 +659,7 @@ def start_interview(req: InterviewStartRequest, db: Session = Depends(get_db)):
     return {"session": _serialize_session(session)}
 
 
-@app.post("/api/interview/sessions/quick-upload")
+@app.post("/api/interview/sessions/quick-upload", dependencies=[Depends(require_api_auth)])
 async def quick_upload_and_start_interview(
     jd_text: str = Form(""),
     jd_file: UploadFile | None = File(None),
@@ -693,13 +708,13 @@ async def quick_upload_and_start_interview(
     return start_interview(req, db)
 
 
-@app.get("/api/interview/sessions")
+@app.get("/api/interview/sessions", dependencies=[Depends(require_api_auth)])
 def list_interview_sessions(db: Session = Depends(get_db)):
     rows = db.query(InterviewSession).order_by(InterviewSession.created_at.desc()).all()
     return {"items": [_serialize_session(s) for s in rows]}
 
 
-@app.get("/api/interview/sessions/{session_id}")
+@app.get("/api/interview/sessions/{session_id}", dependencies=[Depends(require_api_auth)])
 def get_interview_session(session_id: str, db: Session = Depends(get_db)):
     session = db.query(InterviewSession).filter(InterviewSession.id == session_id).first()
     if not session:
@@ -707,7 +722,7 @@ def get_interview_session(session_id: str, db: Session = Depends(get_db)):
     return {"session": _serialize_session(session)}
 
 
-@app.post("/api/interview/sessions/{session_id}/message")
+@app.post("/api/interview/sessions/{session_id}/message", dependencies=[Depends(require_api_auth)])
 def send_interview_message(
     session_id: str,
     req: InterviewMessageRequest,
@@ -803,7 +818,7 @@ def send_interview_message(
     return {"session": _serialize_session(session), "latest_analysis": analysis}
 
 
-@app.post("/api/interview/sessions/{session_id}/end")
+@app.post("/api/interview/sessions/{session_id}/end", dependencies=[Depends(require_api_auth)])
 def end_interview_and_generate_report(session_id: str, db: Session = Depends(get_db)):
     """Manually end an active interview early and immediately compile the evaluation report."""
     session = db.query(InterviewSession).filter(InterviewSession.id == session_id).first()
@@ -841,7 +856,7 @@ def end_interview_and_generate_report(session_id: str, db: Session = Depends(get
     return {"session": _serialize_session(session)}
 
 
-@app.post("/api/tts/synthesize")
+@app.post("/api/tts/synthesize", dependencies=[Depends(require_api_auth)])
 async def tts_synthesize(req: TTSRequest):
     mp3_path = await synthesize_speech_mp3(req.text, req.persona_id)
     if mp3_path is None or not mp3_path.exists():
@@ -854,7 +869,7 @@ async def tts_synthesize(req: TTSRequest):
 # 5. Bonus: Feishu (Lark) Deep Enterprise Integration
 # ============================================================
 
-@app.get("/api/feishu/status")
+@app.get("/api/feishu/status", dependencies=[Depends(require_api_auth)])
 def feishu_status(db: Session = Depends(get_db)):
     logs = db.query(FeishuEventLog).order_by(FeishuEventLog.created_at.desc()).limit(30).all()
     candidates = db.query(Candidate).order_by(Candidate.overall_score.desc()).all()
@@ -870,6 +885,7 @@ def feishu_status(db: Session = Depends(get_db)):
                 "name": c.name,
                 "job_title": jds_map.get(c.jd_id, ""),
                 "overall_score": c.overall_score,
+                "score_scale": "0-10",
                 "grounding_rate": int(round(c.grounding_rate * 100)),
                 "recommendation": c.recommendation,
                 "pipeline_status": c.pipeline_status,
@@ -882,13 +898,15 @@ def feishu_status(db: Session = Depends(get_db)):
     return {
         "webhook_live": settings.is_feishu_webhook_configured,
         "bitable_live": settings.is_feishu_bitable_configured,
+        "verification_configured": settings.is_feishu_verification_configured,
+        "allow_live_cli_writes": settings.enable_live_feishu_cli_writes,
         "mode": "live" if (settings.is_feishu_webhook_configured or settings.is_feishu_bitable_configured) else "interactive_sandbox",
         "bitable_rows": bitable_rows,
         "logs": [_serialize_feishu_log(l) for l in logs],
     }
 
 
-@app.post("/api/feishu/push-screening")
+@app.post("/api/feishu/push-screening", dependencies=[Depends(require_api_auth)])
 def feishu_push_screening(req: FeishuPushRequest, db: Session = Depends(get_db)):
     cand = db.query(Candidate).filter(Candidate.id == req.candidate_id).first()
     if not cand:
@@ -904,7 +922,7 @@ def feishu_push_screening(req: FeishuPushRequest, db: Session = Depends(get_db))
     card_log = push_interactive_card(
         db,
         event_type="screening_card",
-        title=f"简历初筛审批卡片 · {cand.name}（{cand.overall_score:.1f}分）",
+        title=f"简历初筛审批卡片 · {cand.name}（{cand.overall_score:.1f} / 10）",
         candidate_id=cand.id,
         payload=card_payload,
     )
@@ -918,7 +936,7 @@ def feishu_push_screening(req: FeishuPushRequest, db: Session = Depends(get_db))
     }
 
 
-@app.post("/api/feishu/push-interview")
+@app.post("/api/feishu/push-interview", dependencies=[Depends(require_api_auth)])
 def feishu_push_interview(req: FeishuPushRequest, db: Session = Depends(get_db)):
     if not req.session_id:
         raise HTTPException(status_code=400, detail="请提供 session_id")
@@ -938,7 +956,7 @@ def feishu_push_interview(req: FeishuPushRequest, db: Session = Depends(get_db))
     card_log = push_interactive_card(
         db,
         event_type="interview_card",
-        title=f"AI 面试评估报告卡片 · {cand.name}（{session.overall_score:.1f}分）",
+        title=f"AI 面试评估报告卡片 · {cand.name}（{session.overall_score:.1f} / 10）",
         candidate_id=cand.id,
         session_id=session.id,
         payload=card_payload,
@@ -956,7 +974,7 @@ def feishu_push_interview(req: FeishuPushRequest, db: Session = Depends(get_db))
     }
 
 
-@app.post("/api/feishu/sync-bitable")
+@app.post("/api/feishu/sync-bitable", dependencies=[Depends(require_api_auth)])
 def feishu_sync_bitable(req: FeishuPushRequest, db: Session = Depends(get_db)):
     cand = db.query(Candidate).filter(Candidate.id == req.candidate_id).first()
     if not cand:
@@ -979,17 +997,31 @@ def feishu_sync_bitable(req: FeishuPushRequest, db: Session = Depends(get_db)):
     return {"ok": True, "log": _serialize_feishu_log(log)}
 
 
+@app.post("/api/feishu/sandbox/card-action", dependencies=[Depends(require_api_auth)])
+def feishu_sandbox_card_action(req: FeishuSandboxActionRequest, db: Session = Depends(get_db)):
+    """Authenticated UI sandbox endpoint for simulating interactive approval card button clicks."""
+    return handle_card_callback(
+        db,
+        {
+            "operator": req.operator,
+            "action": {"value": {"action": req.action, "candidate_id": req.candidate_id}},
+        },
+    )
+
+
 @app.post("/api/feishu/webhook/card")
 async def feishu_card_webhook(request: Request, db: Session = Depends(get_db)):
-    """Official Feishu Interactive Card Callback endpoint (also callable from UI Simulator)."""
+    """Official Feishu Interactive Card Callback endpoint with Verification Token enforcement."""
     body = await request.json()
+    verify_feishu_callback_origin(body, request)
     return handle_card_callback(db, body)
 
 
 @app.post("/api/feishu/webhook/event")
 async def feishu_event_webhook(request: Request, db: Session = Depends(get_db)):
-    """Official Feishu Bot Event Subscription endpoint (supports url_verification + im.message)."""
+    """Official Feishu Bot Event Subscription endpoint with Verification Token enforcement."""
     body = await request.json()
+    verify_feishu_callback_origin(body, request)
     if "challenge" in body:
         return {"challenge": body["challenge"]}
     msg_content = body.get("event", {}).get("message", {}).get("content", "")
@@ -1004,12 +1036,12 @@ async def feishu_event_webhook(request: Request, db: Session = Depends(get_db)):
     return handle_chatops_command(db, text or "/帮助", operator="飞书群成员")
 
 
-@app.post("/api/feishu/chatops/simulate")
+@app.post("/api/feishu/chatops/simulate", dependencies=[Depends(require_api_auth)])
 def feishu_chatops_simulate(req: FeishuChatOpsRequest, db: Session = Depends(get_db)):
     return handle_chatops_command(db, req.text, operator=req.operator)
 
 
-@app.get("/api/feishu/logs")
+@app.get("/api/feishu/logs", dependencies=[Depends(require_api_auth)])
 def list_feishu_logs(db: Session = Depends(get_db)):
     logs = db.query(FeishuEventLog).order_by(FeishuEventLog.created_at.desc()).limit(50).all()
     return {"items": [_serialize_feishu_log(l) for l in logs]}
@@ -1017,50 +1049,63 @@ def list_feishu_logs(db: Session = Depends(get_db)):
 
 # ---------- Official lark-cli (`@larksuite/cli`) Suite Endpoints ----------
 
-@app.get("/api/feishu/cli/status")
+@app.get("/api/feishu/cli/status", dependencies=[Depends(require_api_auth)])
 def feishu_cli_status():
-    """Probe local `lark-cli` binary & OAuth authentication status."""
+    """Probe local `lark-cli` binary, OAuth status, and server live-write policy."""
     return get_lark_cli_status()
 
 
-@app.post("/api/feishu/cli/create-doc")
+@app.post("/api/feishu/cli/create-doc", dependencies=[Depends(require_api_auth)])
 def feishu_cli_create_doc(req: LarkCLIDocRequest, db: Session = Depends(get_db)):
     """Create a Feishu Cloud Doc interview guide via `lark-cli docs +create --as user`."""
+    enforce_live_cli_write_policy(req.dry_run)
     cand = db.query(Candidate).filter(Candidate.id == req.candidate_id).first()
     if not cand:
         raise HTTPException(status_code=404, detail="候选人不存在")
     jd = db.query(JobDescription).filter(JobDescription.id == cand.jd_id).first()
     if not jd:
         raise HTTPException(status_code=404, detail="关联岗位 JD 不存在")
-    return create_interview_guide_doc(
+    res = create_interview_guide_doc(
         db,
         candidate=cand,
         jd=jd,
         dry_run=req.dry_run,
         folder_token=req.folder_token,
+        idempotency_key=req.idempotency_key,
     )
+    if not res["ok"]:
+        code = 504 if res.get("error_code") == "cli_timeout" else (401 if res.get("error_code") == "unauthenticated" else 502)
+        return JSONResponse(status_code=code, content=res)
+    return res
 
 
-@app.post("/api/feishu/cli/calendar-agenda")
+@app.post("/api/feishu/cli/calendar-agenda", dependencies=[Depends(require_api_auth)])
 def feishu_cli_calendar_agenda(req: LarkCLIAgendaRequest, db: Session = Depends(get_db)):
-    """Inspect interviewer Feishu Calendar & recommend conflict-free interview slots via `lark-cli calendar +agenda`."""
-    return query_interviewer_agenda(
+    """Inspect interviewer Feishu Calendar & compute buffered conflict-free interview slots."""
+    res = query_interviewer_agenda(
         db,
         dry_run=req.dry_run,
         interviewer_name=req.interviewer_name,
+        buffer_minutes=req.buffer_minutes,
+        slot_minutes=req.slot_minutes,
     )
+    if not res["ok"]:
+        code = 504 if res.get("error_code") == "cli_timeout" else (401 if res.get("error_code") == "unauthenticated" else 503 if res.get("error_code") == "not_installed" else 502)
+        return JSONResponse(status_code=code, content=res)
+    return res
 
 
-@app.post("/api/feishu/cli/schedule-interview")
+@app.post("/api/feishu/cli/schedule-interview", dependencies=[Depends(require_api_auth)])
 def feishu_cli_schedule_interview(req: LarkCLIScheduleRequest, db: Session = Depends(get_db)):
-    """Schedule Feishu Calendar interview event (with VC meeting + Doc link) via `lark-cli api`."""
+    """Schedule Feishu Calendar interview event with server live-write guard, conflict check & idempotency."""
+    enforce_live_cli_write_policy(req.dry_run)
     cand = db.query(Candidate).filter(Candidate.id == req.candidate_id).first()
     if not cand:
         raise HTTPException(status_code=404, detail="候选人不存在")
     jd = db.query(JobDescription).filter(JobDescription.id == cand.jd_id).first()
     if not jd:
         raise HTTPException(status_code=404, detail="关联岗位 JD 不存在")
-    return schedule_interview_via_cli(
+    res = schedule_interview_via_cli(
         db,
         candidate=cand,
         jd=jd,
@@ -1069,37 +1114,53 @@ def feishu_cli_schedule_interview(req: LarkCLIScheduleRequest, db: Session = Dep
         interviewer_name=req.interviewer_name,
         doc_url=req.doc_url,
         dry_run=req.dry_run,
+        buffer_minutes=req.buffer_minutes,
+        idempotency_key=req.idempotency_key,
     )
+    status_code = int(res.pop("status_code", 200 if res["ok"] else 502))
+    if not res["ok"]:
+        return JSONResponse(status_code=status_code, content=res)
+    return res
 
 
-@app.post("/api/feishu/cli/send-im")
+@app.post("/api/feishu/cli/send-im", dependencies=[Depends(require_api_auth)])
 def feishu_cli_send_im(req: LarkCLIIMRequest, db: Session = Depends(get_db)):
     """Send structured hiring summary via `lark-cli im +messages-send --as bot`."""
+    enforce_live_cli_write_policy(req.dry_run)
     cand = db.query(Candidate).filter(Candidate.id == req.candidate_id).first()
     if not cand:
         raise HTTPException(status_code=404, detail="候选人不存在")
     jd = db.query(JobDescription).filter(JobDescription.id == cand.jd_id).first()
     if not jd:
         raise HTTPException(status_code=404, detail="关联岗位 JD 不存在")
-    return send_im_summary_via_cli(
+    res = send_im_summary_via_cli(
         db,
         candidate=cand,
         jd=jd,
         chat_id=req.chat_id,
         doc_url=req.doc_url,
         dry_run=req.dry_run,
+        idempotency_key=req.idempotency_key,
     )
+    if not res["ok"]:
+        code = 504 if res.get("error_code") == "cli_timeout" else (401 if res.get("error_code") == "unauthenticated" else 502)
+        return JSONResponse(status_code=code, content=res)
+    return res
 
 
 # ============================================================
 # 6. Settings, Prompt Inspector & One-Click Demo Seeder
 # ============================================================
 
-@app.get("/api/settings")
+@app.get("/api/settings", dependencies=[Depends(require_api_auth)])
 def get_settings_view():
     return {
         "demo_mode": settings.demo_mode,
         "effective_live_llm": settings.is_llm_configured,
+        "app_host": settings.app_host,
+        "api_auth_enabled": settings.is_api_auth_enabled,
+        "enable_live_feishu_cli_writes": settings.enable_live_feishu_cli_writes,
+        "feishu_verification_configured": settings.is_feishu_verification_configured,
         "llm_provider": settings.llm_provider,
         "llm_base_url": settings.llm_base_url,
         "llm_model": settings.llm_model,
@@ -1115,23 +1176,23 @@ def get_settings_view():
     }
 
 
-@app.put("/api/settings")
+@app.put("/api/settings", dependencies=[Depends(require_api_auth)])
 def put_settings(patch: RuntimeConfigUpdate):
     update_runtime_settings(patch)
     return {"ok": True, "settings": get_settings_view()}
 
 
-@app.post("/api/settings/test-llm")
+@app.post("/api/settings/test-llm", dependencies=[Depends(require_api_auth)])
 def test_llm_connection():
     return llm_gateway.test_connection()
 
 
-@app.get("/api/prompts")
+@app.get("/api/prompts", dependencies=[Depends(require_api_auth)])
 def get_prompts_catalog():
     return {"prompts": list_prompts_public(), "personas": list_personas_public()}
 
 
-@app.post("/api/screening/rescreen-samples")
+@app.post("/api/screening/rescreen-samples", dependencies=[Depends(require_api_auth)])
 def rescreen_sample_resumes_for_jd(jd_id: str = Form(...), db: Session = Depends(get_db)):
     """Run full Scenario-1 LangGraph pipeline for all 6 real reference resumes against any chosen JD."""
     jd = db.query(JobDescription).filter(JobDescription.id == jd_id).first()
@@ -1169,7 +1230,7 @@ def rescreen_sample_resumes_for_jd(jd_id: str = Form(...), db: Session = Depends
     }
 
 
-@app.post("/api/demo/load-samples")
+@app.post("/api/demo/load-samples", dependencies=[Depends(require_api_auth)])
 def load_demo_samples(db: Session = Depends(get_db)):
     """One-click loader: imports all 4 real enterprise JDs and screens 6 real PDF/DOCX resumes on the primary JD."""
     ensure_sample_files_generated()
@@ -1231,15 +1292,15 @@ def load_demo_samples(db: Session = Depends(get_db)):
     saved_cands, _ = _screen_batch_concurrent(db, jd=primary_jd, items=pending_items, max_workers=3)
     created_candidates: list[dict[str, Any]] = []
     for cand in sorted(saved_cands, key=lambda x: x.overall_score, reverse=True):
-        # Auto-push Feishu card & Bitable sync for top candidate(s)
-        if cand.overall_score >= 68 and len(created_candidates) < 2:
+        # Auto-push Feishu card & Bitable sync for top candidate(s) on 0–10 scale
+        if cand.overall_score >= 6.8 and len(created_candidates) < 2:
             eval_data = json.loads(cand.evaluation_json or "{}")
             questions = json.loads(cand.questions_json or "[]")
             card = build_screening_card(cand, primary_jd, eval_data, len(questions))
             push_interactive_card(
                 db,
                 event_type="screening_card",
-                title=f"简历初筛审批卡片 · {cand.name}（{cand.overall_score:.1f}分）",
+                title=f"简历初筛审批卡片 · {cand.name}（{cand.overall_score:.1f} / 10）",
                 candidate_id=cand.id,
                 payload=card,
             )
@@ -1262,7 +1323,7 @@ def load_demo_samples(db: Session = Depends(get_db)):
     }
 
 
-@app.get("/api/demo/files")
+@app.get("/api/demo/files", dependencies=[Depends(require_api_auth)])
 def list_sample_files():
     files = ensure_sample_files_generated()
     return {"sample_dir": str(SAMPLE_DIR), "files": files}

@@ -8,8 +8,10 @@ import {
   Loader2,
   Zap,
   Send,
+  Lock,
+  ShieldCheck,
 } from 'lucide-react';
-import { api } from '../api';
+import { api, getStoredApiToken, setStoredApiToken } from '../api';
 
 interface Props {
   onRefreshGlobal: () => Promise<void>;
@@ -35,6 +37,18 @@ export function SettingsView({ onRefreshGlobal, onToast }: Props) {
   const [feishuAppSecret, setFeishuAppSecret] = useState('');
   const [feishuBitableApp, setFeishuBitableApp] = useState('');
   const [feishuBitableTable, setFeishuBitableTable] = useState('');
+  const [clientApiToken, setClientApiToken] = useState(() => getStoredApiToken());
+
+  const handleSaveClientToken = () => {
+    setStoredApiToken(clientApiToken);
+    onToast(
+      clientApiToken.trim()
+        ? '已在本浏览器会话中保存 API 访问令牌（X-API-Key），刷新数据生效'
+        : '已清除本浏览器会话中的 API 访问令牌',
+      'info',
+    );
+    loadAll().catch(() => {});
+  };
 
   const loadAll = async () => {
     const [s, p] = await Promise.all([api.getSettings(), api.getPrompts()]);
@@ -278,6 +292,84 @@ export function SettingsView({ onRefreshGlobal, onToast }: Props) {
           </div>
         </div>
       </form>
+
+      {/* Server-side Security Boundary & Access Control Inspector */}
+      <div className="rounded-2xl border border-slate-200/80 bg-white p-6 shadow-soft">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
+          <div className="flex items-center gap-2">
+            <ShieldCheck className="h-4 w-4 text-emerald-600" />
+            <div>
+              <h2 className="text-sm font-bold text-slate-900">服务端安全边界与访问控制策略（只读，由 .env 管控）</h2>
+              <p className="text-xs text-slate-500">
+                敏感写权限（真实 lark-cli 写入、飞书回调来源校验、API 鉴权）均由服务端环境变量强制收敛，前端无法绕过
+              </p>
+            </div>
+          </div>
+          <span className="inline-flex items-center gap-1 rounded-full bg-slate-100 px-2.5 py-0.5 font-mono text-[11px] font-semibold text-slate-700">
+            <Lock className="h-3 w-3" />
+            HOST: {cfg?.app_host || '127.0.0.1'}
+          </span>
+        </div>
+
+        <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          <div className="rounded-xl border border-slate-200/80 bg-slate-50/70 p-3">
+            <p className="text-[11px] text-slate-500">默认网络监听</p>
+            <p className="mt-1 font-mono text-xs font-bold text-slate-900">{cfg?.app_host || '127.0.0.1'}</p>
+            <p className="mt-0.5 text-[10px] text-slate-500">
+              {cfg?.app_host === '127.0.0.1' || cfg?.app_host === 'localhost'
+                ? '仅本机回环访问（默认安全）'
+                : '跨网暴露时请务必启用 API_ACCESS_TOKEN'}
+            </p>
+          </div>
+          <div className="rounded-xl border border-slate-200/80 bg-slate-50/70 p-3">
+            <p className="text-[11px] text-slate-500">API 身份校验 (API_ACCESS_TOKEN)</p>
+            <p className={`mt-1 text-xs font-bold ${cfg?.api_auth_enabled ? 'text-emerald-700' : 'text-amber-700'}`}>
+              {cfg?.api_auth_enabled ? '已启用（Bearer / X-API-Key）' : '未设置（本机演示免密）'}
+            </p>
+            <p className="mt-0.5 text-[10px] text-slate-500">覆盖设置、候选人资料、飞书及 CLI 接口</p>
+          </div>
+          <div className="rounded-xl border border-slate-200/80 bg-slate-50/70 p-3">
+            <p className="text-[11px] text-slate-500">服务端 Live CLI 写入开关</p>
+            <p
+              className={`mt-1 text-xs font-bold ${
+                cfg?.enable_live_feishu_cli_writes ? 'text-emerald-700' : 'text-slate-800'
+              }`}
+            >
+              {cfg?.enable_live_feishu_cli_writes ? '已开启（允许真实云文档/日历/群发）' : '已锁定关闭（仅允许 --dry-run）'}
+            </p>
+            <p className="mt-0.5 font-mono text-[10px] text-slate-500">ENABLE_LIVE_FEISHU_CLI_WRITES</p>
+          </div>
+          <div className="rounded-xl border border-slate-200/80 bg-slate-50/70 p-3">
+            <p className="text-[11px] text-slate-500">飞书回调来源校验</p>
+            <p
+              className={`mt-1 text-xs font-bold ${
+                cfg?.feishu_verification_configured ? 'text-emerald-700' : 'text-amber-700'
+              }`}
+            >
+              {cfg?.feishu_verification_configured ? '已启用 Verification Token 校验' : '未配置（请配置 .env 后开放公网）'}
+            </p>
+            <p className="mt-0.5 font-mono text-[10px] text-slate-500">FEISHU_VERIFICATION_TOKEN</p>
+          </div>
+        </div>
+
+        <div className="mt-4 flex flex-wrap items-center gap-2 rounded-xl border border-slate-200/80 bg-slate-50/50 p-3">
+          <span className="text-xs font-semibold text-slate-700">浏览器会话 API 访问令牌（可选，仅存 sessionStorage）：</span>
+          <input
+            type="password"
+            value={clientApiToken}
+            onChange={(e) => setClientApiToken(e.target.value)}
+            placeholder="当服务端启用 API_ACCESS_TOKEN 时在此输入"
+            className="min-w-[220px] flex-1 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs outline-none focus:border-brand-400"
+          />
+          <button
+            type="button"
+            onClick={handleSaveClientToken}
+            className="rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800"
+          >
+            应用令牌
+          </button>
+        </div>
+      </div>
 
       {/* Versioned Prompt & Harness Catalog Inspector */}
       <div className="rounded-2xl border border-slate-200/80 bg-white p-6 shadow-soft">

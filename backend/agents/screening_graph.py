@@ -183,7 +183,7 @@ def _node_match_and_score(state: ScreeningState) -> ScreeningState:
         detail=(
             f"证据链原文核验率 {int(audit_meta['grounding_rate'] * 100)}%"
             f"（{audit_meta['verified_dims']}/{audit_meta['total_dims']} 维度精确命中原文），"
-            f"确定性加权校准分 {calibrated.overall_score}（风险扣分 -{audit_meta['risk_penalty']}），"
+            f"确定性加权校准分 {calibrated.overall_score:.1f}/10（内部精度 {calibrated.overall_score_100}/100，风险扣分 -{audit_meta['risk_penalty']}），"
             f"反偏见护栏={'通过' if audit_meta['bias_guardrail_passed'] else '告警'}"
         ),
         timestamp=_now_iso(),

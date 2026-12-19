@@ -8,13 +8,41 @@ import type {
   VectorSearchHit,
 } from './types';
 
+const API_TOKEN_STORAGE_KEY = 'hirepilot_api_token';
+
+export function getStoredApiToken(): string {
+  try {
+    return sessionStorage.getItem(API_TOKEN_STORAGE_KEY) || '';
+  } catch {
+    return '';
+  }
+}
+
+export function setStoredApiToken(token: string): void {
+  try {
+    if (token.trim()) {
+      sessionStorage.setItem(API_TOKEN_STORAGE_KEY, token.trim());
+    } else {
+      sessionStorage.removeItem(API_TOKEN_STORAGE_KEY);
+    }
+  } catch {
+    // ignore storage restriction
+  }
+}
+
 async function request<T>(url: string, options?: RequestInit): Promise<T> {
-  const res = await fetch(url, options);
+  const token = getStoredApiToken();
+  const headers = new Headers(options?.headers || {});
+  if (token) {
+    headers.set('X-API-Key', token);
+  }
+  const res = await fetch(url, { ...options, headers });
   if (!res.ok) {
     let detail = `请求失败 (${res.status})`;
     try {
       const data = await res.json();
-      if (data?.detail) detail = typeof data.detail === 'string' ? data.detail : JSON.stringify(data.detail);
+      if (data?.error_message) detail = data.error_message;
+      else if (data?.detail) detail = typeof data.detail === 'string' ? data.detail : JSON.stringify(data.detail);
     } catch {
       // ignore
     }
@@ -144,9 +172,12 @@ export const api = {
 
   synthesizeTTS: async (text: string, persona_id: string): Promise<Blob | null> => {
     try {
+      const token = getStoredApiToken();
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (token) headers['X-API-Key'] = token;
       const res = await fetch('/api/tts/synthesize', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({ text, persona_id }),
       });
       if (res.status === 200) {
@@ -189,16 +220,13 @@ export const api = {
       body: JSON.stringify({ candidate_id, sync_bitable: true }),
     }),
 
-  triggerFeishuCardCallback: (action: string, candidate_id: string, operator = '技术负责人(飞书卡片点击)') =>
+  triggerFeishuCardCallback: (action: string, candidate_id: string, operator = '技术负责人(飞书卡片沙盒点击)') =>
     request<{ ok: boolean; toast: { type: string; content: string }; new_status: string; status_label: string }>(
-      '/api/feishu/webhook/card',
+      '/api/feishu/sandbox/card-action',
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          operator,
-          action: { value: { action, candidate_id } },
-        }),
+        body: JSON.stringify({ action, candidate_id, operator }),
       },
     ),
 
@@ -214,6 +242,7 @@ export const api = {
     request<{
       installed: boolean;
       authenticated: boolean;
+      allow_live_cli_writes: boolean;
       executable: string;
       version: string;
       auth_summary: string;
@@ -227,33 +256,43 @@ export const api = {
       mode: string;
       dry_run: boolean;
       executed_live: boolean;
+      idempotent_replay?: boolean;
+      idempotency_key?: string;
       command: string;
       title: string;
-      doc_url: string;
-      doc_token: string;
+      doc_url: string | null;
+      doc_token: string | null;
       markdown_preview: string;
       cli_output: string;
+      error_code?: string;
+      error_message?: string;
     }>('/api/feishu/cli/create-doc', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ candidate_id, dry_run, folder_token }),
     }),
 
-  larkCliCalendarAgenda: (dry_run = true, interviewer_name = '技术面试官') =>
+  larkCliCalendarAgenda: (dry_run = true, interviewer_name = '技术面试官', buffer_minutes = 15) =>
     request<{
       ok: boolean;
       mode: string;
       dry_run: boolean;
       executed_live: boolean;
+      data_source: 'real_calendar' | 'demo_sample' | 'none';
+      data_source_label: string;
+      timezone: string;
+      buffer_minutes: number;
       command: string;
       interviewer_name: string;
-      busy_events: { title: string; start: string; end: string }[];
+      busy_events: { title: string; start: string; end: string; timezone?: string }[];
       recommended_slots: { slot_id: string; label: string; start: string; end: string }[];
       cli_output: string;
+      error_code?: string;
+      error_message?: string;
     }>('/api/feishu/cli/calendar-agenda', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ dry_run, interviewer_name }),
+      body: JSON.stringify({ dry_run, interviewer_name, buffer_minutes }),
     }),
 
   larkCliScheduleInterview: (payload: {
@@ -263,20 +302,27 @@ export const api = {
     interviewer_name?: string;
     doc_url?: string;
     dry_run?: boolean;
+    buffer_minutes?: number;
+    idempotency_key?: string;
   }) =>
     request<{
       ok: boolean;
       mode: string;
       dry_run: boolean;
       executed_live: boolean;
+      idempotent_replay?: boolean;
+      idempotency_key?: string;
+      data_source?: string;
       command: string;
-      event_id: string;
+      event_id: string | null;
       summary: string;
       slot_start: string;
       slot_end: string;
       pipeline_status: string;
       pipeline_status_label: string;
       cli_output: string;
+      error_code?: string;
+      error_message?: string;
     }>('/api/feishu/cli/schedule-interview', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },

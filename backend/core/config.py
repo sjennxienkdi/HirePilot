@@ -1,12 +1,17 @@
 """Application configuration & runtime settings manager.
 
-Supports loading from `.env` (no hardcoded secrets) as well as live runtime overrides
-from the Settings UI (kept in-memory for safety, never written back to source code).
+Security defaults:
+- Binds to `127.0.0.1` by default for safe local demonstration.
+- Server-side `ENABLE_LIVE_FEISHU_CLI_WRITES` defaults to `false`: clients cannot bypass
+  safety preview merely by sending `dry_run=false`.
+- Supports `API_ACCESS_TOKEN` for authenticating API / Settings / CLI operations whenever
+  exposed over a network interface (and enforced on non-loopback bindings).
+- Secrets are loaded strictly from `.env` and never hardcoded in source code.
 """
 
 from __future__ import annotations
 
-import os
+import hmac
 from pathlib import Path
 from typing import Optional
 from pydantic import BaseModel, Field
@@ -28,6 +33,10 @@ class Settings(BaseSettings):
 
     # Mode
     demo_mode: bool = Field(default=True, alias="DEMO_MODE")
+
+    # Security & Server-Side Access Controls
+    api_access_token: str = Field(default="", alias="API_ACCESS_TOKEN")
+    enable_live_feishu_cli_writes: bool = Field(default=False, alias="ENABLE_LIVE_FEISHU_CLI_WRITES")
 
     # LLM Provider (OpenAI-compatible protocol)
     llm_provider: str = Field(default="openai", alias="LLM_PROVIDER")
@@ -69,11 +78,11 @@ class Settings(BaseSettings):
     # TTS
     enable_edge_tts: bool = Field(default=True, alias="ENABLE_EDGE_TTS")
 
-    # Server
-    app_host: str = Field(default="0.0.0.0", alias="APP_HOST")
+    # Server (safe local loopback by default)
+    app_host: str = Field(default="127.0.0.1", alias="APP_HOST")
     app_port: int = Field(default=8000, alias="APP_PORT")
     cors_origins: str = Field(
-        default="http://localhost:5173,http://127.0.0.1:5173,http://localhost:8000",
+        default="http://localhost:5173,http://127.0.0.1:5173,http://127.0.0.1:8000,http://localhost:8000",
         alias="CORS_ORIGINS",
     )
 
@@ -85,6 +94,14 @@ class Settings(BaseSettings):
     @property
     def is_llm_configured(self) -> bool:
         return bool(self.llm_api_key.strip()) and not self.demo_mode
+
+    @property
+    def is_api_auth_enabled(self) -> bool:
+        return bool(self.api_access_token.strip())
+
+    @property
+    def is_loopback_host(self) -> bool:
+        return self.app_host.strip() in {"127.0.0.1", "localhost", "::1"}
 
     @property
     def is_feishu_webhook_configured(self) -> bool:
@@ -99,9 +116,18 @@ class Settings(BaseSettings):
             and self.feishu_bitable_table_id.strip()
         )
 
+    @property
+    def is_feishu_verification_configured(self) -> bool:
+        return bool(self.feishu_verification_token.strip())
+
 
 class RuntimeConfigUpdate(BaseModel):
-    """Payload for live in-memory configuration updates from the Settings UI."""
+    """Payload for live in-memory configuration updates from the Settings UI.
+
+    Note: Server-side security gates (`enable_live_feishu_cli_writes`, `api_access_token`,
+    `feishu_verification_token`) are intentionally NOT mutable via this HTTP DTO;
+    they must be configured in server `.env`.
+    """
 
     demo_mode: Optional[bool] = None
     llm_provider: Optional[str] = None
@@ -157,12 +183,19 @@ settings.ensure_dirs()
 
 
 def update_runtime_settings(patch: RuntimeConfigUpdate) -> Settings:
-    """Apply safe in-memory settings overrides without modifying `.env` or source files."""
+    """Apply safe in-memory settings overrides without modifying `.env` or security gates."""
     data = patch.model_dump(exclude_none=True)
     for key, value in data.items():
         if hasattr(settings, key):
             setattr(settings, key, value)
     return settings
+
+
+def verify_secret_token(provided: str, expected: str) -> bool:
+    """Constant-time token comparison to avoid timing side-channels."""
+    if not provided or not expected:
+        return False
+    return hmac.compare_digest(provided.strip(), expected.strip())
 
 
 def mask_secret(secret: str) -> str:

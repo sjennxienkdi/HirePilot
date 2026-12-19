@@ -1,9 +1,23 @@
-"""Strict Pydantic V2 schemas for Agent Harness outputs and API contracts."""
+"""Strict Pydantic V2 schemas for Agent Harness outputs and API contracts.
+
+Score scale alignment:
+- External match scores & interview scores follow the task specification's `0–10` scale
+  (1 decimal place, e.g. 8.2 / 10), while internal calculations retain 0–100 precision
+  (`overall_score_100`) to avoid intermediate rounding drift.
+"""
 
 from __future__ import annotations
 
 from typing import Any, Literal, Optional
 from pydantic import BaseModel, Field, field_validator
+
+
+def _normalize_score_to_10(v: Any) -> float:
+    """Normalize a numeric score onto 0–10 (gracefully scales 0–100 inputs by /10)."""
+    val = float(v)
+    if val > 10.0:
+        val = val / 10.0
+    return round(max(0.0, min(10.0, val)), 2)
 
 
 # ============================================================
@@ -66,15 +80,16 @@ class ParsedResume(BaseModel):
 
 
 # ============================================================
-# 2. Evidence-Based Matching & Scoring Contracts (Harness Governed)
+# 2. Evidence-Based Matching & Scoring Contracts (0–10 Unified Scale)
 # ============================================================
 
 class DimensionScore(BaseModel):
-    """Single evaluation dimension with mandatory raw-resume evidence grounding."""
+    """Single evaluation dimension (0–10 external scale) with raw-resume evidence grounding."""
 
     dimension: str = Field(..., description="评估维度名称")
     weight: float = Field(..., ge=0.0, le=1.0, description="权重（所有维度权重之和为 1.0）")
-    score: float = Field(..., ge=0, le=100, description="该维度得分（0-100）")
+    score: float = Field(..., ge=0, le=10, description="该维度得分（0-10，支持一位小数）")
+    score_100: float = Field(default=0.0, ge=0, le=100, description="内部高精度百分制换算值（0-100）")
     reasoning: str = Field(..., description="详细的匹配度打分理由")
     evidence_quote: str = Field(
         default="",
@@ -84,6 +99,11 @@ class DimensionScore(BaseModel):
         default="verified",
         description="Harness 确定性原文核验状态（由系统算法计算）",
     )
+
+    @field_validator("score", mode="before")
+    @classmethod
+    def coerce_score_to_10(cls, v: Any) -> float:
+        return _normalize_score_to_10(v)
 
 
 class RedFlagItem(BaseModel):
@@ -108,11 +128,13 @@ class RawMatchingEvaluation(BaseModel):
 
 
 class CalibratedMatchingEvaluation(RawMatchingEvaluation):
-    """Final Harness-calibrated evaluation with deterministic score & grounding rate."""
+    """Final Harness-calibrated evaluation on unified 0–10 scale with internal 0–100 precision."""
 
-    overall_score: float = Field(..., ge=0, le=100, description="经 Harness 权重公式确定性校准后的总分（0-100）")
-    risk_penalty: float = Field(default=0.0, ge=0, le=20, description="高/中风险扣分项")
-    semantic_similarity: float = Field(default=0.0, ge=0, le=100, description="ChromaDB 语义向量相似度（0-100）")
+    score_scale: Literal["0-10"] = Field(default="0-10", description="对外统一评分量纲")
+    overall_score: float = Field(..., ge=0, le=10, description="经 Harness 权重公式确定性校准后的总分（0-10）")
+    overall_score_100: float = Field(..., ge=0, le=100, description="内部高精度百分制校准分（0-100）")
+    risk_penalty: float = Field(default=0.0, ge=0, le=2.0, description="高/中风险扣分项（0-10 量纲）")
+    semantic_similarity: float = Field(default=0.0, ge=0, le=100, description="向量语义相似度（0-100%）")
     grounding_rate: float = Field(default=1.0, ge=0, le=1.0, description="原文证据链核验通过率（0-1）")
     should_advance: bool = Field(..., description="是否建议推进正式面试")
     recommendation: str = Field(..., description="明确录用/推进结论")
@@ -162,7 +184,7 @@ class QuestionCritiqueResult(BaseModel):
 
 
 # ============================================================
-# 4. Scenario 2: AI Mock Interviewer Agent Contracts
+# 4. Scenario 2: AI Mock Interviewer Agent Contracts (0–10 Unified Scale)
 # ============================================================
 
 class AnswerAnalysis(BaseModel):
@@ -195,15 +217,21 @@ class InterviewTurnResponse(BaseModel):
 
 class InterviewCompetencyDimension(BaseModel):
     dimension: str = Field(..., description="评估维度")
-    score: float = Field(..., ge=0, le=100, description="得分 0-100")
+    score: float = Field(..., ge=0, le=10, description="得分 0-10")
     comment: str = Field(..., description="基于真实对话表现的评语")
     turn_reference: str = Field(default="", description="引用的对话轮次（如 Turn 2）")
 
+    @field_validator("score", mode="before")
+    @classmethod
+    def coerce_score_to_10(cls, v: Any) -> float:
+        return _normalize_score_to_10(v)
+
 
 class InterviewEvaluationReport(BaseModel):
-    """Comprehensive post-interview assessment report."""
+    """Comprehensive post-interview assessment report on unified 0–10 scale."""
 
-    overall_score: float = Field(..., ge=0, le=100, description="面试综合得分（0-100）")
+    score_scale: Literal["0-10"] = Field(default="0-10", description="对外统一评分量纲")
+    overall_score: float = Field(..., ge=0, le=10, description="面试综合得分（0-10）")
     hiring_recommendation: Literal["强烈推荐进入终面", "推荐推进下一轮", "建议加面复核", "暂不推荐"] = Field(...)
     executive_summary: str = Field(..., description="面试官核心结论总结（3-4句）")
     dimensions: list[InterviewCompetencyDimension] = Field(..., min_length=5, max_length=5)
@@ -212,6 +240,11 @@ class InterviewEvaluationReport(BaseModel):
     highlights: list[str] = Field(..., min_length=1, description="面试亮点（附对话轮次证据）")
     potential_risks: list[str] = Field(default_factory=list, description="潜在风险与存疑点")
     next_round_suggestions: list[str] = Field(..., min_length=2, description="下一轮面试重点考察建议")
+
+    @field_validator("overall_score", mode="before")
+    @classmethod
+    def coerce_overall_to_10(cls, v: Any) -> float:
+        return round(_normalize_score_to_10(v), 1)
 
 
 # ============================================================
@@ -267,15 +300,24 @@ class FeishuChatOpsRequest(BaseModel):
     operator: str = "招聘负责人(演示)"
 
 
+class FeishuSandboxActionRequest(BaseModel):
+    action: Literal["advance_interview", "talent_pool", "rejected", "offer"]
+    candidate_id: str
+    operator: str = "技术负责人(飞书卡片沙盒点击)"
+
+
 class LarkCLIDocRequest(BaseModel):
     candidate_id: str
     dry_run: bool = True
     folder_token: str = ""
+    idempotency_key: str = ""
 
 
 class LarkCLIAgendaRequest(BaseModel):
     dry_run: bool = True
     interviewer_name: str = "技术面试官"
+    buffer_minutes: int = Field(default=15, ge=0, le=60)
+    slot_minutes: int = Field(default=60, ge=15, le=180)
 
 
 class LarkCLIScheduleRequest(BaseModel):
@@ -285,6 +327,8 @@ class LarkCLIScheduleRequest(BaseModel):
     interviewer_name: str = "技术面试官"
     doc_url: str = ""
     dry_run: bool = True
+    buffer_minutes: int = Field(default=15, ge=0, le=60)
+    idempotency_key: str = ""
 
 
 class LarkCLIIMRequest(BaseModel):
@@ -292,6 +336,7 @@ class LarkCLIIMRequest(BaseModel):
     chat_id: str = "oc_recruitment_demo_group"
     doc_url: str = ""
     dry_run: bool = True
+    idempotency_key: str = ""
 
 
 class VectorSearchRequest(BaseModel):

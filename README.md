@@ -21,10 +21,10 @@
 
 ### 场景一：智能简历解析与试题生成引擎（必选 · 完整闭环）
 1. **批量异构文档解析**：支持一次上传多份 `.pdf` / `.docx` / `.txt` 简历与 JD，自动提取结构化档案并持久化至 **SQLite + 向量数据库（ChromaDB / Crash-Safe SQLite Vector 双引擎）**。
-2. **证据链驱动的智能匹配打分（0–100）**：
-   - 五维权重体系（核心技能 30% / 项目深度 25% / 工作经验 20% / 教育基础 10% / 加分潜力 15%）；
+2. **证据链驱动的智能匹配打分（对外统一 0–10 分制，内部保留 0–100 校准精度）**：
+   - 五维权重体系（核心技能 30% / 项目深度 25% / 工作经验 20% / 教育基础 10% / 加分潜力 15%），Web 界面、API、Markdown 题本、飞书审批卡片、多维表格与飞书云文档全链路口径严格一致（如 `8.5 / 10`）；
    - 每个维度强制输出简历原文摘录（`evidence_quote`），由 Harness 层进行确定性逐字/N-gram 核验并展示**原文核验率**；
-   - 扫描 RedFlag 风险项，由代码公式确定性计算校准分并输出明确的推进结论（`强烈推荐推进面试` / `建议安排一面` / `待人工复核` / `暂不推进`）。
+   - 扫描 RedFlag 风险项，由代码公式确定性计算校准分并输出明确的推进结论（`强烈推荐推进面试` ≥8.2 / `建议安排一面` ≥6.8 / `待人工复核` ≥5.5 / `暂不推进` <5.5）。
 3. **Critic 自反思定制面试题库（≥10 道，默认 12 道）**：
    - 覆盖技术深挖、项目核验、系统设计、风险排查、业务场景、行为与 STAR 六大维度；
    - 每道题包含**难度阶梯、核心考察点、简历/JD 锚点、高分回答要点、可量化评分标准及追问方向**，并支持一键导出 Markdown 面试官题本；
@@ -38,13 +38,14 @@
 
 ### 加分项：飞书（Lark）企业招聘深度融合（Open API + 官方 `lark-cli` 套件双轨）
 1. **官方 `lark-cli`（`@larksuite/cli`）办公套件闭环**（[lark_cli.py](backend/services/lark_cli.py)）：
-   - **一键生成飞书云文档面试题本**（`lark-cli docs +create --doc-format markdown --as user`）：将 5 维证据报告 + 12 道定制题与评分标准直接生成排版精美的飞书云文档，面试官边看题本边记录；
-   - **面试官日历忙闲扫描 & 智能约面**（`lark-cli calendar +agenda --as user` → `lark-cli api POST /open-apis/calendar/v4/calendars/primary/events`）：自动避让冲突推荐 60 分钟空档，一键预约带**飞书视频会议 + 云文档题本直链**的正式面试日程；
-   - **双身份隔离与安全闸门**：个人日程/文档走 `--as user`，群速报（`im +messages-send`）走 `--as bot`，全面支持 **`--dry-run` 安全预演闸门** 与无 shell 注入风险的 `argv` 执行；自动探测本机 `lark-cli auth status`，授权即跑真飞书、未授权自动降级全真预演沙盒。
+   - **一键生成飞书云文档面试题本**（`lark-cli docs +create --doc-format markdown --as user`）：将 5 维证据报告（0–10 分制）+ 12 道定制题与评分标准直接生成排版精美的飞书云文档，面试官边看题本边记录；
+   - **真实日历忙闲解析 & 缓冲冲突校验约面**（`lark-cli calendar +agenda --as user` → `lark-cli api POST /open-apis/calendar/v4/calendars/primary/events`）：将真实 CLI 返回日程解析为统一 `Asia/Shanghai` 时区区间，按前后 **15 分钟缓冲时间** 计算无冲突空档；界面明确区分「真实飞书日历」与「演示样例日程（Dry-Run）」数据源；预约前严格校验时间合法性、未来时间约束与缓冲冲突（冲突返回 HTTP `409`）；
+   - **严格结果语义、真实 ID 解析与幂等保护**：Dry-Run 只生成预演草案与 `dry_run` 审计日志，**绝不修改候选人状态、不虚构事件 ID**；Live 模式下非零退出码、超时、未授权或未解析到真实 `event_id` 一律返回失败（HTTP `401/502/503/504`）并写入 `failed` 审计日志，**仅在真实创建成功并取得真实 `event_id` 后才推进候选人状态**；支持 `idempotency_key` 幂等键防超时重试重复建会；
+   - **服务端安全边界与权限控制**（[security.py](backend/core/security.py)）：默认仅绑定本机回环 `127.0.0.1`；支持 `API_ACCESS_TOKEN`（`Authorization: Bearer` / `X-API-Key`）保护设置、候选人与 CLI 接口；真实 CLI 写入由服务端环境变量 `ENABLE_LIVE_FEISHU_CLI_WRITES`（默认 `false`）强制锁定，前端无法单方面绕过。
 2. **交互式审批卡片推送**：支持将简历初筛结果与 AI 面试评估报告按真实飞书 Card JSON 2.0 协议推送至招聘群，携带 `✅ 推进正式面试`、`🗂 放入人才库`、`❌ 暂不合适` 按钮。
-3. **双向回调实时改写状态**：实现标准 `POST /api/feishu/webhook/card`（完整支持 `url_verification` 握手与点击回调），点击按钮即刻更新本地 SQLite 招聘状态。
-4. **飞书多维表格（Bitable）同步**：封装飞书 Open API v3 `tenant_access_token` 与 `bitable/v1` 写入/更新接口。
-5. **群聊 ChatOps 机器人**：实现 `POST /api/feishu/webhook/event`，支持 `@HirePilot /统计`、`@HirePilot /高分候选人`、`@HirePilot /推进 <姓名>`、`@HirePilot /淘汰 <姓名>`。
+3. **双向回调来源校验与状态改写**：实现标准 `POST /api/feishu/webhook/card`（完整支持 `url_verification` 握手与点击回调）与 `POST /api/feishu/webhook/event`，强制校验 `FEISHU_VERIFICATION_TOKEN`（兼容 v1 `token` 与 v2 `header.token`），非回环暴露且未配置 Token 时默认 Fail-Closed 拒绝；前端沙盒演练走独立的鉴权接口 `/api/feishu/sandbox/card-action`。
+4. **飞书多维表格（Bitable）同步**：封装飞书 Open API v3 `tenant_access_token` 与 `bitable/v1` 写入/更新接口（同步 `0–10` 统一口径分数）。
+5. **群聊 ChatOps 机器人**：支持 `@HirePilot /统计`、`@HirePilot /高分候选人`、`@HirePilot /推进 <姓名>`、`@HirePilot /淘汰 <姓名>`。
 
 ---
 
@@ -130,38 +131,41 @@ HirePilot-AI/
 ├── backend/
 │   ├── main.py                      # FastAPI 主入口、全部 REST API 与前端 SPA 托管
 │   ├── core/
-│   │   ├── config.py                # .env 强类型配置与运行期安全热更新（零硬编码密钥）
-│   │   ├── database.py              # SQLite + SQLAlchemy 会话管理
-│   │   ├── document_parser.py       # PDF (PyMuPDF+pypdf双引擎) / DOCX (含表格) / TXT 解析器
+│   │   ├── config.py                # .env 强类型配置与安全策略边界（默认 127.0.0.1，零硬编码密钥）
+│   │   ├── security.py              # API 鉴权、飞书回调 Verification Token 校验与服务端 Live 写入闸门
+│   │   ├── database.py              # SQLite + SQLAlchemy 会话管理与增量 schema 迁移
+│   │   ├── document_parser.py       # PDF (PyMuPDF+pypdf双引擎+OCR) / DOCX (含表格) / TXT 解析器
 │   │   └── vector_store.py          # ChromaDB + ABI安全探针 + SQLite持久化向量双引擎
 │   ├── models/
-│   │   ├── orm.py                   # JobDescription / Candidate / InterviewSession / FeishuEventLog
-│   │   └── schemas.py               # 严格 Pydantic V2 契约模型（含字段范围与长度强校验）
+│   │   ├── orm.py                   # JobDescription / Candidate / InterviewSession / FeishuEventLog(含幂等键)
+│   │   └── schemas.py               # 严格 Pydantic V2 契约模型（对外统一 0–10 评分与长度强校验）
 │   ├── prompts/
 │   │   └── templates.py             # 8个版本化 Prompt 模板 + 4大面试官人设注册表
 │   ├── harness/
 │   │   ├── llm_gateway.py           # 多模型网关、JSON 清洗、Schema 校验失败自愈重试引擎
-│   │   └── grounding.py             # 原文证据链逐字核验算法、确定性算分校准与反偏见护栏
+│   │   └── grounding.py             # 原文证据链逐字核验算法、确定性算分校准（0–100内算/0–10对外）与反偏见护栏
 │   ├── agents/
 │   │   ├── screening_graph.py       # 场景一 LangGraph StateGraph（含 Critic 自反思回路）
 │   │   ├── interview_graph.py       # 场景二 LangGraph StateGraph（含动态追问策略路由）
 │   │   └── local_intelligence.py    # 零配置内容感知型本地分析器（Demo 模式与降级兜底）
 │   └── services/
 │       ├── feishu.py                # 飞书交互卡片构造、签名推送、Bitable 同步、回调与 ChatOps
+│       ├── lark_cli.py              # 官方 lark-cli 适配器（真实日历解析、缓冲冲突、幂等预约、云文档与群速报）
 │       ├── tts.py                   # Edge Neural TTS 拟人语音合成与磁盘缓存
-│       └── sample_data.py           # 真实中文 PDF / Word 演示简历与 JD 生成器
-├── frontend/                        # React 18 + TypeScript + Vite + Tailwind CSS + Recharts
+│       └── sample_data.py           # 4个真实企业 JD 与 6份脱敏中文 PDF/DOCX 演示简历生成器
+├── frontend/                        # React 18 + TypeScript + Vite（分包构建）+ Tailwind CSS + Recharts
 │   └── src/
 │       ├── views/                   # DashboardView / ScreeningView / InterviewView / FeishuHubView / SettingsView
-│       └── components/              # ScoreRing / VerificationBadge / PipelineStatusPill / CompetencyRadar
+│       └── components/              # ScoreRing(0-10) / VerificationBadge / PipelineStatusPill / CompetencyRadar
 ├── sample_data/                     # 预生成的真实中文 PDF/DOCX 演示简历与 JD 文件
 ├── tests/
-│   └── test_hirepilot.py            # 自动化端到端 Pytest 测试套件
+│   └── test_hirepilot.py            # 自动化端到端 + 安全门禁 + Mock CLI + 0-10 一致性测试套件
 ├── docs/
 │   ├── PROMPT_ENGINEERING.md        # Prompt 设计思路、防幻觉与稳定性专题文档
 │   ├── CHALLENGES_AND_SOLUTIONS.md  # 开发过程中遇到的核心技术挑战与工程解决方案
 │   └── DEMO_SCRIPT.md               # 3–5 分钟演示视频录制脚本
-├── .env.example                     # 环境变量配置模板
+├── .env.example                     # 环境变量配置模板（含安全边界配置）
+├── pyproject.toml / uv.lock         # uv 环境与锁定依赖声明
 ├── requirements.txt                 # Python 依赖清单
 ├── run.py                           # 一键启动脚本
 ├── start.bat / start.sh             # Windows / macOS-Linux 一键启动脚本
@@ -208,15 +212,17 @@ uv run python run.py
 1. **通过 `.env` 文件**（推荐用于部署）：将 `DEMO_MODE=false`，填入对应厂商的 `LLM_PROVIDER`、`LLM_BASE_URL`、`LLM_MODEL` 与 `LLM_API_KEY` 后重启 `python run.py`。
 2. **通过 Web UI「模型与 Prompt」设置页**：一键选择厂商预设、输入 API Key、关闭「免 Key 演示模式」并点击「测试模型连通性」，即时热切换生效。
 
-### 接入企业真实飞书（可选，推荐 `lark-cli` 极速接入）
-- **方式一（推荐 · 2 分钟跑通云文档/日历/群消息）**：
+### 接入企业真实飞书与安全配置（可选，推荐 `lark-cli` 极速接入）
+- **默认安全策略**：应用默认仅监听 `APP_HOST=127.0.0.1` 且服务端锁定 `ENABLE_LIVE_FEISHU_CLI_WRITES=false`（仅允许 `--dry-run` 预演）。如需开放局域网/公网访问，**必须在 `.env` 中配置 `API_ACCESS_TOKEN` 与 `FEISHU_VERIFICATION_TOKEN`**。
+- **方式一（官方 `lark-cli` · 跑通真实云文档 / 日历 / 群消息）**：
   ```bash
   npm install -g @larksuite/cli
   lark-cli config init --new
   lark-cli auth login --recommend
+  lark-cli auth status
   ```
-  完成后在 Web 端「飞书协同中心」点击「探测 CLI 与同步状态」，关闭 `--dry-run` 开关即可真实操作飞书云文档、日历和群消息。
-- **方式二（企业自建应用 Webhook & 多维表格直连）**：在 `.env` 或「模型与 Prompt」设置页填入 `FEISHU_WEBHOOK_URL`、`FEISHU_APP_ID` / `FEISHU_APP_SECRET` / `FEISHU_BITABLE_APP_TOKEN` / `FEISHU_BITABLE_TABLE_ID`，并在飞书开放平台配置卡片回调 `/api/feishu/webhook/card` 与事件订阅 `/api/feishu/webhook/event`。
+  并在 `.env` 显式设置 `ENABLE_LIVE_FEISHU_CLI_WRITES=true` 重启后端后，在 Web 端「飞书协同中心」取消勾选 `--dry-run` 即可执行真实飞书套件写入。
+- **方式二（企业自建应用 Webhook & 多维表格直连）**：在 `.env` 或「模型与 Prompt」设置页填入 `FEISHU_WEBHOOK_URL`、`FEISHU_APP_ID` / `FEISHU_APP_SECRET` / `FEISHU_BITABLE_APP_TOKEN` / `FEISHU_BITABLE_TABLE_ID` 与 `FEISHU_VERIFICATION_TOKEN`，并在飞书开放平台配置卡片回调 `/api/feishu/webhook/card` 与事件订阅 `/api/feishu/webhook/event`。
 
 ---
 
@@ -224,14 +230,24 @@ uv run python run.py
 
 为满足交付物深度评审要求，我们将核心工程思考沉淀在独立专题文档中：
 - 📘 **[Prompt 设计思路与防幻觉 Harness 体系](docs/PROMPT_ENGINEERING.md)**：详解 XML 边界防注入、强 Schema 自愈、原文逐字证据核验、Critic 自反思重写及多轮面试动态追问路由。
-- 🛠️ **[核心技术挑战与工程解决方案](docs/CHALLENGES_AND_SOLUTIONS.md)**：复盘开发中解决的 5 大真实工程难题（结构化格式崩溃、大模型评分幻觉、非标中文 PDF/Word 解析、Windows 下 ChromaDB Rust/NumPy ABI 崩溃自动隔离降级、飞书 3 秒回调超时与无凭证演示闭环）。
-- 🎬 **[3–5 分钟演示视频录制脚本](docs/DEMO_SCRIPT.md)**：可直接照读的分镜脚本，完整覆盖输入、处理、自反思追踪、语音追问面试与飞书审批闭环。
+- 🛠️ **[核心技术挑战与工程解决方案](docs/CHALLENGES_AND_SOLUTIONS.md)**：复盘开发中解决的 6 大真实工程难题（结构化格式崩溃、评分幻觉与口径统一、非标中文 PDF/Word 与扫描件解析、Windows ChromaDB ABI 崩溃隔离降级、飞书 3 秒回调 SLA、`lark-cli` 安全边界/真实日历缓冲冲突与幂等预约）。
+- 🎬 **[3–5 分钟演示视频录制脚本](docs/DEMO_SCRIPT.md)**：可直接照读的分镜脚本，完整覆盖输入、处理、自反思追踪、语音追问面试与飞书 Demo/Live 协同闭环（提交前需由开发者按脚本录制 ≥ 2–3 分钟实际操作视频）。
 
 ---
 
-## 七、运行自动化测试
+## 七、自动化测试与验证边界说明
 
 ```bash
 uv run pytest -v
 ```
-测试覆盖文档解析与异常拦截、Harness JSON 清洗与原文证据核验、场景一批量筛选与 Critic 反思闭环、向量语义检索、场景二模糊回答触发动态追问与实时报告、飞书 `challenge` 握手与审批卡片回调持久化。
+
+- **已通过自动化测试验证的能力（7 个独立测试模块）**：
+  1. 真实 PDF/DOCX 文档解析、水印/拉宽标签清洗与非法/空文件防护；
+  2. Harness JSON 清洗、原文证据链逐字核验与 `0–10` 确定性算分校准；
+  3. 场景一（4 份企业 JD + 6 份脱敏简历、跨岗位错配拦截、≥10 道定制题与 Critic 自反思）与场景二（多轮动态追问 + `0–10` 实时评估报告）完整闭环；
+  4. P0 安全门禁：`127.0.0.1` 默认绑定、`API_ACCESS_TOKEN` 鉴权、服务端 `ENABLE_LIVE_FEISHU_CLI_WRITES` 403 拦截、`FEISHU_VERIFICATION_TOKEN` v1/v2 校验与非回环 Fail-Closed；
+  5. P1 真实日历解析与校验：Mock CLI 返回 JSON/文本日程 → 统一 `Asia/Shanghai` 时区解析 → 15 分钟前后缓冲算空档 → 过去时间/非法区间（400）与缓冲冲突（409）拦截；
+  6. P1 CLI 执行结果与幂等性：Mock 覆盖 Live 成功（解析真实 `event_id` 并推进状态）、相同幂等键重试不重复建会、Dry-Run 不改写状态、非零退出码（502）、超时（504）及未授权（401）失败审计；
+  7. P1 跨界面 `0–10` 分数一致性：验证 API JSON、Markdown 导出、飞书审批卡片、飞书多维表格与飞书云文档 Markdown 分数严格一致。
+- **需在授权飞书环境补充真机验收的能力**：
+  - 当前开发测试机未安装并登录 `@larksuite/cli`，因此 `lark-cli` 的真实子进程成功/失败/超时/日历解析链路均通过 **Mock 单元测试** 验证；生产上线或需要展示 Live 飞书写入前，需在已执行 `lark-cli auth login` 且开启 `ENABLE_LIVE_FEISHU_CLI_WRITES=true` 的环境中做一次真实飞书云文档、日历约面与群消息端到端验收。

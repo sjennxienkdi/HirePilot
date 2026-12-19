@@ -17,6 +17,8 @@ import {
   ChevronDown,
   ChevronUp,
   Clock,
+  Lock,
+  AlertTriangle,
 } from 'lucide-react';
 import { api } from '../api';
 import type { FeishuEventLogItem } from '../types';
@@ -38,6 +40,7 @@ export function FeishuHubView({ onRefreshGlobal, onToast }: Props) {
   const [cliStatus, setCliStatus] = useState<{
     installed: boolean;
     authenticated: boolean;
+    allow_live_cli_writes: boolean;
     executable: string;
     version: string;
     auth_summary: string;
@@ -159,10 +162,11 @@ export function FeishuHubView({ onRefreshGlobal, onToast }: Props) {
       onToast(
         res.executed_live
           ? `真实飞书云文档题本创建成功：${res.doc_url}`
-          : `已生成飞书云文档题本（${dryRun ? '--dry-run 预演' : '沙盒模式'}）`,
+          : `已生成飞书云文档题本 --dry-run 预演（未创建真实云文档）`,
         'success',
       );
     } catch (err: any) {
+      await loadFeishu();
       onToast(err.message || '生成云文档失败', 'error');
     } finally {
       setBusyAction('');
@@ -172,7 +176,7 @@ export function FeishuHubView({ onRefreshGlobal, onToast }: Props) {
   const handleQueryAgenda = async () => {
     setBusyAction('agenda');
     try {
-      const res = await api.larkCliCalendarAgenda(dryRun, '陈锋（技术面试官）');
+      const res = await api.larkCliCalendarAgenda(dryRun, '陈锋（技术面试官）', 15);
       setAgendaResult(res);
       setSelectedSlotIdx(0);
       setLastCliConsole({
@@ -182,8 +186,12 @@ export function FeishuHubView({ onRefreshGlobal, onToast }: Props) {
         dry_run: res.dry_run,
       });
       await loadFeishu();
-      onToast(`已扫描面试官飞书日程，智能推荐 ${res.recommended_slots.length} 个无冲突空档`, 'success');
+      onToast(
+        `${res.data_source_label}：已结合 ±${res.buffer_minutes} 分钟缓冲推荐 ${res.recommended_slots.length} 个无冲突空档`,
+        'success',
+      );
     } catch (err: any) {
+      await loadFeishu();
       onToast(err.message || '查询飞书日程失败', 'error');
     } finally {
       setBusyAction('');
@@ -197,11 +205,12 @@ export function FeishuHubView({ onRefreshGlobal, onToast }: Props) {
     }
     const slot = agendaResult?.recommended_slots?.[selectedSlotIdx];
     if (!slot) {
-      onToast('请先点击「查询面试官日程忙闲」获取推荐空档', 'info');
+      onToast('请先点击「查日程忙闲」获取推荐空档', 'info');
       return;
     }
     setBusyAction('schedule');
     try {
+      const idempotencyKey = `sched_${cliCandidateId}_${slot.start}_${slot.end}`.replace(/[^a-zA-Z0-9_-]/g, '_');
       const res = await api.larkCliScheduleInterview({
         candidate_id: cliCandidateId,
         slot_start: slot.start,
@@ -209,6 +218,8 @@ export function FeishuHubView({ onRefreshGlobal, onToast }: Props) {
         interviewer_name: '陈锋（技术面试官）',
         doc_url: docResult?.doc_url || '',
         dry_run: dryRun,
+        buffer_minutes: agendaResult?.buffer_minutes ?? 15,
+        idempotency_key: idempotencyKey,
       });
       setLastCliConsole({
         command: res.command,
@@ -218,12 +229,13 @@ export function FeishuHubView({ onRefreshGlobal, onToast }: Props) {
       });
       await Promise.all([loadFeishu(), onRefreshGlobal()]);
       onToast(
-        dryRun
-          ? `已生成面试日程 --dry-run 草案（${slot.start}），关闭预演开关即可正式约面并推进流程`
-          : `面试日程预约成功（${slot.start}），候选人状态已更新为「${res.pipeline_status_label}」！`,
+        res.dry_run
+          ? `已生成面试日程 --dry-run 预演草案（${slot.start}），未创建真实日程且候选人状态保持不变`
+          : `${res.idempotent_replay ? '幂等复用' : '真实'}飞书日程预约成功（事件 ID: ${res.event_id}），候选人状态已推进为「${res.pipeline_status_label}」！`,
         'success',
       );
     } catch (err: any) {
+      await loadFeishu();
       onToast(err.message || '预约飞书日程失败', 'error');
     } finally {
       setBusyAction('');
@@ -253,10 +265,11 @@ export function FeishuHubView({ onRefreshGlobal, onToast }: Props) {
       onToast(
         res.executed_live
           ? '已通过 lark-cli (--as bot) 真实发送至飞书群！'
-          : `已生成 lark-cli 群速报指令（${dryRun ? '--dry-run 预演' : '沙盒发送'}）`,
+          : '已生成 lark-cli 群速报 --dry-run 预演指令（未真实发送）',
         'success',
       );
     } catch (err: any) {
+      await loadFeishu();
       onToast(err.message || 'CLI 发送失败', 'error');
     } finally {
       setBusyAction('');
@@ -311,6 +324,16 @@ export function FeishuHubView({ onRefreshGlobal, onToast }: Props) {
                 {cliStatus?.authenticated
                   ? `lark-cli Live 已授权 (${cliStatus.version})`
                   : 'lark-cli 全真预演沙盒（安装并 auth login 后秒切真实套件）'}
+              </span>
+              <span
+                className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-xs font-semibold ${
+                  cliStatus?.allow_live_cli_writes
+                    ? 'bg-emerald-100 text-emerald-800'
+                    : 'bg-slate-200 text-slate-700'
+                }`}
+              >
+                <Lock className="h-3 w-3" />
+                {cliStatus?.allow_live_cli_writes ? '服务端 Live 写入：已允许' : '服务端 Live 写入：已锁定关闭'}
               </span>
               <span
                 className={`rounded-full px-2.5 py-0.5 text-xs font-semibold ${
@@ -398,6 +421,18 @@ export function FeishuHubView({ onRefreshGlobal, onToast }: Props) {
           </div>
         )}
 
+        {/* Server-side Live Write Gate Notice */}
+        {!dryRun && cliStatus && !cliStatus.allow_live_cli_writes && (
+          <div className="mt-3 flex items-center gap-2 rounded-xl border border-amber-200 bg-amber-50/80 px-3.5 py-2 text-xs text-amber-800">
+            <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600" />
+            <span>
+              当前服务端已关闭真实 CLI 写入开关（<code className="font-mono">ENABLE_LIVE_FEISHU_CLI_WRITES=false</code>
+              ）。取消勾选 <code className="font-mono">--dry-run</code> 提交真实写操作将被服务端安全闸门（HTTP 403）拦截；请在服务器{' '}
+              <code className="font-mono">.env</code> 显式开启并完成 <code className="font-mono">lark-cli auth login</code> 后执行。
+            </span>
+          </div>
+        )}
+
         {/* Candidate selector bar */}
         <div className="mt-4 flex flex-wrap items-center gap-3 rounded-xl bg-slate-50 p-3">
           <span className="text-xs font-semibold text-slate-700">目标候选人：</span>
@@ -414,7 +449,7 @@ export function FeishuHubView({ onRefreshGlobal, onToast }: Props) {
             )}
             {(statusData?.bitable_rows || []).map((r) => (
               <option key={r.candidate_id} value={r.candidate_id}>
-                {r.name} — {r.job_title}（{r.overall_score}分 · {r.pipeline_status_label}）
+                {r.name} — {r.job_title}（{Number(r.overall_score).toFixed(1)} / 10 · {r.pipeline_status_label}）
               </option>
             ))}
           </select>
@@ -444,7 +479,9 @@ export function FeishuHubView({ onRefreshGlobal, onToast }: Props) {
               {docResult && (
                 <div className="mt-3 rounded-lg border border-emerald-200 bg-white p-2.5 text-[11px]">
                   <p className="truncate font-semibold text-emerald-800">{docResult.title}</p>
-                  <p className="mt-1 truncate font-mono text-[10px] text-slate-500">{docResult.doc_url}</p>
+                  <p className="mt-1 truncate font-mono text-[10px] text-slate-500">
+                    {docResult.doc_url ? docResult.doc_url : '仅预演草案（未创建真实飞书云文档）'}
+                  </p>
                   <button
                     onClick={() => setShowDocMarkdown(!showDocMarkdown)}
                     className="mt-1.5 text-[11px] font-semibold text-brand-600 hover:underline"
@@ -481,7 +518,36 @@ export function FeishuHubView({ onRefreshGlobal, onToast }: Props) {
               </p>
 
               {agendaResult && (
-                <div className="mt-3 space-y-1.5">
+                <div className="mt-3 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-1">
+                    <span
+                      className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                        agendaResult.data_source === 'real_calendar'
+                          ? 'bg-emerald-100 text-emerald-800'
+                          : 'bg-amber-100 text-amber-800'
+                      }`}
+                    >
+                      {agendaResult.data_source_label ||
+                        (agendaResult.data_source === 'real_calendar' ? '真实飞书日历' : '演示样例日程')}
+                    </span>
+                    <span className="font-mono text-[10px] text-slate-400">
+                      {agendaResult.timezone || 'Asia/Shanghai'} · ±{agendaResult.buffer_minutes ?? 15}m 缓冲
+                    </span>
+                  </div>
+                  {Array.isArray(agendaResult.busy_events) && agendaResult.busy_events.length > 0 && (
+                    <div className="rounded-lg border border-slate-200/80 bg-white p-2 text-[10px] text-slate-500">
+                      <p className="font-semibold text-slate-600">
+                        已识别占忙会议（{agendaResult.busy_events.length} 场）：
+                      </p>
+                      <ul className="mt-1 space-y-0.5">
+                        {agendaResult.busy_events.slice(0, 3).map((ev: any, i: number) => (
+                          <li key={i} className="truncate">
+                            · {ev.start?.slice(5, 16)} ~ {ev.end?.slice(11, 16)} {ev.title}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
                   <p className="text-[10px] font-semibold text-slate-500">推荐无冲突 60 分钟空档：</p>
                   {agendaResult.recommended_slots.map((slot: any, idx: number) => (
                     <button
@@ -822,7 +888,7 @@ export function FeishuHubView({ onRefreshGlobal, onToast }: Props) {
               <tr className="border-y border-slate-200 bg-slate-50/80 text-slate-500">
                 <th className="px-3 py-2.5 font-semibold">候选人</th>
                 <th className="px-3 py-2.5 font-semibold">应聘岗位</th>
-                <th className="px-3 py-2.5 font-semibold">匹配分</th>
+                <th className="px-3 py-2.5 font-semibold">匹配分 (0-10)</th>
                 <th className="px-3 py-2.5 font-semibold">证据核验</th>
                 <th className="px-3 py-2.5 font-semibold">AI 初筛建议</th>
                 <th className="px-3 py-2.5 font-semibold">流程状态</th>
@@ -834,7 +900,9 @@ export function FeishuHubView({ onRefreshGlobal, onToast }: Props) {
                 <tr key={row.candidate_id} className="hover:bg-slate-50/70">
                   <td className="px-3 py-3 font-semibold text-slate-900">{row.name}</td>
                   <td className="px-3 py-3 text-slate-600">{row.job_title}</td>
-                  <td className="px-3 py-3 font-bold tabular-nums text-brand-600">{row.overall_score}</td>
+                  <td className="px-3 py-3 font-bold tabular-nums text-brand-600">
+                    {Number(row.overall_score).toFixed(1)} / 10
+                  </td>
                   <td className="px-3 py-3 text-emerald-700">{row.grounding_rate}%</td>
                   <td className="px-3 py-3 text-slate-700">{row.recommendation}</td>
                   <td className="px-3 py-3">
@@ -895,6 +963,22 @@ export function FeishuHubView({ onRefreshGlobal, onToast }: Props) {
                 <span className="rounded bg-white px-1.5 py-0.5 text-[10px] text-slate-500 ring-1 ring-slate-200">
                   {log.mode === 'live' ? 'Live' : 'Sandbox'}
                 </span>
+                <span
+                  className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase ${
+                    log.status === 'failed'
+                      ? 'bg-rose-100 text-rose-700'
+                      : log.status === 'dry_run'
+                      ? 'bg-amber-100 text-amber-800'
+                      : 'bg-emerald-100 text-emerald-700'
+                  }`}
+                >
+                  {log.status || 'success'}
+                </span>
+                {log.external_id && (
+                  <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] text-slate-600">
+                    ID: {log.external_id}
+                  </span>
+                )}
               </div>
               <span className="font-mono text-[11px] text-slate-400">
                 {log.created_at ? new Date(log.created_at).toLocaleString('zh-CN') : ''}

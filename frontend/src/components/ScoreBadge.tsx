@@ -10,24 +10,30 @@ import {
 } from 'recharts';
 import { CheckCircle2, AlertTriangle, HelpCircle } from 'lucide-react';
 
-export function ScoreRing({ score, size = 56 }: { score: number; size?: number }) {
-  const clamped = Math.max(0, Math.min(100, score));
+export function ScoreRing({ score, size = 56, max = 10 }: { score: number; size?: number; max?: number }) {
+  const normalized = score > max && max === 10 ? score / 10 : score;
+  const clamped = Math.max(0, Math.min(max, normalized));
+  const ratio = clamped / max;
   const strokeWidth = 5;
   const radius = (size - strokeWidth) / 2;
   const circumference = 2 * Math.PI * radius;
-  const offset = circumference - (clamped / 100) * circumference;
+  const offset = circumference - ratio * circumference;
 
   const color =
-    clamped >= 82
+    ratio >= 0.82
       ? '#059669'
-      : clamped >= 68
+      : ratio >= 0.68
       ? '#2563eb'
-      : clamped >= 55
+      : ratio >= 0.55
       ? '#d97706'
       : '#dc2626';
 
   return (
-    <div className="relative inline-flex items-center justify-center shrink-0" style={{ width: size, height: size }}>
+    <div
+      className="relative inline-flex items-center justify-center shrink-0"
+      style={{ width: size, height: size }}
+      title={`匹配度评分：${clamped.toFixed(1)} / ${max}`}
+    >
       <svg width={size} height={size} className="-rotate-90">
         <circle
           cx={size / 2}
@@ -50,7 +56,10 @@ export function ScoreRing({ score, size = 56 }: { score: number; size?: number }
           className="transition-all duration-500"
         />
       </svg>
-      <span className="absolute text-xs font-bold tabular-nums text-slate-800">{Math.round(clamped)}</span>
+      <div className="absolute flex flex-col items-center leading-none">
+        <span className="text-xs font-bold tabular-nums text-slate-800">{clamped.toFixed(1)}</span>
+        <span className="text-[9px] text-slate-400">/{max}</span>
+      </div>
     </div>
   );
 }
@@ -131,11 +140,14 @@ export function CompetencyRadar({
     return map[name] || (name.length > 4 ? name.slice(0, 4) : name);
   };
 
-  const formatted = data.map((d) => ({
-    subject: shortLabel(d.dimension),
-    fullName: d.dimension,
-    score: Math.round(d.score),
-  }));
+  const formatted = data.map((d) => {
+    const val = d.score > 10 ? d.score / 10 : d.score;
+    return {
+      subject: shortLabel(d.dimension),
+      fullName: d.dimension,
+      score: Number(val.toFixed(1)),
+    };
+  });
 
   return (
     <div className="h-60 w-full">
@@ -143,9 +155,9 @@ export function CompetencyRadar({
         <RadarChart data={formatted} cx="50%" cy="50%" outerRadius="62%">
           <PolarGrid stroke="#e2e8f0" />
           <PolarAngleAxis dataKey="subject" tick={{ fill: '#334155', fontSize: 12, fontWeight: 600 }} />
-          <PolarRadiusAxis angle={90} domain={[0, 100]} tick={{ fill: '#94a3b8', fontSize: 10 }} tickCount={5} />
+          <PolarRadiusAxis angle={90} domain={[0, 10]} tick={{ fill: '#94a3b8', fontSize: 10 }} tickCount={6} />
           <Tooltip
-            formatter={(value: any, _name: any, props: any) => [`${value} 分`, props?.payload?.fullName || '维度评分']}
+            formatter={(value: any, _name: any, props: any) => [`${value} / 10`, props?.payload?.fullName || '维度评分']}
             contentStyle={{
               borderRadius: '10px',
               border: '1px solid #e2e8f0',

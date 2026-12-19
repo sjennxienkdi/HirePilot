@@ -197,6 +197,8 @@ export interface FeishuEventLogItem {
   mode: string;
   candidate_id: string;
   session_id: string;
+  idempotency_key?: string;
+  external_id?: string;
   title: string;
   status: string;
   payload: any;

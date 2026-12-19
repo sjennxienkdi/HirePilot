@@ -98,13 +98,15 @@ class FeishuEventLog(Base):
     __tablename__ = "feishu_event_logs"
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=lambda: new_id("fsk"))
-    event_type: Mapped[str] = mapped_column(String(64), nullable=False)  # screening_card | interview_card | bitable_sync | card_callback | chatops
+    event_type: Mapped[str] = mapped_column(String(64), nullable=False)  # screening_card | interview_card | bitable_sync | card_callback | chatops | lark_cli_*
     direction: Mapped[str] = mapped_column(String(20), default="outbound")  # outbound | inbound
-    mode: Mapped[str] = mapped_column(String(20), default="simulated")  # live | simulated
+    mode: Mapped[str] = mapped_column(String(20), default="simulated")  # live | dry_run | simulated
     candidate_id: Mapped[str] = mapped_column(String(32), default="", index=True)
     session_id: Mapped[str] = mapped_column(String(32), default="")
+    idempotency_key: Mapped[str] = mapped_column(String(128), default="", index=True)
+    external_id: Mapped[str] = mapped_column(String(128), default="")
     title: Mapped[str] = mapped_column(String(255), default="")
-    status: Mapped[str] = mapped_column(String(32), default="success")
+    status: Mapped[str] = mapped_column(String(32), default="success")  # success | dry_run | failed
     payload_json: Mapped[str] = mapped_column(Text, default="{}")
     response_json: Mapped[str] = mapped_column(Text, default="{}")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)

@@ -112,7 +112,7 @@ export function DashboardView({
           {
             label: '建议推进面试',
             value: metrics?.recommended_candidates ?? 0,
-            sub: `平均匹配分 ${metrics?.avg_match_score ?? 0} · 已推进 ${metrics?.advanced_candidates ?? 0} 人`,
+            sub: `平均匹配分 ${metrics?.avg_match_score ?? 0} / 10 · 已推进 ${metrics?.advanced_candidates ?? 0} 人`,
             icon: CheckCircle2,
             accent: 'text-emerald-600 bg-emerald-50',
           },
@@ -221,7 +221,7 @@ export function DashboardView({
                     </div>
                     <p className="mt-1.5 line-clamp-2 text-xs text-slate-600">{hit.skills || hit.snippet}</p>
                     <div className="mt-2.5 flex items-center justify-between text-xs">
-                      <span className="text-slate-500">综合初筛分：{hit.overall_score}</span>
+                      <span className="text-slate-500">综合初筛分：{hit.overall_score} / 10</span>
                       <button
                         onClick={() => {
                           const found = data?.top_candidates.find((c) => c.id === hit.candidate_id);

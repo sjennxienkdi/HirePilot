@@ -1,10 +1,12 @@
-"""Anti-Hallucination Evidence Grounding & Deterministic Score Calibrator.
+"""Anti-Hallucination Evidence Grounding & Deterministic Score Calibrator (0–10 Unified Scale).
 
 Key Harness Engineering capabilities:
 1. Deterministic Quote Grounding: Verifies every LLM-cited `evidence_quote` against raw resume text
    using exact normalization + character n-gram containment overlap.
-2. Deterministic Weighted Scoring: Prevents LLM arithmetic drift by computing overall_score via code
-   from the 5 normalized dimension scores minus severity-capped red-flag penalties.
+2. Deterministic Weighted Scoring (Internal 0–100 Precision -> External 0–10 Unified Scale):
+   Prevents LLM arithmetic drift by computing weighted internal score (0–100) minus severity-capped
+   red-flag penalties, then publishing exact unified `overall_score` on `0–10` (1 decimal place)
+   aligned with the task specification ("给出匹配度评分 0-10").
 3. Anti-Bias Guardrail: Scans evaluation rationales for non-job-related demographic bias keywords.
 """
 
@@ -20,7 +22,6 @@ from backend.models.schemas import (
 
 _PUNCT_SPACE_RE = re.compile(r"[\s\.,;:!?，。；：！？、\(\)\[\]（）【】\"'“”‘’\-_/|]+")
 
-# Prohibited demographic bias terms in hiring rationale
 BIAS_KEYWORDS = ("已婚未育", "未婚女性", "年龄偏大", "大龄", "性别不符", "属相", "星座", "户籍限制")
 
 
@@ -39,11 +40,9 @@ def verify_quote_against_source(
     if not q_clean or len(q_clean) < 4:
         return "unverified"
 
-    # 1. Exact normalized substring match
     if q_clean in s_clean:
         return "verified"
 
-    # 2. Check character 4-gram containment ratio (handles minor PDF line-break artifacts)
     n = 4 if len(q_clean) >= 6 else 2
     q_grams = {q_clean[i : i + n] for i in range(len(q_clean) - n + 1)}
     if not q_grams:
@@ -63,8 +62,7 @@ def calibrate_evaluation(
     raw_resume_text: str,
     semantic_similarity: float,
 ) -> tuple[CalibratedMatchingEvaluation, dict[str, object]]:
-    """Apply Harness grounding checks, deterministic weighted scoring, and anti-bias guardrails."""
-    # 1. Ground every dimension quote & red flag quote
+    """Apply Harness grounding checks, deterministic 0–100->0–10 calibration, and anti-bias guardrails."""
     total_quotes = 0
     verified_points = 0.0
 
@@ -79,16 +77,19 @@ def calibrate_evaluation(
         elif status == "partial":
             verified_points += 0.6
 
-        # If a quote is unverified, slightly dampen extreme scores toward conservative midpoint
-        adjusted_score = float(dim.score)
-        if status == "unverified" and adjusted_score > 85:
-            adjusted_score = round(adjusted_score - 5.0, 1)
+        # Work internally on 0–100 precision to prevent intermediate rounding drift
+        base_100 = float(dim.score_100) if dim.score_100 > 0 else float(dim.score) * 10.0
+        if status == "unverified" and base_100 > 85.0:
+            base_100 = round(base_100 - 5.0, 1)
+        base_100 = max(0.0, min(100.0, round(base_100, 1)))
+        score_10 = round(base_100 / 10.0, 1)
 
         calibrated_dims.append(
             dim.model_copy(
                 update={
                     "weight": round(dim.weight / weight_sum, 4),
-                    "score": max(0.0, min(100.0, round(adjusted_score, 1))),
+                    "score": score_10,
+                    "score_100": base_100,
                     "verification_status": status,
                 }
             )
@@ -96,7 +97,6 @@ def calibrate_evaluation(
 
     calibrated_flags = []
     for flag in raw.red_flags:
-        # Missing-skill flags might cite JD requirements rather than resume text
         if flag.evidence_quote and ("缺失" in flag.category or "未提及" in flag.evidence_quote or "缺少" in flag.evidence_quote):
             f_status: Literal["verified", "partial", "unverified"] = "verified"
         else:
@@ -105,50 +105,51 @@ def calibrate_evaluation(
 
     grounding_rate = round(verified_points / max(1, total_quotes), 3)
 
-    # 2. Deterministic weighted total score (eliminates LLM arithmetic hallucination)
-    weighted_base = sum(d.score * d.weight for d in calibrated_dims)
+    # Deterministic weighted total on internal 0–100 precision
+    weighted_base_100 = sum(d.score_100 * d.weight for d in calibrated_dims)
+    blended_100 = weighted_base_100 * 0.92 + semantic_similarity * 0.08
 
-    # Subtle semantic anchor blend (92% structured rubric + 8% vector similarity)
-    blended = weighted_base * 0.92 + semantic_similarity * 0.08
-
-    # Severity-capped risk penalty
-    penalty = 0.0
+    # Severity-capped risk penalty (internal 0–100 points, converted to 0–10 externally)
+    penalty_100 = 0.0
     for f in calibrated_flags:
         if f.severity == "high":
-            penalty += 4.0
+            penalty_100 += 4.0
         elif f.severity == "medium":
-            penalty += 1.5
-    penalty = min(12.0, round(penalty, 1))
+            penalty_100 += 1.5
+    penalty_100 = min(12.0, round(penalty_100, 1))
 
-    final_score = round(max(0.0, min(100.0, blended - penalty)), 1)
+    final_100 = round(max(0.0, min(100.0, blended_100 - penalty_100)), 1)
+    final_10 = round(final_100 / 10.0, 1)
+    penalty_10 = round(penalty_100 / 10.0, 2)
 
-    # 3. Deterministic recommendation mapping
-    if final_score >= 82.0:
+    # Deterministic recommendation mapping on unified 0–10 scale
+    if final_10 >= 8.2:
         recommendation = "强烈推荐推进面试"
         should_advance = True
-    elif final_score >= 68.0:
+    elif final_10 >= 6.8:
         recommendation = "建议安排一面"
         should_advance = True
-    elif final_score >= 55.0:
+    elif final_10 >= 5.5:
         recommendation = "待人工复核"
         should_advance = False
     else:
         recommendation = "暂不推进"
         should_advance = False
 
-    # 4. Anti-bias audit
     combined_rationale = raw.detailed_rationale + " " + " ".join(d.reasoning for d in calibrated_dims)
     bias_hits = [kw for kw in BIAS_KEYWORDS if kw in combined_rationale]
 
     result = CalibratedMatchingEvaluation(
+        score_scale="0-10",
         dimensions=calibrated_dims,
         matched_skills=raw.matched_skills,
         missing_skills=raw.missing_skills,
         strengths=raw.strengths,
         red_flags=calibrated_flags,
         detailed_rationale=raw.detailed_rationale,
-        overall_score=final_score,
-        risk_penalty=penalty,
+        overall_score=final_10,
+        overall_score_100=final_100,
+        risk_penalty=penalty_10,
         semantic_similarity=round(semantic_similarity, 1),
         grounding_rate=grounding_rate,
         should_advance=should_advance,
@@ -159,7 +160,9 @@ def calibrate_evaluation(
         "grounding_rate": grounding_rate,
         "verified_dims": sum(1 for d in calibrated_dims if d.verification_status == "verified"),
         "total_dims": len(calibrated_dims),
-        "risk_penalty": penalty,
+        "risk_penalty": penalty_10,
+        "overall_score_10": final_10,
+        "overall_score_100": final_100,
         "bias_guardrail_passed": len(bias_hits) == 0,
         "bias_hits": bias_hits,
     }
