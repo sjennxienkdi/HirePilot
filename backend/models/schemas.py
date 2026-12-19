@@ -1,0 +1,279 @@
+"""Strict Pydantic V2 schemas for Agent Harness outputs and API contracts."""
+
+from __future__ import annotations
+
+from typing import Any, Literal, Optional
+from pydantic import BaseModel, Field, field_validator
+
+
+# ============================================================
+# 1. Structured Parsing Contracts (JD & Resume)
+# ============================================================
+
+class ParsedJD(BaseModel):
+    """Structured Job Description extracted by the JD Parser Agent."""
+
+    title: str = Field(..., description="岗位名称")
+    department: str = Field(default="技术研发部", description="所属部门")
+    level: str = Field(default="资深/高级", description="职级要求")
+    min_years: float = Field(default=3.0, ge=0, le=30, description="最低工作年限要求")
+    education_requirement: str = Field(default="本科及以上", description="学历要求")
+    must_have_skills: list[str] = Field(default_factory=list, description="核心必备技能（硬性要求）")
+    nice_to_have_skills: list[str] = Field(default_factory=list, description="加分项技能")
+    core_responsibilities: list[str] = Field(default_factory=list, description="核心岗位职责")
+    domain_keywords: list[str] = Field(default_factory=list, description="业务领域关键词")
+    summary: str = Field(default="", description="一句话岗位画像总结")
+
+
+class WorkExperienceItem(BaseModel):
+    company: str = Field(..., description="公司名称")
+    role: str = Field(..., description="担任职位")
+    duration: str = Field(default="", description="起止时间")
+    highlights: list[str] = Field(default_factory=list, description="核心成果/职责亮点")
+
+
+class ProjectExperienceItem(BaseModel):
+    name: str = Field(..., description="项目名称")
+    role: str = Field(default="", description="项目角色")
+    tech_stack: list[str] = Field(default_factory=list, description="使用技术栈")
+    description: str = Field(default="", description="项目背景与本人贡献")
+    quantified_impact: str = Field(default="", description="可量化成果（如性能提升/效率提升等）")
+
+
+class EducationItem(BaseModel):
+    school: str = Field(..., description="毕业院校")
+    degree: str = Field(default="本科", description="学历")
+    major: str = Field(default="", description="专业")
+    period: str = Field(default="", description="就读时间")
+
+
+class ParsedResume(BaseModel):
+    """Structured Candidate Profile extracted by the Resume Extractor Agent."""
+
+    name: str = Field(..., description="候选人姓名")
+    email: str = Field(default="", description="电子邮箱")
+    phone: str = Field(default="", description="联系电话")
+    location: str = Field(default="", description="所在城市")
+    current_title: str = Field(default="", description="当前/最近职位")
+    years_experience: float = Field(default=0.0, ge=0, le=50, description="总工作年限（年）")
+    education_level: str = Field(default="本科", description="最高学历")
+    skills: list[str] = Field(default_factory=list, description="技能清单（去重）")
+    education: list[EducationItem] = Field(default_factory=list, description="教育背景")
+    work_experience: list[WorkExperienceItem] = Field(default_factory=list, description="工作经历")
+    projects: list[ProjectExperienceItem] = Field(default_factory=list, description="核心项目经历")
+    certifications_and_awards: list[str] = Field(default_factory=list, description="证书、开源贡献或获奖")
+    summary: str = Field(default="", description="候选人核心画像总结（2-3句）")
+
+
+# ============================================================
+# 2. Evidence-Based Matching & Scoring Contracts (Harness Governed)
+# ============================================================
+
+class DimensionScore(BaseModel):
+    """Single evaluation dimension with mandatory raw-resume evidence grounding."""
+
+    dimension: str = Field(..., description="评估维度名称")
+    weight: float = Field(..., ge=0.0, le=1.0, description="权重（所有维度权重之和为 1.0）")
+    score: float = Field(..., ge=0, le=100, description="该维度得分（0-100）")
+    reasoning: str = Field(..., description="详细的匹配度打分理由")
+    evidence_quote: str = Field(
+        default="",
+        description="从候选人简历原文中精确摘录的证据原句（严禁编造）",
+    )
+    verification_status: Literal["verified", "partial", "unverified"] = Field(
+        default="verified",
+        description="Harness 确定性原文核验状态（由系统算法计算）",
+    )
+
+
+class RedFlagItem(BaseModel):
+    """Risk or discrepancy detected by the RedFlag Critic Agent."""
+
+    severity: Literal["high", "medium", "low"] = Field(..., description="风险等级")
+    category: str = Field(..., description="风险类型（如技能缺口/履历断层/指标缺失/高频跳槽等）")
+    description: str = Field(..., description="具体风险描述与核验建议")
+    evidence_quote: str = Field(default="", description="对应简历原文片段或缺失项说明")
+    verification_status: Literal["verified", "partial", "unverified"] = Field(default="verified")
+
+
+class RawMatchingEvaluation(BaseModel):
+    """LLM output contract prior to deterministic Score Calibration & Grounding Audit."""
+
+    dimensions: list[DimensionScore] = Field(..., min_length=5, max_length=5)
+    matched_skills: list[str] = Field(default_factory=list, description="命中的岗位核心技能")
+    missing_skills: list[str] = Field(default_factory=list, description="缺失的岗位核心技能")
+    strengths: list[str] = Field(..., min_length=1, description="核心优势列表")
+    red_flags: list[RedFlagItem] = Field(default_factory=list, description="潜在风险点列表")
+    detailed_rationale: str = Field(..., description="综合匹配度深度评语（面向用人经理）")
+
+
+class CalibratedMatchingEvaluation(RawMatchingEvaluation):
+    """Final Harness-calibrated evaluation with deterministic score & grounding rate."""
+
+    overall_score: float = Field(..., ge=0, le=100, description="经 Harness 权重公式确定性校准后的总分（0-100）")
+    risk_penalty: float = Field(default=0.0, ge=0, le=20, description="高/中风险扣分项")
+    semantic_similarity: float = Field(default=0.0, ge=0, le=100, description="ChromaDB 语义向量相似度（0-100）")
+    grounding_rate: float = Field(default=1.0, ge=0, le=1.0, description="原文证据链核验通过率（0-1）")
+    should_advance: bool = Field(..., description="是否建议推进正式面试")
+    recommendation: str = Field(..., description="明确录用/推进结论")
+
+
+# ============================================================
+# 3. Customized Interview Question Generation & Critic Reflection
+# ============================================================
+
+class InterviewQuestion(BaseModel):
+    """Single tailored interview question with rubric and resume anchor."""
+
+    id: int = Field(..., ge=1)
+    category: Literal["技术深挖", "项目核验", "系统设计", "行为与STAR", "风险排查", "业务场景"] = Field(
+        ..., description="题目考察分类"
+    )
+    difficulty: Literal["基础", "进阶", "专家"] = Field(..., description="题目难度")
+    question: str = Field(..., min_length=8, description="面试问题正文")
+    competency_focus: str = Field(..., description="核心考察点")
+    resume_anchor: str = Field(default="", description="关联的简历项目/经历或JD缺口")
+    expected_good_answer: str = Field(..., description="高分回答要点参考")
+    scoring_rubric: str = Field(..., description="可量化的评分标准（如 1-5 分或 优/良/差 界定）")
+    follow_up_hint: str = Field(default="", description="面试官进阶追问方向")
+
+
+class QuestionSetOutput(BaseModel):
+    """Strict output enforcing at least 10 customized interview questions."""
+
+    questions: list[InterviewQuestion] = Field(..., min_length=10, max_length=15)
+
+    @field_validator("questions")
+    @classmethod
+    def ensure_sequential_ids(cls, v: list[InterviewQuestion]) -> list[InterviewQuestion]:
+        for idx, q in enumerate(v, start=1):
+            q.id = idx
+        return v
+
+
+class QuestionCritiqueResult(BaseModel):
+    """Critic/Reflection Agent audit result for generated interview questions."""
+
+    approved: bool = Field(..., description="是否通过质量审查")
+    quality_score: int = Field(..., ge=1, le=10, description="题库质量综合评分（1-10）")
+    resume_grounding_ratio: float = Field(..., ge=0.0, le=1.0, description="与候选人真实经历挂钩的题目占比")
+    issues: list[str] = Field(default_factory=list, description="发现的问题列表")
+    improvement_instructions: str = Field(default="", description="给生成 Agent 的具体修改指令")
+
+
+# ============================================================
+# 4. Scenario 2: AI Mock Interviewer Agent Contracts
+# ============================================================
+
+class AnswerAnalysis(BaseModel):
+    """Internal real-time evaluation of candidate's latest response."""
+
+    clarity_score: int = Field(..., ge=1, le=10, description="表达清晰度")
+    depth_score: int = Field(..., ge=1, le=10, description="技术/专业深度")
+    star_completeness: int = Field(..., ge=1, le=10, description="STAR结构或论据完整度")
+    detected_gaps: list[str] = Field(default_factory=list, description="回答中含糊、缺乏量化数据或可疑之处")
+    key_takeaway: str = Field(..., description="本轮回答核心信号摘要")
+    recommended_action: Literal["follow_up_probe", "pressure_verify", "next_topic", "wrap_up"] = Field(
+        ..., description="下一步面试策略路由决策"
+    )
+    strategy_reason: str = Field(..., description="选择该策略的简短原因")
+
+
+class InterviewTurnResponse(BaseModel):
+    """Interviewer Agent response alongside structured internal telemetry."""
+
+    reply_text: str = Field(..., min_length=5, description="面试官对候选人说的话（自然、符合人设）")
+    strategy_used: Literal["opening", "follow_up_probe", "pressure_verify", "next_topic", "wrap_up"] = Field(...)
+    strategy_label: str = Field(..., description="前端展示的策略标签")
+    strategy_reason: str = Field(default="", description="本轮提问/追问意图说明")
+    topic_covered: str = Field(default="", description="当前考察的主题维度")
+    suggested_candidate_hints: list[str] = Field(
+        default_factory=list,
+        description="（仅演示辅助）可选的候选人快速示例回答思路",
+    )
+
+
+class InterviewCompetencyDimension(BaseModel):
+    dimension: str = Field(..., description="评估维度")
+    score: float = Field(..., ge=0, le=100, description="得分 0-100")
+    comment: str = Field(..., description="基于真实对话表现的评语")
+    turn_reference: str = Field(default="", description="引用的对话轮次（如 Turn 2）")
+
+
+class InterviewEvaluationReport(BaseModel):
+    """Comprehensive post-interview assessment report."""
+
+    overall_score: float = Field(..., ge=0, le=100, description="面试综合得分（0-100）")
+    hiring_recommendation: Literal["强烈推荐进入终面", "推荐推进下一轮", "建议加面复核", "暂不推荐"] = Field(...)
+    executive_summary: str = Field(..., description="面试官核心结论总结（3-4句）")
+    dimensions: list[InterviewCompetencyDimension] = Field(..., min_length=5, max_length=5)
+    communication_assessment: str = Field(..., description="沟通表达与结构化思维专项评价")
+    job_fit_assessment: str = Field(..., description="岗位核心匹配度复核结论")
+    highlights: list[str] = Field(..., min_length=1, description="面试亮点（附对话轮次证据）")
+    potential_risks: list[str] = Field(default_factory=list, description="潜在风险与存疑点")
+    next_round_suggestions: list[str] = Field(..., min_length=2, description="下一轮面试重点考察建议")
+
+
+# ============================================================
+# 5. Harness Telemetry & API DTOs
+# ============================================================
+
+class HarnessStepTrace(BaseModel):
+    """Single node execution trace recorded by the Harness Governance Engine."""
+
+    node: str
+    status: Literal["success", "repaired", "reflected", "fallback", "error"]
+    latency_ms: int
+    retries: int = 0
+    detail: str = ""
+    timestamp: str = ""
+
+
+class JDCreateRequest(BaseModel):
+    title: Optional[str] = None
+    department: Optional[str] = "技术研发部"
+    raw_text: str = Field(..., min_length=20)
+
+
+class CandidateStatusUpdate(BaseModel):
+    pipeline_status: Literal["screened", "advance_interview", "interviewing", "talent_pool", "rejected", "offer"]
+    note: Optional[str] = ""
+
+
+class InterviewStartRequest(BaseModel):
+    jd_id: str
+    candidate_id: str
+    persona_id: Literal["strict_cto", "warm_hr", "sharp_architect", "product_vp"] = "strict_cto"
+    max_turns: int = Field(default=6, ge=3, le=12)
+
+
+class InterviewMessageRequest(BaseModel):
+    message: str = Field(..., min_length=1, max_length=4000)
+
+
+class TTSRequest(BaseModel):
+    text: str = Field(..., min_length=1, max_length=1500)
+    persona_id: str = "strict_cto"
+
+
+class FeishuPushRequest(BaseModel):
+    candidate_id: str
+    session_id: Optional[str] = None
+    sync_bitable: bool = True
+
+
+class FeishuChatOpsRequest(BaseModel):
+    text: str = Field(..., min_length=1, max_length=500)
+    operator: str = "招聘负责人(演示)"
+
+
+class VectorSearchRequest(BaseModel):
+    query: str = Field(..., min_length=2, max_length=500)
+    top_k: int = Field(default=5, ge=1, le=20)
+    jd_id: Optional[str] = None
+
+
+class GenericAPIResponse(BaseModel):
+    ok: bool = True
+    message: str = "success"
+    data: Any = None

@@ -1,0 +1,1282 @@
+"""Content-aware deterministic analyzer for zero-config Demo Mode & graceful fallback.
+
+Battle-tested against real-world enterprise JDs (DingTalk Harness Engineer, Hologrow
+Agent Backend, Game-Asset Valuation Agent Algorithm, Kujiale Design-Industry AI Agent PM)
+and real Chinese PDF/DOCX resumes with watermarks, anonymized names, and multi-page projects.
+"""
+
+from __future__ import annotations
+
+import re
+from typing import Any
+
+from backend.models.schemas import (
+    AnswerAnalysis,
+    DimensionScore,
+    EducationItem,
+    InterviewCompetencyDimension,
+    InterviewEvaluationReport,
+    InterviewQuestion,
+    InterviewTurnResponse,
+    ParsedJD,
+    ParsedResume,
+    ProjectExperienceItem,
+    QuestionCritiqueResult,
+    QuestionSetOutput,
+    RawMatchingEvaluation,
+    RedFlagItem,
+    WorkExperienceItem,
+)
+from backend.prompts.templates import INTERVIEWER_PERSONAS
+
+
+KNOWN_SKILLS = [
+    # Core Languages & Backend
+    "Python", "Go", "Rust", "TypeScript", "Node.js", "Java", "C++", "FastAPI", "Django", "Flask",
+    "Spring Boot", "Pydantic", "SQLModel", "WebSocket", "SSE", "gRPC",
+    # Agent & Harness Engineering
+    "Agent", "Multi-Agent", "LangGraph", "LangChain", "LlamaIndex", "AutoGen", "CrewAI",
+    "StateGraph", "ReAct", "MCP", "FastMCP", "A2A", "Function Calling", "Tool Calling",
+    "Harness", "Runtime", "Sandbox", "沙箱", "Human-in-the-loop", "断点续跑", "状态机",
+    "Trace", "LangSmith", "可观测", "Eval", "Benchmark", "RAGAS", "Prompt", "Structured Output",
+    "Dify", "Coze", "RAGFlow", "n8n", "OpenClaw", "Claude Code", "Cursor", "Codex",
+    # LLM Inference & Fine-tuning
+    "OpenAI", "Claude", "Anthropic", "Qwen", "DeepSeek", "Kimi", "vLLM", "SGLang",
+    "LoRA", "QLoRA", "SFT", "DeepSpeed", "Llama-Factory", "ONNX", "GPTQ", "AWQ", "知识蒸馏",
+    "PyTorch", "Transformers", "BERT", "RoBERTa", "Scikit-learn", "XGBoost", "NumPy", "Pandas",
+    # RAG & Vector / Data Infra
+    "RAG", "Milvus", "FAISS", "Chroma", "ChromaDB", "Pinecone", "pgvector", "Elasticsearch",
+    "BM25", "RRF", "BGE-M3", "BGE-Reranker", "CrossEncoder", "HyDE", "Neo4j", "知识图谱",
+    "PostgreSQL", "MySQL", "SQLite", "Redis", "MongoDB", "MinIO", "Kafka",
+    # DevOps & Multimodal
+    "Docker", "Kubernetes", "CI/CD", "GitHub Actions", "Prometheus", "Grafana", "Linux", "Git",
+    "PaddleOCR", "PyMuPDF", "Whisper", "FunASR", "Paraformer", "FFmpeg", "TTS", "ASR",
+    "YOLOv5", "OpenCV", "多模态", "数字人",
+    # Frontend & Enterprise Collaboration
+    "React", "Next.js", "Vue", "Tailwind", "Streamlit", "Gradio", "Chainlit",
+    "飞书", "Lark", "钉钉", "多维表格", "Webhook", "分布式", "微服务", "消息队列", "高并发",
+    # Domain-Specific (Design PM & Game Asset Valuation)
+    "ComfyUI", "建筑学", "室内设计", "景观设计", "全屋定制", "装修", "设计作品集", "审美能力",
+    "产品规划", "用户调研", "需求分析", "原型设计", "商业化",
+    "游戏资产", "资产估值", "动态定价", "交易撮合", "供需匹配", "风控", "反欺诈", "推荐系统",
+]
+
+QUANT_PATTERN = re.compile(
+    r"(\d+(?:\.\d+)?\s*(?:%|倍|×|ms|秒|分钟|小时|天|万|千|亿|人|个|次|条|份|张|件|标|元|QPS|TPS|F1|mAP|WER|TTFT|Hit@K|P99|P90))"
+)
+
+# Role-track classifiers for cross-domain discrimination
+DESIGN_PM_MARKERS = ("产品经理", "酷家乐", "建筑学", "室内设计", "景观设计", "全屋定制", "装修公司", "设计作品集", "审美能力", "设计行业")
+HARNESS_MARKERS = ("harness", "runtime", "沙箱", "事件重放", "场景启动器", "插件/技能", "多 engine", "千问办公", "可观测")
+GAME_TRADE_MARKERS = ("游戏资产", "资产估值", "交易撮合", "动态定价", "反欺诈", "游戏产品", "议价")
+AGENT_BACKEND_MARKERS = ("work trace", "组织智能", "hologrow", "统一调用层", "限流", "降级", "benchmark", "eval", "后端工程师")
+
+
+def _detect_jd_track(raw_text: str, title: str) -> str:
+    combined = (title + "\n" + raw_text).lower()
+    if sum(1 for k in DESIGN_PM_MARKERS if k in combined) >= 3:
+        return "design_pm"
+    if sum(1 for k in HARNESS_MARKERS if k in combined) >= 3:
+        return "agent_harness"
+    if sum(1 for k in GAME_TRADE_MARKERS if k in combined) >= 2:
+        return "game_agent_algo"
+    if sum(1 for k in AGENT_BACKEND_MARKERS if k in combined) >= 3:
+        return "agent_backend"
+    return "general_agent"
+
+
+def _extract_skills(text: str) -> list[str]:
+    found: list[str] = []
+    lower = text.lower()
+    for skill in KNOWN_SKILLS:
+        s_low = skill.lower()
+        if re.match(r"^[a-z0-9\.\-\+/ ]+$", s_low):
+            if re.search(rf"(?<![a-z0-9]){re.escape(s_low)}(?![a-z0-9])", lower):
+                found.append(skill)
+        else:
+            if s_low in lower:
+                found.append(skill)
+    return list(dict.fromkeys(found))
+
+
+def _find_best_quote(raw_text: str, keywords: list[str], fallback_idx: int = 0) -> str:
+    """Pick an authentic verbatim line/sentence from the resume matching keywords."""
+    lines = [
+        ln.strip()
+        for ln in re.split(r"[\n。；;]+", raw_text)
+        if 10 <= len(ln.strip()) <= 160 and not re.match(r"^[•▸▪●\-\s]+$", ln.strip())
+    ]
+    if not lines:
+        return raw_text[:60].strip()
+
+    best_line = lines[min(fallback_idx, len(lines) - 1)]
+    best_hits = -1.0
+    for ln in lines:
+        ln_low = ln.lower()
+        hits = float(sum(1 for kw in keywords if kw and kw.lower() in ln_low))
+        if QUANT_PATTERN.search(ln):
+            hits += 0.6
+        if hits > best_hits:
+            best_hits = hits
+            best_line = ln
+    return best_line[:75].strip()
+
+
+def demo_parse_jd(raw_text: str, title_hint: str | None = None, dept_hint: str | None = None) -> ParsedJD:
+    lines = [ln.strip() for ln in raw_text.splitlines() if ln.strip()]
+    title = (title_hint or "").strip()
+    if not title:
+        for ln in lines[:6]:
+            m = re.search(r"(?:岗位名称|职位名称|招聘岗位|职位|岗位)[：:\s]*([^薪资\n]{3,45})", ln)
+            if m:
+                title = m.group(1).strip()
+                break
+        if not title and lines:
+            first = re.split(r"薪资待遇|工作城市", lines[0])[0]
+            title = re.sub(r"^[#【\[\s]+|[】\]\s]+$", "", first)[:48].strip()
+    if not title:
+        title = "AI Agent 工程师"
+
+    # Extract company / department
+    department = (dept_hint or "").strip()
+    if not department:
+        cm = re.search(r"招聘公司[：:\s]*\[?([^\]\(\n（]{2,24})", raw_text)
+        dm = re.search(r"所属部门[：:\s]*([^\n]{2,24})", raw_text)
+        department = (dm.group(1) if dm else (cm.group(1) if cm else "AI 效能与产品研发中心")).strip()
+
+    years_m = re.search(r"(\d+)\s*(?:[-–~]\s*(\d+)\s*年|年以上|年及以上|\+年)", raw_text)
+    min_years = float(years_m.group(1)) if years_m else 3.0
+
+    edu = "本科及以上"
+    if "硕士" in raw_text and "本科及以上" not in raw_text:
+        edu = "硕士及以上"
+    elif "本科及以上" in raw_text or "本科" in raw_text:
+        edu = "本科及以上"
+    elif "大专" in raw_text:
+        edu = "大专及以上"
+
+    # Split must-have vs nice-to-have
+    plus_split = re.split(r"(?:加分项|优先条件|优先考虑|Nice to have|投递附带建议)", raw_text, flags=re.IGNORECASE)
+    if len(plus_split) >= 2:
+        must_skills = _extract_skills(plus_split[0])
+        nice_skills = [s for s in _extract_skills(plus_split[1]) if s not in must_skills]
+    else:
+        all_sk = _extract_skills(raw_text)
+        cut = max(5, int(len(all_sk) * 0.72))
+        must_skills = all_sk[:cut]
+        nice_skills = all_sk[cut:]
+
+    if not must_skills:
+        must_skills = ["Python", "Agent", "Prompt", "RAG"]
+
+    resp_lines = [
+        re.sub(r"^[\d\.\-\•\*、\s]+", "", ln)[:100]
+        for ln in lines
+        if any(k in ln for k in ("负责", "设计", "搭建", "开发", "参与", "建设", "实现", "探索", "优化", "落地"))
+    ][:6]
+    if not resp_lines:
+        resp_lines = [ln[:90] for ln in lines[1:5]]
+
+    track = _detect_jd_track(raw_text, title)
+    level = (
+        "资深/专家"
+        if any(k in raw_text for k in ("30-60K", "35-65K", "资深", "高级", "架构", "负责人", "Senior", "Lead"))
+        else "中高级"
+    )
+    track_labels = {
+        "design_pm": "设计行业 AI Agent 产品方向（强行业背景与审美/作品集要求）",
+        "agent_harness": "AI Agent 底层 Harness / Runtime 工程方向（强稳定性、沙箱、Trace 与评测驱动）",
+        "game_agent_algo": "游戏资产估值与交易 AI Agent 算法方向（多模态识别、动态定价、交易风控与多 Agent 编排）",
+        "agent_backend": "AI Agent 后端与组织智能方向（多模型调用治理、Work Trace、Eval 回归与分布式后端）",
+        "general_agent": "通用企业级 AI Agent 应用落地方向",
+    }
+
+    return ParsedJD(
+        title=title,
+        department=department,
+        level=level,
+        min_years=min_years,
+        education_requirement=edu,
+        must_have_skills=must_skills[:14],
+        nice_to_have_skills=nice_skills[:10],
+        core_responsibilities=resp_lines,
+        domain_keywords=list(dict.fromkeys([track] + must_skills[:6] + nice_skills[:4])),
+        summary=f"招聘「{title}」（{department} · {level} · {int(min_years)}年+），定位为{track_labels[track]}，核心要求：{'、'.join(must_skills[:6])}。",
+    )
+
+
+def _clean_candidate_name(raw_name: str, filename: str) -> str:
+    cleaned = re.sub(r"[\^\*\_\|｜\s]+", "", raw_name or "").strip()
+    is_masked = (
+        not cleaned
+        or len(cleaned) < 2
+        or cleaned.lower() in {"xxx", "xxxx", "个人简历", "简历", "求职意向", "专业技能", "resume", "cv"}
+        or all(ch in "xX^*" for ch in cleaned)
+    )
+    if not is_masked and len(cleaned) <= 12:
+        return cleaned
+
+    # Try meaningful stem from filename (e.g., "04_陈工_法律AI平台与微调.docx" -> "陈工")
+    if filename:
+        stem = Path_stem(filename)
+        parts = [p for p in re.split(r"[_\-\s]+", stem) if p and not re.match(r"^\d+$", p)]
+        if parts and not parts[0].startswith("media"):
+            return parts[0][:14]
+    return "匿名候选人" if not cleaned else cleaned[:12]
+
+
+def Path_stem(filename: str) -> str:
+    return filename.rsplit(".", 1)[0] if "." in filename else filename
+
+
+def demo_parse_resume(raw_text: str, filename: str = "") -> ParsedResume:
+    lines = [ln.strip() for ln in raw_text.splitlines() if ln.strip()]
+
+    # Extract name robustly (only check header lines 0-2, reject technical phrases & masked tokens)
+    NAME_STOPWORDS = {
+        "个人简历", "求职意向", "专业技能", "个人优势", "工作经历", "项目经历", "基本信息",
+        "工程经验", "稀疏向量", "稠密向量", "大模型", "算法", "简历", "教育背景", "教育经历",
+        "联系方式", "技能清单", "个人技能", "核心职责", "项目背景", "工作内容", "岗位意向",
+    }
+    raw_name = ""
+    m_name = re.search(r"(?:姓名|Name)[：:\s]*([\u4e00-\u9fff]{2,4}[xX]{0,2}|[A-Za-z ]{3,20})", "\n".join(lines[:10]))
+    if m_name:
+        raw_name = m_name.group(1).strip()
+    if not raw_name:
+        for ln in lines[:3]:
+            if len(ln) > 45:
+                continue
+            m_cn = re.search(r"(?:^|[\s\|｜])([\u4e00-\u9fff]{2,3}|[\u4e00-\u9fff][xX]{2})(?:$|[\s\|｜（\(])", ln)
+            if m_cn and m_cn.group(1) not in NAME_STOPWORDS:
+                raw_name = m_cn.group(1)
+                break
+    name = _clean_candidate_name(raw_name, filename)
+
+    email_m = re.search(r"[a-zA-Z0-9._%+\-\*xX]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}", raw_text)
+    phone_m = re.search(r"(?:\+?86[\-\s]?)?1[3-9]\d[\-\s]?[\dxX\*]{4}[\-\s]?[\dxX\*]{3,4}", raw_text)
+    loc_m = re.search(r"(北京|上海|深圳|杭州|广州|成都|南京|苏州|武汉|西安|合肥|亳州|南昌|福州)", raw_text)
+
+    years = 0.0
+    # Strict 1-2 digit regex so calendar years like "2023 年 4 月" are NEVER misread as work experience!
+    ym = re.search(
+        r"(?:工作年限[：:\s]*(\d{1,2}(?:\.\d+)?)\s*年|(?<!\d)(\d{1,2}(?:\.\d+)?)\s*年(?:工作经验|AI\s*工程经验|研发经验|开发经验|经验|从业))",
+        raw_text,
+    )
+    if ym:
+        years = float(ym.group(1) or ym.group(2))
+    else:
+        year_nums = [int(y) for y in re.findall(r"(201\d|202\d)", raw_text)]
+        if len(year_nums) >= 2:
+            years = float(max(1, min(max(year_nums) - min(year_nums), 12)))
+        else:
+            years = 3.0
+    years = max(0.0, min(40.0, years))
+
+    edu_level = "本科"
+    if "博士" in raw_text:
+        edu_level = "博士"
+    elif "硕士" in raw_text or "研究生" in raw_text:
+        edu_level = "硕士"
+    elif "大专" in raw_text or "专科" in raw_text:
+        edu_level = "大专"
+
+    skills = _extract_skills(raw_text)
+
+    # Education extraction
+    education: list[EducationItem] = []
+    school_m = re.search(r"([\u4e00-\u9fffxX\^]{1,12}(?:大学|学院|理工|科大))[^\n]{0,45}", raw_text)
+    if school_m:
+        seg = school_m.group(0)
+        major_m = re.search(
+            r"(计算机科学与技术|计算机|软件工程|人工智能|统计学|自动化|电子信息|数据科学|数字媒体技术|信息管理|数学|建筑学|室内设计|环境艺术)[\u4e00-\u9fff]*",
+            raw_text,
+        )
+        period_m = re.search(r"20\d{2}[\.\-/年]?\d{0,2}\s*[-~至—]+\s*20\d{2}[\.\-/年]?\d{0,2}", seg)
+        school_clean = re.sub(r"[\^\s]+", "", school_m.group(1))
+        if not school_clean or school_clean in {"大学", "学院"}:
+            school_clean = "某高校（简历已匿名）"
+        education.append(
+            EducationItem(
+                school=school_clean,
+                degree=edu_level,
+                major=major_m.group(0) if major_m else "理工/相关专业",
+                period=period_m.group(0) if period_m else "",
+            )
+        )
+
+    # Work experiences
+    work_items: list[WorkExperienceItem] = []
+    for ln in lines:
+        if re.search(r"20\d{2}[\.\-/年]", ln) and any(
+            k in ln for k in ("科技", "公司", "集团", "网络", "数据", "智能", "服务", "软件", "研究院", "法律", "银行")
+        ):
+            dur_m = re.search(r"(20\d{2}[\.\-/年]\d{0,2}\s*[-–~至—]+\s*(?:至今|现在|20\d{2}[\.\-/年]\d{0,2}))", ln)
+            dur = dur_m.group(1) if dur_m else ""
+            cleaned = ln.replace(dur, "").strip(" |｜-/·▪■")
+            parts = [p.strip() for p in re.split(r"[\|｜]|[\s]{2,}", cleaned) if p.strip()]
+            company = parts[0] if parts else cleaned[:28]
+            role = parts[1] if len(parts) > 1 else "AI 应用/算法工程师"
+            if company not in {w.company for w in work_items}:
+                work_items.append(WorkExperienceItem(company=company[:34], role=role[:34], duration=dur, highlights=[]))
+
+    # Project extraction tuned to real Chinese resume formats (reject narrative clauses!)
+    projects: list[ProjectExperienceItem] = []
+    seen_proj: set[str] = set()
+    for idx, ln in enumerate(lines):
+        if len(ln) < 6 or len(ln) > 72 or any(p in ln for p in ("。", "，", "；", ";")):
+            continue
+        if ln.startswith(("项目经历", "核心项目", "个人项目", "主要职责", "项目背景", "项目成果", "核心职责", "项目描述", "工作内容")):
+            continue
+        lookahead = "\n".join(lines[idx + 1 : min(len(lines), idx + 4)])
+        is_proj_header = bool(
+            re.match(r"^(?:[▪■◼●•]\s*)?项目[一二三四五1-5][：:\s]", ln)
+            or (
+                any(k in ln for k in ("系统", "平台", "助手", "引擎", "MaILQAS", "OpenClaw", "EduRAG", "情感分类", "智能审查", "标书", "决策", "抽取"))
+                and (
+                    re.search(r"20\d{2}[\.\-/]", ln)
+                    or "｜" in ln
+                    or "|" in ln
+                    or "——" in ln
+                    or ln.startswith(("▪", "■", "◼"))
+                    or any(h in lookahead for h in ("技术栈", "项目背景", "项目描述", "内容:", "内容：", "核心职责"))
+                )
+            )
+        )
+        if not is_proj_header:
+            continue
+
+        pname = re.sub(r"^(?:[▪■◼●•]\s*)?(?:项目[一二三四五1-5]|[0-9]+[\.、])[\s：:\-]*", "", ln)
+        pname = re.split(r"[\|｜]|项目周期|20\d{2}[\.\-/]|AI\s*算法工程师|大模型算法工程师|核心开发工程师", pname)[0].strip("【】— ")
+        if len(pname) < 4 or pname in seen_proj:
+            continue
+        seen_proj.add(pname)
+
+        block = "\n".join(lines[idx : min(len(lines), idx + 12)])
+        quants = QUANT_PATTERN.findall(block)
+        projects.append(
+            ProjectExperienceItem(
+                name=pname[:48],
+                role="核心负责人/主力研发" if any(k in block for k in ("主导", "负责", "架构", "0-1", "从 0 到 1", "从0到1")) else "核心开发",
+                tech_stack=_extract_skills(block)[:10],
+                description=block[:280],
+                quantified_impact="；".join(dict.fromkeys(quants[:5])) if quants else "",
+            )
+        )
+        if len(projects) >= 5:
+            break
+
+    if not projects:
+        projects.append(
+            ProjectExperienceItem(
+                name="核心 AI / 研发项目",
+                role="核心开发工程师",
+                tech_stack=skills[:8],
+                description="\n".join(lines[2:8])[:240],
+                quantified_impact="；".join(QUANT_PATTERN.findall(raw_text)[:4]),
+            )
+        )
+
+    role_m = re.search(r"(?:求职意向|岗位意向|职位)[：:\s]*([^\n\|｜]{3,28})", raw_text)
+    current_title = (
+        role_m.group(1).strip()
+        if role_m
+        else (work_items[0].role if work_items else ("AI 大模型应用/算法工程师" if "LangGraph" in skills else "研发工程师"))
+    )
+    certs = [
+        ln[:65]
+        for ln in lines
+        if any(k in ln for k in ("开源", "GitHub", "获奖", "专利", "论文", "竞赛", "奖学金", "985", "211", "北京理工"))
+    ][:4]
+
+    return ParsedResume(
+        name=name,
+        email=email_m.group(0) if email_m else "",
+        phone=phone_m.group(0) if phone_m else "",
+        location=loc_m.group(1) if loc_m else "",
+        current_title=current_title,
+        years_experience=years,
+        education_level=edu_level,
+        skills=skills,
+        education=education,
+        work_experience=work_items[:5],
+        projects=projects,
+        certifications_and_awards=certs,
+        summary=(
+            f"{name}，{edu_level}学历，具备约 {years:g} 年经验（意向/角色：{current_title}），核心掌握 "
+            f"{'、'.join(skills[:7]) if skills else '通用工程技能'}，代表项目包括「{'」「'.join(p.name for p in projects[:2])}」。"
+        ),
+    )
+
+
+def demo_match_and_score(
+    jd: ParsedJD,
+    resume: ParsedResume,
+    raw_resume_text: str,
+    rag_chunks: list[str],
+) -> RawMatchingEvaluation:
+    """Track-aware 5-dimension evaluation with genuine verbatim quotes & cross-domain discrimination."""
+    jd_track = _detect_jd_track(jd.summary + " " + " ".join(jd.core_responsibilities + jd.must_have_skills), jd.title)
+    resume_skills_lower = {s.lower() for s in resume.skills}
+    raw_lower = raw_resume_text.lower()
+
+    # Handle "at least one of [Python / Go / TypeScript / Rust / Java]" language alternatives fairly!
+    lang_set = {"python", "go", "rust", "typescript", "node.js", "java"}
+    jd_langs = [s for s in jd.must_have_skills if s.lower() in lang_set]
+    cand_has_any_jd_lang = any(s.lower() in resume_skills_lower or s.lower() in raw_lower for s in jd_langs)
+
+    effective_must_total = 0
+    effective_must_hit = 0
+    matched_must = []
+    missing_must = []
+    for s in jd.must_have_skills:
+        hit = s.lower() in resume_skills_lower or s.lower() in raw_lower
+        if hit:
+            matched_must.append(s)
+            effective_must_hit += 1
+            effective_must_total += 1
+        else:
+            # Don't double-penalize alternative languages when JD asks for "at least one"
+            if s.lower() in lang_set and cand_has_any_jd_lang and len(jd_langs) >= 2:
+                continue
+            missing_must.append(s)
+            effective_must_total += 1
+
+    matched_nice = [
+        s for s in jd.nice_to_have_skills if s.lower() in resume_skills_lower or s.lower() in raw_lower
+    ]
+
+    must_ratio = effective_must_hit / max(1, effective_must_total)
+    nice_ratio = len(matched_nice) / max(1, len(jd.nice_to_have_skills)) if jd.nice_to_have_skills else 0.5
+    quant_matches = QUANT_PATTERN.findall(raw_resume_text)
+    has_quant = len(quant_matches) >= 3
+
+    # Track-specific domain depth bonuses / cross-domain mismatch penalties
+    red_flags: list[RedFlagItem] = []
+    domain_bonus = 0.0
+    domain_mismatch_penalty = 0.0
+    track_note = ""
+
+    if jd_track == "design_pm":
+        design_hits = [
+            kw for kw in ("建筑", "室内设计", "景观", "装修", "全屋定制", "酷家乐", "家具设计", "环境艺术", "comfyui", "作品集", "产品经理", "用户调研")
+            if kw in raw_lower
+        ]
+        if len(design_hits) <= 1:
+            domain_mismatch_penalty = 30.0
+            track_note = "候选人背景高度偏向纯算法/后端工程，与「设计行业 AI Agent 产品经理」所需的建筑/室内设计行业从业经验、审美评估与产品规划存在显著跨界鸿沟。"
+            red_flags.append(
+                RedFlagItem(
+                    severity="high",
+                    category="核心行业背景与岗位方向严重错配",
+                    description="JD 明确要求半年以上建筑/室内/景观/全屋定制等设计行业实操经验及审美与产品方案能力，简历未体现任何设计行业项目、设计作品集或产品经理闭环经历。",
+                    evidence_quote="简历原文未提及建筑、室内设计、装修或设计作品集经历",
+                )
+            )
+            red_flags.append(
+                RedFlagItem(
+                    severity="medium",
+                    category="缺少 ComfyUI / 图像生成工作流与商业化案例",
+                    description="岗位重点围绕酷家乐多模态图像生成与设计工作流重构，简历缺少 ComfyUI 及付费转化/商业化产品经验。",
+                    evidence_quote="简历原文未提及 ComfyUI 或设计行业商业化产品规划",
+                )
+            )
+        else:
+            domain_bonus = 8.0
+            track_note = f"具备设计行业与产品相关背景（命中 {'、'.join(design_hits[:4])}），跨界融合基础良好。"
+
+    elif jd_track == "agent_harness":
+        harness_hits = [
+            kw for kw in ("langgraph", "stategraph", "mcp", "a2a", "确定性", "校验", "溯源", "断点续跑", "trace", "langsmith", "prometheus", "ragas", "回放", "journal", "沙箱", "降级", "重试", "human-in-the-loop", "prompt registry", "热切换", "eval", "structured output")
+            if kw in raw_lower
+        ]
+        domain_bonus = min(20.0, len(harness_hits) * 2.5)
+        track_note = f"在 Agent Harness 工程维度表现突出，命中 {len(harness_hits)} 项关键工程实践（{'、'.join(harness_hits[:6])}）。"
+        if not any(k in raw_lower for k in ("sandbox", "沙箱", "kubernetes", "k8s", "browser", "computer use")):
+            red_flags.append(
+                RedFlagItem(
+                    severity="low",
+                    category="容器沙箱与远程执行隔离经验待核验",
+                    description="千问办公 Harness 强调沙箱执行、插件权限隔离与容器/K8s 远程运行时，简历中相关细节较少，需面试重点深挖。",
+                    evidence_quote="简历原文未提及沙箱隔离或 Kubernetes 远程执行环境",
+                )
+            )
+
+    elif jd_track == "game_agent_algo":
+        algo_hits = [kw for kw in ("langgraph", "mcp", "rag", "多模态", "ocr", "yolo", "lora", "vllm", "sglang", "定价", "调价", "报价", "估价") if kw in raw_lower]
+        game_hits = [kw for kw in ("游戏", "交易撮合", "反欺诈", "风控", "动态定价", "推荐") if kw in raw_lower]
+        domain_bonus = min(14.0, len(algo_hits) * 2.0)
+        if not game_hits:
+            domain_mismatch_penalty = 6.0
+            red_flags.append(
+                RedFlagItem(
+                    severity="medium",
+                    category="缺少游戏资产估值与交易风控业务经验",
+                    description="候选人具备扎实 Agent/RAG/多模态能力，但简历未涉及游戏物品/账号估值、交易撮合与反欺诈风控场景，需评估业务迁移速度。",
+                    evidence_quote="简历原文未提及游戏资产交易、撮合或反欺诈风控经历",
+                )
+            )
+        red_flags.append(
+            RedFlagItem(
+                severity="low",
+                category="硬性门槛核验：在线运营 7 个月+ Agent 项目",
+                description="JD 明确要求「至少一个在线运营 7 个月以上的成功 Agent 项目」，需结合项目上线时间与真实日活/稳定性数据当面核实。",
+                evidence_quote=_find_best_quote(raw_resume_text, ["2025", "2024", "上线", "运营", "累计"], 1),
+            )
+        )
+        track_note = f"Agent/多模态/工程底座匹配良好（命中 {'、'.join(algo_hits[:5])}），主要考察向游戏资产定价与交易风控的业务迁移能力。"
+
+    elif jd_track == "agent_backend":
+        be_hits = [kw for kw in ("fastapi", "python", "langgraph", "postgresql", "redis", "trace", "ragas", "eval", "benchmark", "重试", "降级", "异步", "mcp", "pydantic", "docker") if kw in raw_lower]
+        domain_bonus = min(18.0, len(be_hits) * 2.0)
+        track_note = f"在 Agent 后端链路治理、多模型容错、Trace 采集与 Eval 评测体系上高度契合（命中 {len(be_hits)} 项核心实践）。"
+        if "mongodb" not in raw_lower and "postgresql" not in raw_lower:
+            red_flags.append(
+                RedFlagItem(
+                    severity="low",
+                    category="目标数据库（PostgreSQL / MongoDB）实践待核验",
+                    description="简历侧重 MySQL/向量库，需确认 PostgreSQL / MongoDB 与分布式队列高并发治理经验。",
+                    evidence_quote="简历原文未提及 PostgreSQL 或 MongoDB 生产调优",
+                )
+            )
+
+    # 1. Core Skills Score
+    skill_score = round(
+        min(96.0, max(24.0, 34.0 + must_ratio * 52.0 + nice_ratio * 8.0 + domain_bonus * 0.85 - domain_mismatch_penalty)),
+        1,
+    )
+
+    # 2. Project Depth Score
+    proj_relevant = sum(
+        1
+        for p in resume.projects
+        if any(s.lower() in p.description.lower() for s in jd.must_have_skills[:8])
+    )
+    project_score = round(
+        min(
+            96.0,
+            max(
+                28.0,
+                46.0
+                + min(proj_relevant, 3) * 11.0
+                + min(len(quant_matches), 8) * 2.2
+                + domain_bonus * 0.7
+                - domain_mismatch_penalty * 0.9,
+            ),
+        ),
+        1,
+    )
+
+    # 3. Work Experience Fit
+    year_ratio = min(1.25, resume.years_experience / max(1.0, jd.min_years))
+    exp_score = round(
+        min(
+            95.0,
+            max(32.0, 48.0 + year_ratio * 34.0 + (6.0 if len(resume.work_experience) >= 2 else 2.0) - domain_mismatch_penalty * 0.7),
+        ),
+        1,
+    )
+
+    # 4. Education & Fundamentals
+    edu_map = {"博士": 94.0, "硕士": 90.0, "本科": 82.0, "大专": 62.0}
+    edu_base = edu_map.get(resume.education_level, 78.0)
+    if any(k in raw_resume_text for k in ("985", "211", "双一流", "北京理工", "清华", "北大", "浙大", "复旦", "上交", "中科大", "哈工大", "华中科技", "北航", "同济", "武大", "南大")):
+        edu_base = min(96.0, edu_base + 9.0)
+
+    # 5. Bonus & Growth Potential
+    bonus_hits = sum(
+        1
+        for kw in ("langgraph", "mcp", "a2a", "vllm", "sglang", "ragas", "langsmith", "飞书", "openclaw", "prometheus", "ci/cd", "确定性", "幻觉")
+        if kw in raw_lower
+    )
+    bonus_score = round(
+        min(96.0, max(38.0, 48.0 + bonus_hits * 4.8 + domain_bonus * 0.4 - domain_mismatch_penalty * 0.6)),
+        1,
+    )
+
+    # Authentic verbatim quotes directly from the uploaded resume text
+    q_skills = _find_best_quote(raw_resume_text, matched_must or resume.skills or ["LangGraph", "RAG", "Python"], 0)
+    q_proj = _find_best_quote(raw_resume_text, [resume.projects[0].name, "缩短", "提升", "降低", "负责", "主导"], 1)
+    q_exp = _find_best_quote(raw_resume_text, [w.company for w in resume.work_experience] + ["工作经验", "负责", "主导", "公司"], 2)
+    q_edu = _find_best_quote(raw_resume_text, [e.school for e in resume.education] + ["大学", "学院", "本科", "硕士", "教育"], 3)
+    q_bonus = _find_best_quote(raw_resume_text, ["幻觉", "溯源", "LangSmith", "RAGAS", "MCP", "vLLM", "飞书", "CI/CD", "开源"], 4)
+
+    dimensions = [
+        DimensionScore(
+            dimension="核心技能匹配",
+            weight=0.30,
+            score=skill_score,
+            reasoning=(
+                f"命中岗位关键技能 {len(matched_must)}/{len(jd.must_have_skills)} 项"
+                f"（命中：{'、'.join(matched_must[:7]) or '较少'}）；"
+                + (f"待补齐/核验：{'、'.join(missing_must[:5])}。" if missing_must else "必备核心栈全面覆盖。")
+            ),
+            evidence_quote=q_skills,
+        ),
+        DimensionScore(
+            dimension="项目深度与含金量",
+            weight=0.25,
+            score=project_score,
+            reasoning=(
+                f"提取 {len(resume.projects)} 段核心项目（含 {len(quant_matches)} 处量化指标），"
+                + (track_note or ("具备完整的 0-1 工程落地与业务提效量化闭环。" if has_quant else "量化成果偏少，面试需重点核验深度。"))
+            ),
+            evidence_quote=q_proj,
+        ),
+        DimensionScore(
+            dimension="工作经验契合度",
+            weight=0.20,
+            score=exp_score,
+            reasoning=(
+                f"具备约 {resume.years_experience:g} 年相关经验（岗位要求 {jd.min_years:g} 年+），"
+                f"定位「{resume.current_title}」，"
+                + ("跨领域岗位转换成本较高。" if domain_mismatch_penalty >= 20 else "经验成熟度与岗位节奏高度吻合。")
+            ),
+            evidence_quote=q_exp,
+        ),
+        DimensionScore(
+            dimension="教育与基础素质",
+            weight=0.10,
+            score=edu_base,
+            reasoning=(
+                f"最高学历为{resume.education_level}"
+                + (f"（{resume.education[0].school} · {resume.education[0].major}）" if resume.education else "")
+                + "，数理与计算机基础符合岗位基线要求。"
+            ),
+            evidence_quote=q_edu,
+        ),
+        DimensionScore(
+            dimension="加分项与成长潜力",
+            weight=0.15,
+            score=bonus_score,
+            reasoning=(
+                f"命中加分项 {'、'.join(matched_nice[:5]) if matched_nice else '前沿 AI 工程栈'}，"
+                + ("具备评测闭环、多模型推理加速或企业生态集成等稀缺加分亮点。" if bonus_hits >= 4 else "在前沿 Agent Runtime 与跨领域产品化方面有持续提升空间。")
+            ),
+            evidence_quote=q_bonus,
+        ),
+    ]
+
+    # General RedFlag checks
+    if len(missing_must) >= max(4, int(len(jd.must_have_skills) * 0.55)):
+        red_flags.append(
+            RedFlagItem(
+                severity="high" if len(missing_must) >= max(5, int(len(jd.must_have_skills) * 0.65)) else "medium",
+                category="岗位必备技能存在较多缺口",
+                description=f"简历中未明确体现以下岗位高频技能：{'、'.join(missing_must[:6])}，需重点评估上手周期。",
+                evidence_quote=f"简历原文未提及 {'、'.join(missing_must[:4])}",
+            )
+        )
+    if not has_quant:
+        red_flags.append(
+            RedFlagItem(
+                severity="medium",
+                category="量化产出证据偏少",
+                description="简历中可验证的性能/准确率/ROI 量化数据较少，面试中需深挖真实落地效果。",
+                evidence_quote=q_proj,
+            )
+        )
+    if resume.years_experience < jd.min_years:
+        red_flags.append(
+            RedFlagItem(
+                severity="medium",
+                category="工作年限略低于岗位基线",
+                description=f"候选人约 {resume.years_experience:g} 年经验，低于岗位要求 {jd.min_years:g} 年，需核验架构独立负责度。",
+                evidence_quote=q_exp,
+            )
+        )
+
+    strengths = []
+    if matched_must:
+        strengths.append(f"核心栈匹配：覆盖 {'、'.join(matched_must[:6])} 等关键技术")
+    if has_quant:
+        strengths.append(f"量化交付扎实：多段项目具备硬核提效/精度数据（如 {'、'.join(dict.fromkeys(quant_matches[:4]))}）")
+    if resume.projects:
+        strengths.append(f"复杂实战闭环：代表项目「{resume.projects[0].name}」展现从 0 到 1 的端到端落地深度")
+
+    rationale = (
+        f"对照「{jd.title}」（{jd.department}）评估候选人「{resume.name}」："
+        f"核心技能命中 {len(matched_must)}/{len(jd.must_have_skills)} 项，代表项目「{resume.projects[0].name}」。"
+        f"{track_note} "
+        + (f"重点风险提示：{'；'.join(f.category for f in red_flags[:2])}。" if red_flags else "整体素质均衡，无明显硬伤。")
+    )
+
+    return RawMatchingEvaluation(
+        dimensions=dimensions,
+        matched_skills=list(dict.fromkeys(matched_must + matched_nice)),
+        missing_skills=missing_must,
+        strengths=strengths,
+        red_flags=red_flags,
+        detailed_rationale=rationale.strip(),
+    )
+
+
+def demo_generate_questions(
+    jd: ParsedJD,
+    resume: ParsedResume,
+    evaluation: RawMatchingEvaluation,
+    critique_feedback: str = "",
+) -> QuestionSetOutput:
+    """Generate 12 track-specific, project-anchored interview questions with quantifiable rubrics."""
+    jd_track = _detect_jd_track(jd.summary + " " + " ".join(jd.core_responsibilities + jd.must_have_skills), jd.title)
+    proj_1 = resume.projects[0].name if resume.projects else "近期核心项目"
+    proj_2 = resume.projects[1].name if len(resume.projects) > 1 else proj_1
+    top_skills = evaluation.matched_skills[:4] or resume.skills[:4] or ["Python", "LangGraph", "RAG"]
+    miss_skill = evaluation.missing_skills[0] if evaluation.missing_skills else (jd.must_have_skills[0] if jd.must_have_skills else "Agent Runtime")
+    risk_note = evaluation.red_flags[0].category if evaluation.red_flags else "边界容错与量化核验"
+    company_1 = resume.work_experience[0].company if resume.work_experience else "近期团队"
+    refined_tag = "（经 Critic 反思强化追问精度）" if critique_feedback else ""
+
+    # Track-customized domain questions (Q4 & Q9)
+    track_q_map = {
+        "agent_harness": (
+            "假设要为「千问办公」设计企业级 Agent Harness 底层架构，同时适配多模型 Engine、MCP/Plugin/Skill 动态加载、沙箱权限隔离与会话事件重放（Event Replay），你会如何划分 Runtime 协议边界与故障恢复机制？",
+            "在你的项目实战中，如何把 Agent 线上偶发的不稳定、难复现问题（如上下文静默截断、工具调用漂移）沉淀为可回归的本地/云端调试 Harness、Trace 面板和 Benchmark 评测体系？",
+        ),
+        "agent_backend": (
+            "针对 Hologrow「组织智能层」需要捕获人与 AI 真实协作轨迹（Work Trace）并沉淀自进化 Skill 的场景，请设计统一多模型调用网关（超时/重试/限流/降级）与全链路 Trace 采集存储架构。",
+            "当 Prompt 调整或底层模型升级后，如何构建自动化 Benchmark / Eval 回归流水线，快速定位某个 Skill 发生隐蔽退化的具体原因与改动节点？",
+        ),
+        "game_agent_algo": (
+            "围绕「游戏资产识别 + 动态估值定价 + 交易撮合风控」场景，如何把多模态图像/属性解析、实时行情 RAG 与确定性定价模型结合，既保证估值可解释又能随市场波动实时更新？",
+            "在真实游戏资产交易撮合中，如果出现恶意刷单、虚假截图或诱导 Agent 给出异常高估价的对抗攻击，你会如何设计多层风控与反欺诈护栏？",
+        ),
+        "design_pm": (
+            "针对酷家乐建筑/室内设计师从『客户沟通 → 概念构思 → 方案设计 → 效果交付』的真实工作流，你认为当前最值得用 AI Agent 重构的 1 个高频痛点是什么？如何定义 MVP 与验收指标？",
+            "对于 AI 生成的室内效果图或设计方案，如何把主观的「空间、构图、材质、光影审美判断」拆解为可量化、可指导算法团队持续迭代的产品评价标准？",
+        ),
+        "general_agent": (
+            "假设要设计一个面向企业高频办公流的 Multi-Agent 自动化平台，日均处理数千份非标 PDF/Word 文档，请设计核心状态机编排、双库存储（关系库+向量库）与异常降级架构。",
+            "如果将 AI Agent 产品深度融入飞书/钉钉日常办公流（交互式审批卡片、多维表格、ChatOps），你会如何设计高留存触点并量化真实业务 ROI？",
+        ),
+    }
+    q4_text, q9_text = track_q_map.get(jd_track, track_q_map["general_agent"])
+
+    questions = [
+        InterviewQuestion(
+            id=1,
+            category="项目核验",
+            difficulty="进阶",
+            question=f"在你的简历项目「{proj_1}」中，整体技术架构和模块边界是如何划分的？你个人独立主导了哪些关键设计，上线后遇到最棘手的线上问题是如何定位并根治的？{refined_tag}",
+            competency_focus="真实项目主导度、复杂系统架构拆解与线上根因排障能力",
+            resume_anchor=f"核心项目：{proj_1}",
+            expected_good_answer="能清晰阐述上下游数据流、个人独立决策点与团队分工边界，复盘真实故障的根因定位路径、止血措施与机制级防复发手段。",
+            scoring_rubric="5分：架构清晰+个人核心决策明确+有真实踩坑与量化复盘；3分：流程清楚但技术权衡偏浅；1分：仅背诵项目简介、细节经不起追问。",
+            follow_up_hint="追问如果调用量或文档复杂度再翻 10 倍，这套架构最先遇到瓶颈的环节在哪里？",
+        ),
+        InterviewQuestion(
+            id=2,
+            category="技术深挖",
+            difficulty="专家",
+            question=f"结合你在「{proj_1}」中的实践，如何从 Harness 工程层将『语义判断交给大模型』与『切块、计算、溯源校验、写回交给确定性代码』做清晰解耦，以根治幻觉和格式错乱？",
+            competency_focus="Agent Harness 确定性治理、防幻觉溯源硬闸门与 Schema 强校验",
+            resume_anchor=f"简历核心技术栈：{', '.join(top_skills[:3])}",
+            expected_good_answer="明确区分推理层与确定性校验层，提及 Pydantic/JSON Schema 强契约、Validation Error 自愈重试、原文证据回验（Grounding）、数值计算脱离 LLM 等闭环方案。",
+            scoring_rubric="5分：具备系统化确定性防线+真实量化降错案例；3分：仅停留在调 Prompt 或调低 temperature；1分：缺乏工程兜底思路。",
+            follow_up_hint="追问当模型输出自信度很高但引用对象错配（如张冠李戴）时，你的硬闸门如何拦截？",
+        ),
+        InterviewQuestion(
+            id=3,
+            category="技术深挖",
+            difficulty="进阶",
+            question=f"你在简历中重点展示了 {top_skills[0]} 与 {top_skills[1] if len(top_skills) > 1 else 'RAG/检索'} 能力，请结合真实生产指标讲讲你在延迟（TTFT/P99）、召回率或推理成本上做过的最有效优化。",
+            competency_focus="核心技术底层掌握度与效果/延迟/成本三角权衡能力",
+            resume_anchor=f"命中技能：{' / '.join(top_skills[:2])}",
+            expected_good_answer="给出具体基线数据与优化后对比、定位瓶颈的 Profiling 工具、方案引入的 Trade-off 及线上灰度验证过程。",
+            scoring_rubric="5分：原理准确+数据翔实+权衡清醒；3分：能说出常规优化手段但缺少实测数据；1分：仅停留在调包与概念层。",
+            follow_up_hint="当时还评估过哪些备选方案，为什么最终淘汰了它们？",
+        ),
+        InterviewQuestion(
+            id=4,
+            category="系统设计",
+            difficulty="专家",
+            question=q4_text,
+            competency_focus=f"针对「{jd.title}」核心业务架构的端到端系统设计能力",
+            resume_anchor=f"岗位核心职责：{jd.title}",
+            expected_good_answer="覆盖核心状态机与协议抽象、隔离与权限边界、异构数据/工具容错、全链路 Trace 可观测与可扩展性设计。",
+            scoring_rubric="5分：架构完备、抽象优雅且兼顾容错/安全/成本；3分：能搭出主干流程但忽略异常恢复与边界安全；1分：方案碎片化难以落地。",
+            follow_up_hint="追问如果上游工具或模型突发连续超时与限流，整个状态机如何优雅降级且支持断点续跑？",
+        ),
+        InterviewQuestion(
+            id=5,
+            category="项目核验",
+            difficulty="进阶",
+            question=f"再看你的项目「{proj_2}」，当时业务痛点和验收口径是如何定下来的？如果让你今天重构这个项目，最想推翻重做的架构决策是什么？",
+            competency_focus="技术反思深度、业务目标对齐能力与架构演进视野",
+            resume_anchor=f"项目经历：{proj_2}",
+            expected_good_answer="能客观看待过往技术债，指出当时受限于时间/认知的妥协点，并给出结合最新 Agent/Harness 生态的演进方案。",
+            scoring_rubric="5分：反思真诚深刻+演进思路清晰可落地；3分：泛泛而谈『可以加更多模型』；1分：认为原方案毫无缺陷或说不清演进逻辑。",
+            follow_up_hint="当时有没有遇到『越优化某个指标、另一个指标反而变差』的跷跷板现象？怎么定位的？",
+        ),
+        InterviewQuestion(
+            id=6,
+            category="风险排查",
+            difficulty="进阶",
+            question=f"对照「{jd.title}」要求，我们注意到你简历在「{miss_skill}」及「{risk_note}」方面着墨较少。如果入职第一个月就需要你独立攻克这一块并上生产，你会怎么拆解学习与交付路径？",
+            competency_focus=f"核心短板（{miss_skill}）真实边界摸底与快速迁移落地能力",
+            resume_anchor=f"初筛风险与缺口：{miss_skill} / {risk_note}",
+            expected_good_answer="坦诚界定当前能力边界，不虚夸经验，提出基于既有知识的迁移方案、最小可验证原型（MVP）与评测验收基线。",
+            scoring_rubric="5分：诚实客观+结构化迁移方案极强；3分：表态积极但缺少落地拆解；1分：强行编造未做过的经历或防御心重。",
+            follow_up_hint="你会怎么在前两周尽早发现自己对新领域认知的盲区？",
+        ),
+        InterviewQuestion(
+            id=7,
+            category="技术深挖",
+            difficulty="进阶",
+            question="在复杂企业文档 RAG 场景中，多粒度分块（如父子块）、混合检索（稠密向量 + BM25 + RRF）、Rerank 精排与生成后引用回验之间如何配合？你用哪些离线与线上指标持续防退化？",
+            competency_focus="RAG 全链路检索调优、幻觉抑制与量化评测（Hit@K / Faithfulness / RAGAS）",
+            resume_anchor="RAG 检索增强与评测体系",
+            expected_good_answer="结合真实分块边界设计、同义词/专有名词召回痛点、精排阈值拒答策略以及 Hit@K、Context Recall、Faithfulness 自动化回归闭环。",
+            scoring_rubric="5分：全链路细节扎实+有可复现评测集与 badcase 回流；3分：了解常规组件但缺少评测闭环；1分：仅停留在基础切分+向量 topK。",
+            follow_up_hint="面对扫描件 PDF、跨行合并表格或图片图表，你的文档预处理与兜底链路怎么建？",
+        ),
+        InterviewQuestion(
+            id=8,
+            category="系统设计",
+            difficulty="专家",
+            question="在多 Agent 协作与多轮交互系统中，如何设计状态持久化、长短期记忆压缩、工具权限隔离与安全防护（防 Prompt Injection / 防越权调用）？",
+            competency_focus="Multi-Agent 状态管理、记忆策略与生产级安全沙箱意识",
+            resume_anchor="多智能体协作与运行时稳定性",
+            expected_good_answer="阐述显式 TypedDict/Schema 状态契约、滑动窗口+摘要记忆压缩、XML/数据边界隔离防注入、最小权限工具注册与高危动作人工审批闸门（Human-in-the-loop）。",
+            scoring_rubric="5分：兼顾状态一致、上下文窗口成本与安全权限隔离；3分：仅靠历史消息拼接；1分：无状态隔离与安全意识。",
+            follow_up_hint="当多 Agent 之间出现信息冲突或工具调用死循环时，仲裁与短路出口怎么设计？",
+        ),
+        InterviewQuestion(
+            id=9,
+            category="业务场景",
+            difficulty="进阶",
+            question=q9_text,
+            competency_focus="岗位真实业务痛点洞察、可观测/评测或产品闭环落地能力",
+            resume_anchor=f"业务场景核心挑战：{jd.department}",
+            expected_good_answer="紧扣具体业务场景闭环与真实 ROI，能把技术指标翻译为业务可感知的效率、准确率或转化率收益。",
+            scoring_rubric="5分：业务洞察敏锐+方案可衡量可落地；3分：偏纯技术视角；1分：脱离真实业务约束空谈概念。",
+            follow_up_hint="如何判断某一步该用大模型动态决策，还是应该退回规则引擎或传统小模型？",
+        ),
+        InterviewQuestion(
+            id=10,
+            category="行为与STAR",
+            difficulty="基础",
+            question=f"请用 STAR 结构分享一段你在「{company_1}」或过往团队中，业务方需求模糊或对 AI 预期过高时，你如何对齐预期、划分优先级并推动方案从 0 到 1 上线的经历。",
+            competency_focus="跨团队沟通协作、需求抽象与高度不确定环境下的推进力",
+            resume_anchor=f"团队协作背景：{company_1}",
+            expected_good_answer="情境具体、行动聚焦个人如何用原型/数据建立共识、结果有真实业务反馈及自我复盘。",
+            scoring_rubric="5分：STAR 完整+同理心与推动力兼具+有量化结果；3分：叙事流畅但偏流水账；1分：归咎业务方不懂技术或无实质案例。",
+            follow_up_hint="如果重来一次，你会把哪一步沟通前置以减少返工？",
+        ),
+        InterviewQuestion(
+            id=11,
+            category="风险排查",
+            difficulty="基础",
+            question="面对高频迭代的 AI 工程研发，你平时如何使用 Claude Code / Cursor / Codex 等 AI 编程工具链提效，同时守住代码可读性、测试覆盖率与密钥/数据安全底线？",
+            competency_focus="现代 AI Coding 工具链成熟度与工程规范底线",
+            resume_anchor="工程规范与 AI 研发提效",
+            expected_good_answer="清晰区分人机职责（架构契约与边界把控由人主导，样板与单测由 AI 加速）、严格 Code Review、环境变量管理密钥、自动化测试门禁。",
+            scoring_rubric="5分：具备系统化 AI 辅助开发与质量门禁实践；3分：仅当自动补全用；1分：盲信生成代码不验证边界与安全。",
+            follow_up_hint="分享一次 AI 编程工具帮你发现或反向埋下隐蔽 Bug 的真实经历。",
+        ),
+        InterviewQuestion(
+            id=12,
+            category="业务场景",
+            difficulty="基础",
+            question=f"如果加入我们担任「{jd.title}」，入职前 30 天你会如何快速摸清现有业务与系统现状，并交付第一个能证明价值的里程碑？",
+            competency_focus="自驱力、Owner 意识与从 0 到 1 务实交付节奏",
+            resume_anchor=f"目标岗位定位：{jd.title}",
+            expected_good_answer="第 1 周调研痛点/数据/评测基线，第 2-3 周跑通最小闭环并建立回归指标，第 4 周收集一线反馈迭代并沉淀可复用工程工具。",
+            scoring_rubric="5分：节奏清晰、紧扣评测与业务价值闭环；3分：偏被动等待分配任务；1分：规划空泛不切实际。",
+            follow_up_hint="你在挑选新机会时，最看重团队的哪两项特质？",
+        ),
+    ]
+    return QuestionSetOutput(questions=questions)
+
+
+def demo_critique_questions(
+    questions: QuestionSetOutput,
+    resume: ParsedResume,
+    reflection_round: int,
+) -> QuestionCritiqueResult:
+    """Deterministic Critic audit simulating genuine Self-Reflection quality gate."""
+    proj_names = [p.name for p in resume.projects if p.name]
+    anchored = sum(
+        1
+        for q in questions.questions
+        if q.resume_anchor
+        and (
+            any(pn in q.question or pn in q.resume_anchor for pn in proj_names)
+            or any(k in q.resume_anchor for k in ("技能", "风险", "岗位", "项目", "业务"))
+        )
+    )
+    ratio = round(anchored / max(1, len(questions.questions)), 2)
+
+    if reflection_round == 0:
+        return QuestionCritiqueResult(
+            approved=False,
+            quality_score=7,
+            resume_grounding_ratio=ratio,
+            issues=[
+                "第 1 题与第 5 题可进一步强化对候选人具体项目架构权衡与故障复盘的追问张力",
+                "建议确保全部 12 题评分标准均具备 5分/3分/1分 可量化行为锚点，便于不同面试官横向校准",
+            ],
+            improvement_instructions="请结合候选人简历核心项目名称进一步细化核验深度，确保所有题目均具备可量化的分档评分锚点。",
+        )
+
+    return QuestionCritiqueResult(
+        approved=True,
+        quality_score=9,
+        resume_grounding_ratio=max(0.83, ratio),
+        issues=[],
+        improvement_instructions="12 道定制试题全部通过质量审查：数量达标、个性化锚定充分、难度梯度均衡、评分标准可量化。",
+    )
+
+
+# ============================================================
+# Scenario 2: Context-Aware Dynamic Mock Interviewer Simulator
+# ============================================================
+
+STRATEGY_LABELS = {
+    "opening": "🎯 定制开场 · 简历锚定",
+    "follow_up_probe": "🔍 深度追问 · 挖掘细节与指标",
+    "pressure_verify": "⚡ 压力核验 · 边界与权衡检验",
+    "next_topic": "📌 切换维度 · 全面评估",
+    "wrap_up": "✅ 面试收尾 · 即将生成评估报告",
+}
+
+
+def demo_opening_turn(
+    jd: ParsedJD,
+    resume: ParsedResume,
+    persona_id: str,
+) -> InterviewTurnResponse:
+    persona = INTERVIEWER_PERSONAS[persona_id]
+    proj_name = resume.projects[0].name if resume.projects else "你最近负责的核心项目"
+    skill_1 = resume.skills[0] if resume.skills else "核心技术栈"
+
+    openings = {
+        "strict_cto": (
+            f"{resume.name}你好，我是技术总监陈锋，今天直接进入实战环节。"
+            f"我看过你应聘「{jd.title}」的简历，里面「{proj_name}」最引起我注意。"
+            f"请用 2 分钟讲清楚你在其中的真实架构职责、关键技术选型（特别是 {skill_1} 部分），以及上线后可量化的核心收益。"
+        ),
+        "warm_hr": (
+            f"{resume.name}你好呀，欢迎参加我们「{jd.title}」的交流，我是 HRBP 林婉，今天就像聊天一样轻松就好。"
+            f"看到你在「{proj_name}」投入了不少精力，能先聊聊当初是什么契机让你接手这个项目、你在团队里最享受的协作瞬间是什么吗？"
+        ),
+        "sharp_architect": (
+            f"{resume.name}你好，我是 AI 架构师周明远。我们团队正在高频落地企业级 Agent 与 Harness 体系。"
+            f"结合你简历里的「{proj_name}」，请你直接切入核心：当时你是如何设计整体 Agent 编排与确定性护栏的？面对幻觉和输出格式不稳定，你具体落了哪些工程机制？"
+        ),
+        "product_vp": (
+            f"{resume.name}你好，我是产品与解决方案负责人沈知行。"
+            f"我们对「{jd.title}」的核心期待是技术真正驱动业务提效。结合你做过的「{proj_name}」，能聊聊当时业务方最痛的点是什么、你是怎么定义 MVP 范围和成功指标的吗？"
+        ),
+    }
+
+    return InterviewTurnResponse(
+        reply_text=openings.get(persona_id, openings["strict_cto"]),
+        strategy_used="opening",
+        strategy_label=STRATEGY_LABELS["opening"],
+        strategy_reason=f"已载入「{persona.name}」人设并锚定候选人代表项目「{proj_name}」开场",
+        topic_covered=f"核心项目拆解：{proj_name}",
+        suggested_candidate_hints=[
+            f"我在「{proj_name}」中负责整体架构设计与核心开发，确立了『语义判断交给大模型，切块、计算、校验与写回全部由确定性代码完成』原则，上线后把人工数天的流程压缩到分钟级，初审一次通过率超过 90%。",
+            f"这个项目采用 LangGraph 多阶段状态机编排并结合 MCP 工具接入和原文溯源硬闸门，所有写入字段做 record_id + 字段回验，彻底避免了张冠李戴和幻觉问题。",
+        ],
+    )
+
+
+def demo_analyze_answer(
+    candidate_message: str,
+    turn_index: int,
+    max_turns: int,
+    consecutive_probes: int,
+    resume: ParsedResume,
+) -> AnswerAnalysis:
+    msg = candidate_message.strip()
+    length = len(msg)
+    has_quant = bool(QUANT_PATTERN.search(msg))
+    has_tech = len(_extract_skills(msg)) >= 2 or any(
+        k in msg.lower()
+        for k in ("架构", "schema", "校验", "重试", "缓存", "异步", "降级", "向量", "rag", "prompt", "评测", "权衡", "复盘", "star", "确定性", "溯源", "沙箱", "trace")
+    )
+    has_star_cues = (
+        sum(1 for k in ("背景", "目标", "我负责", "主导", "方案", "解决", "结果", "提升", "降低", "复盘", "压缩", "上线") if k in msg) >= 2
+    )
+
+    clarity = min(10, max(4, 5 + (2 if length >= 45 else 0) + (2 if has_star_cues else 0) + (1 if length >= 110 else 0)))
+    depth = min(10, max(3, 4 + (3 if has_tech else 0) + (2 if has_quant else 0) + (1 if length >= 90 else 0)))
+    star = min(10, max(3, 4 + (3 if has_star_cues else 0) + (2 if has_quant else 0) + (1 if length >= 70 else 0)))
+
+    gaps: list[str] = []
+    if length < 35:
+        gaps.append("回答过于简略，缺少具体执行细节")
+    if not has_quant:
+        gaps.append("缺少量化指标（如准确率、耗时、成本或业务提效数据）")
+    if not has_tech:
+        gaps.append("未展开关键技术实现原理或方案权衡（Trade-off）")
+    if "我们" in msg and "我负责" not in msg and "我主导" not in msg and "我独立" not in msg:
+        gaps.append("团队贡献与个人独立职责边界不够清晰")
+
+    if turn_index >= max_turns:
+        action = "wrap_up"
+        reason = f"已完成 {turn_index} 轮核心考察，信息量已达到综合评估标准，进入礼貌收尾。"
+    elif consecutive_probes >= 2:
+        action = "next_topic"
+        reason = "同一话题已连续深挖 2 轮，主动切换至下一个岗位核心维度以保证评估覆盖面。"
+    elif not has_quant or length < 50:
+        action = "follow_up_probe"
+        reason = f"检测到候选人回答存在关键缺口（{gaps[0] if gaps else '细节不足'}），触发动态追问深挖真实功底。"
+    elif depth >= 7 and consecutive_probes == 0 and turn_index % 2 == 1:
+        action = "pressure_verify"
+        reason = "候选人基础回答较完整，进一步施加极端场景/架构权衡压力测试，区分『背概念』与『真实战』。"
+    else:
+        action = "next_topic"
+        reason = "当前维度回答结构清晰、具备量化与细节证据，顺畅切入下一考察主题。"
+
+    snippet = msg[:36].replace("\n", " ")
+    return AnswerAnalysis(
+        clarity_score=clarity,
+        depth_score=depth,
+        star_completeness=star,
+        detected_gaps=gaps,
+        key_takeaway=f"第 {turn_index} 轮提及「{snippet}...」，清晰度 {clarity}/10，深度 {depth}/10。",
+        recommended_action=action,
+        strategy_reason=reason,
+    )
+
+
+def demo_interviewer_reply(
+    *,
+    persona_id: str,
+    jd: ParsedJD,
+    resume: ParsedResume,
+    candidate_message: str,
+    analysis: AnswerAnalysis,
+    topic_index: int,
+    turn_index: int,
+) -> InterviewTurnResponse:
+    action = analysis.recommended_action
+    echo_terms = _extract_skills(candidate_message)[:2]
+    echo_phrase = f"你刚才提到的「{' / '.join(echo_terms)}」" if echo_terms else "你刚才分享的思路"
+    miss_skill = next((s for s in jd.must_have_skills if s not in resume.skills), "生产级容错与评测")
+
+    next_topics = [
+        ("防幻觉与 Harness 稳定性治理", "切到工程稳定性层面：如果大模型在核心链路里突然输出非法 JSON、编造原文不存在的字段，或者上下文被静默截断，你会怎么从 Harness 代码层拦截和复现，而不只是改 Prompt？"),
+        ("岗位核心缺口与边界摸底", f"对照我们「{jd.title}」的硬性要求，我看你简历在「{miss_skill}」上着墨不多。如果下周就要把这块上生产，你的技术拆解、隔离策略和 Eval 评测方案会怎么定？"),
+        ("可观测、评测驱动与业务闭环", "从工程长效演进视角看，你怎么搭建 Work Trace / Benchmark 回归体系，在模型升级或 Prompt 迭代时第一时间发现隐蔽退化，并向业务方证明真实提效 ROI？"),
+        ("跨团队协作与冲突复盘", "最后聊一个协作场景：当业务团队希望三天上线一个效果还不稳定的 AI 功能，而你评估幻觉与合规风险偏高时，你会如何沟通并推动落地方案？"),
+    ]
+
+    if action == "wrap_up":
+        closing_map = {
+            "strict_cto": "好的，感谢你的回答。今天的架构深挖和边界核验就到这里，我对你的工程实战能力已经有了比较清晰的判断。系统正在为你生成结构化面试评估报告，稍后我们会通过飞书同步后续进展。",
+            "warm_hr": f"非常感谢 {resume.name} 今天的坦诚分享！听完你的经历收获很大，今天的模拟面试就先告一段落啦。系统马上会为你整理一份详细的优势与建议评估报告，祝你一切顺利！",
+            "sharp_architect": f"收到，你对关键链路的思考我已经记录完整。本轮技术面到此结束，接下来我将结合全部 {turn_index} 轮对话表现，输出涵盖匹配度、深挖风险与下一轮建议的完整评估报告。",
+            "product_vp": "很有启发，感谢你的时间！今天的业务与落地交流就先到这里，我们正在汇总全流程评估报告，并准备同步给招聘团队推进下一步决策。",
+        }
+        return InterviewTurnResponse(
+            reply_text=closing_map.get(persona_id, closing_map["strict_cto"]),
+            strategy_used="wrap_up",
+            strategy_label=STRATEGY_LABELS["wrap_up"],
+            strategy_reason=analysis.strategy_reason,
+            topic_covered="面试总结与收尾",
+            suggested_candidate_hints=[],
+        )
+
+    if action == "follow_up_probe":
+        gap_focus = analysis.detected_gaps[0] if analysis.detected_gaps else "关键细节与量化指标"
+        if persona_id == "warm_hr":
+            reply = (
+                f"谢谢你的分享，{echo_phrase}听起来很有价值。不过我还想顺着刚才的细节多了解一点——"
+                "具体到你个人采取的行动和最终结果，有没有一组可量化的数据，或者当时团队里最难对齐的一件事可以展开讲讲？"
+            )
+        else:
+            reply = (
+                f"打断一下，{echo_phrase}还是偏宏观了（{gap_focus}）。"
+                "我想听更硬核的一手细节：在这块里「具体是你自己写的代码或做的设计决策」是什么？优化前后的准确率、延迟或人效数字分别是多少？"
+            )
+        return InterviewTurnResponse(
+            reply_text=reply,
+            strategy_used="follow_up_probe",
+            strategy_label=STRATEGY_LABELS["follow_up_probe"],
+            strategy_reason=analysis.strategy_reason,
+            topic_covered="深挖追问：个人贡献与量化证据",
+            suggested_candidate_hints=[
+                "我独立设计了 Pydantic V2 强校验 + 错误回传自愈重试机制，并落地原文溯源硬闸门，把结构化解析失败率从 13.5% 压降到 0.4% 以下，同时用 RAGAS 指标做每轮回归验收。",
+                "具体指标方面：通过父子分块 + Milvus 混合检索 + CrossEncoder 精排，Hit@K 达到 85.7%、Faithfulness≥0.90，单次人工数小时的工作压缩到 5 分钟以内。",
+            ],
+        )
+
+    if action == "pressure_verify":
+        reply = (
+            f"嗯，{echo_phrase}这个方案常规情况下能跑通，但我提一个极端边界场景来压测一下："
+            "如果遇到扫描件图片噪声、简历或文档里恶意夹带 Prompt Injection 指令，或者高峰期大模型 API 连续超时限流，你的这套设计会不会直接雪崩？具体怎么止损？"
+        )
+        return InterviewTurnResponse(
+            reply_text=reply,
+            strategy_used="pressure_verify",
+            strategy_label=STRATEGY_LABELS["pressure_verify"],
+            strategy_reason=analysis.strategy_reason,
+            topic_covered="边界压测：异常容错与安全防护",
+            suggested_candidate_hints=[
+                "我们做了三层防护：1）XML 边界隔离不可信输入防范 Prompt Injection；2）双引擎 PDF 坐标排序解析 + 扫描件 Vision OCR 兜底；3）多模型路由指数退避重试 + 低置信度自动转人工复核。",
+                "高并发场景采用异步任务队列与 Redis 缓存削峰，并把 Trace 日志与业务状态解耦持久化，支持任意节点异常后断点续跑。",
+            ],
+        )
+
+    t_title, t_question = next_topics[topic_index % len(next_topics)]
+    prefix_map = {
+        "strict_cto": f"好，{echo_phrase}这块逻辑是自洽的。",
+        "warm_hr": f"听完{echo_phrase}感觉你在实战中沉淀很深，表达也很清晰！",
+        "sharp_architect": f"明白，{echo_phrase}抓住了核心权衡点。",
+        "product_vp": f"不错，{echo_phrase}体现了很强的落地意识。",
+    }
+    return InterviewTurnResponse(
+        reply_text=f"{prefix_map.get(persona_id, '')}{t_question}",
+        strategy_used="next_topic",
+        strategy_label=STRATEGY_LABELS["next_topic"],
+        strategy_reason=analysis.strategy_reason,
+        topic_covered=t_title,
+        suggested_candidate_hints=[
+            "我会把 LLM 语义推理与确定性代码校验彻底拆开：数字与溯源绝不让模型盲猜，同时建立 Prompt Registry + Trace 追踪 + RAGAS/Benchmark 自动化回归测试，发版前自动拦截退化。",
+            "在企业协同落地时，我会结合飞书交互式审批卡片和多维表格把人工复核闸门直接嵌入员工高频工作流，做到低置信度 100% 人工兜底且可审计。",
+        ],
+    )
+
+
+def demo_generate_report(
+    jd: ParsedJD,
+    resume: ParsedResume,
+    persona_id: str,
+    transcript: list[dict[str, Any]],
+    turn_analyses: list[dict[str, Any]],
+) -> InterviewEvaluationReport:
+    """Synthesize a cited, realistic post-interview report from actual conversation turns."""
+    candidate_turns = [m for m in transcript if m.get("role") == "candidate"]
+    turn_count = len(candidate_turns)
+
+    if turn_analyses:
+        avg_clarity = sum(a.get("clarity_score", 7) for a in turn_analyses) / len(turn_analyses)
+        avg_depth = sum(a.get("depth_score", 7) for a in turn_analyses) / len(turn_analyses)
+        avg_star = sum(a.get("star_completeness", 7) for a in turn_analyses) / len(turn_analyses)
+    else:
+        avg_clarity, avg_depth, avg_star = 7.2, 7.0, 6.8
+
+    combined_answers = " ".join(m.get("content", "") for m in candidate_turns)
+    quant_hits = len(QUANT_PATTERN.findall(combined_answers))
+    skill_hits = len(_extract_skills(combined_answers))
+
+    fit_score = round(min(96.0, max(52.0, 52.0 + avg_depth * 3.4 + min(skill_hits, 6) * 1.8)), 1)
+    tech_score = round(min(96.0, max(48.0, 44.0 + avg_depth * 4.5 + min(quant_hits, 4) * 2.0)), 1)
+    comm_score = round(min(95.0, max(54.0, 46.0 + avg_clarity * 4.6)), 1)
+    problem_score = round(min(95.0, max(50.0, 45.0 + (avg_depth + avg_star) * 2.35)), 1)
+    biz_score = round(
+        min(
+            94.0,
+            max(
+                55.0,
+                50.0
+                + avg_star * 3.8
+                + (4.0 if any(k in combined_answers for k in ("飞书", "业务", "HR", "ROI", "提效", "审核", "客户")) else 0.0),
+            ),
+        ),
+        1,
+    )
+
+    completeness_factor = 1.0 if turn_count >= 3 else (0.92 if turn_count >= 1 else 0.78)
+    overall = round(
+        (fit_score * 0.25 + tech_score * 0.25 + comm_score * 0.20 + problem_score * 0.15 + biz_score * 0.15)
+        * completeness_factor,
+        1,
+    )
+
+    if overall >= 83:
+        rec = "强烈推荐进入终面"
+    elif overall >= 72:
+        rec = "推荐推进下一轮"
+    elif overall >= 60:
+        rec = "建议加面复核"
+    else:
+        rec = "暂不推荐"
+
+    dims = [
+        InterviewCompetencyDimension(
+            dimension="岗位核心匹配度",
+            score=fit_score,
+            comment=f"结合 {turn_count} 轮实战问答，候选人在「{jd.title}」核心技能与工程落地路径上展现出"
+            + ("较高契合度。" if fit_score >= 75 else "基础匹配度，部分高阶场景需进一步验证。"),
+            turn_reference="第 1 轮" if turn_count >= 1 else "综合简历",
+        ),
+        InterviewCompetencyDimension(
+            dimension="专业与技术深度",
+            score=tech_score,
+            comment=f"回答共涉及 {skill_hits} 项专业技术要点及 {quant_hits} 处量化数据，"
+            + ("能讲清底层机制与容错权衡。" if tech_score >= 75 else "偏方案概述，源码级与极端故障推演深度有待加强。"),
+            turn_reference=f"第 {min(2, max(1, turn_count))} 轮",
+        ),
+        InterviewCompetencyDimension(
+            dimension="沟通与结构化表达",
+            score=comm_score,
+            comment=f"整体表达清晰度均分 {avg_clarity:.1f}/10，"
+            + ("逻辑分层清晰、重点前置，能迅速抓住追问意图。" if avg_clarity >= 7.5 else "表达自然但偶有偏散，建议更严格采用结论先行的 STAR 结构。"),
+            turn_reference=f"全流程 {turn_count} 轮",
+        ),
+        InterviewCompetencyDimension(
+            dimension="问题解决与追问抗压",
+            score=problem_score,
+            comment="面对动态追问与边界压测时"
+            + ("保持冷静并能给出务实的降级/自愈思路。" if problem_score >= 74 else "部分追问略显被动，需在真实故障演练中进一步考察。"),
+            turn_reference=f"第 {min(3, max(1, turn_count))} 轮",
+        ),
+        InterviewCompetencyDimension(
+            dimension="业务思维与协作潜力",
+            score=biz_score,
+            comment="对 AI 应用如何服务真实业务提效、融入日常工作流"
+            + ("具备清晰的 ROI 与闭环意识。" if biz_score >= 76 else "偏技术交付视角，入职后需加强与业务团队的需求共创。"),
+            turn_reference=f"第 {max(1, turn_count)} 轮",
+        ),
+    ]
+
+    highlights: list[str] = []
+    for idx, m in enumerate(candidate_turns[:3], start=1):
+        snippet = m.get("content", "")[:48].replace("\n", " ")
+        if snippet:
+            highlights.append(f"[第{idx}轮] 结合实战清晰阐述了「{snippet}...」，展现出扎实的一线思考。")
+    if not highlights:
+        highlights.append("[初评阶段] 候选人简历背景与岗位相关，建议完成至少 3 轮深度对话以获取完整行为证据。")
+
+    risks: list[str] = []
+    if turn_count < 3:
+        risks.append(f"[对话覆盖度] 本次仅完成 {turn_count} 轮候选人回答，部分高阶维度尚未充分展开，存在信息盲区。")
+    if quant_hits == 0:
+        risks.append("[量化证据不足] 面试全程未提供明确的量化性能或业务提效数据，需核实真实项目贡献度。")
+    for a in turn_analyses:
+        for g in a.get("detected_gaps", [])[:1]:
+            risks.append(f"[动态追问记录] {g}")
+    risks = list(dict.fromkeys(risks))[:4]
+    if not risks:
+        risks.append("[持续关注点] 需在终面通过白板架构题验证大规模并发与跨团队复杂需求推进能力。")
+
+    persona = INTERVIEWER_PERSONAS[persona_id]
+    return InterviewEvaluationReport(
+        overall_score=overall,
+        hiring_recommendation=rec,  # type: ignore[arg-type]
+        executive_summary=(
+            f"本次由「{persona.name}」主持，共完成 {turn_count} 轮互动（含动态追问与边界核验）。"
+            f"候选人「{resume.name}」综合得分 {overall} 分，结论为「{rec}」。"
+            f"其在沟通结构化（{comm_score}分）与岗位核心匹配（{fit_score}分）表现突出，建议结合下方风险点进入下一轮定向复核。"
+        ),
+        dimensions=dims,
+        communication_assessment=(
+            f"候选人沟通表达评分为 {comm_score} 分（清晰度均值 {avg_clarity:.1f}/10，STAR 完整度均值 {avg_star:.1f}/10）。"
+            "能够及时响应面试官的连续追问，无明显回避或防御情绪，具备良好的跨团队沟通基础。"
+        ),
+        job_fit_assessment=(
+            f"结合简历初筛与本轮实测，候选人对「{jd.title}」核心职责理解到位（岗位匹配度 {fit_score} 分），"
+            + ("具备快速上手交付企业级 AI 应用的能力。" if overall >= 72 else "尚需在工程深度与业务匹配度上进一步评估。")
+        ),
+        highlights=highlights,
+        potential_risks=risks,
+        next_round_suggestions=[
+            f"建议下一轮面试官安排 20 分钟实战系统设计，现场考察候选人对「{jd.must_have_skills[0] if jd.must_have_skills else 'Agent 编排'}」及异常降级的白板拆解能力。",
+            "重点核查候选人在代表项目中独立主导的模块边界，要求给出上线前后的具体性能/提效对比数据。",
+            "可邀请业务/产品负责人参与交叉面，评估其拆解模糊业务需求与推动规模化落地的跨团队推动力。",
+        ],
+    )

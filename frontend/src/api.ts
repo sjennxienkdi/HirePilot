@@ -1,0 +1,222 @@
+import type {
+  CandidateItem,
+  DashboardData,
+  FeishuEventLogItem,
+  InterviewSessionItem,
+  InterviewerPersona,
+  JobDescriptionItem,
+  VectorSearchHit,
+} from './types';
+
+async function request<T>(url: string, options?: RequestInit): Promise<T> {
+  const res = await fetch(url, options);
+  if (!res.ok) {
+    let detail = `请求失败 (${res.status})`;
+    try {
+      const data = await res.json();
+      if (data?.detail) detail = typeof data.detail === 'string' ? data.detail : JSON.stringify(data.detail);
+    } catch {
+      // ignore
+    }
+    throw new Error(detail);
+  }
+  return res.json() as Promise<T>;
+}
+
+export const api = {
+  getDashboard: () => request<DashboardData>('/api/dashboard'),
+
+  loadDemoSamples: () =>
+    request<{ ok: boolean; jd: JobDescriptionItem; jds_loaded?: number; newly_created: number; candidates: CandidateItem[] }>(
+      '/api/demo/load-samples',
+      { method: 'POST' },
+    ),
+
+  rescreenSamplesForJD: (jdId: string) => {
+    const fd = new FormData();
+    fd.append('jd_id', jdId);
+    return request<{ ok: boolean; jd_id: string; newly_created: number; candidates: CandidateItem[] }>(
+      '/api/screening/rescreen-samples',
+      { method: 'POST', body: fd },
+    );
+  },
+
+  vectorSearch: (query: string, top_k = 5, jd_id?: string) =>
+    request<{ query: string; backend: string; results: VectorSearchHit[] }>('/api/vector/search', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ query, top_k, jd_id: jd_id || null }),
+    }),
+
+  // JDs
+  listJDs: () => request<{ items: JobDescriptionItem[] }>('/api/jds'),
+
+  createJD: (payload: { title?: string; department?: string; raw_text: string }) =>
+    request<{ jd: JobDescriptionItem }>('/api/jds', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
+  uploadJDFile: (file: File, department = 'AI 效能工程部') => {
+    const fd = new FormData();
+    fd.append('file', file);
+    fd.append('department', department);
+    return request<{ jd: JobDescriptionItem }>('/api/jds/upload', { method: 'POST', body: fd });
+  },
+
+  // Scenario 1: Screening
+  uploadResumes: (jdId: string, files: File[], autoPushFeishu = false) => {
+    const fd = new FormData();
+    fd.append('jd_id', jdId);
+    fd.append('auto_push_feishu', String(autoPushFeishu));
+    files.forEach((f) => fd.append('files', f));
+    return request<{
+      jd_id: string;
+      processed_count: number;
+      error_count: number;
+      candidates: CandidateItem[];
+      errors: { filename: string; error: string }[];
+    }>('/api/screening/upload', { method: 'POST', body: fd });
+  },
+
+  listCandidates: (jdId?: string) =>
+    request<{ items: CandidateItem[] }>(jdId ? `/api/candidates?jd_id=${encodeURIComponent(jdId)}` : '/api/candidates'),
+
+  getCandidateDetail: (candidateId: string) =>
+    request<{ candidate: CandidateItem; jd: JobDescriptionItem | null }>(`/api/candidates/${candidateId}`),
+
+  updateCandidateStatus: (candidateId: string, pipeline_status: string) =>
+    request<{ candidate: CandidateItem }>(`/api/candidates/${candidateId}/status`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pipeline_status }),
+    }),
+
+  deleteCandidate: (candidateId: string) =>
+    request<{ ok: boolean }>(`/api/candidates/${candidateId}`, { method: 'DELETE' }),
+
+  // Scenario 2: Mock Interview
+  getPersonas: () => request<{ personas: InterviewerPersona[] }>('/api/interview/personas'),
+
+  listInterviewSessions: () => request<{ items: InterviewSessionItem[] }>('/api/interview/sessions'),
+
+  startInterview: (payload: { jd_id: string; candidate_id: string; persona_id: string; max_turns: number }) =>
+    request<{ session: InterviewSessionItem }>('/api/interview/sessions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
+  quickUploadStartInterview: (payload: {
+    jdText: string;
+    jdFile?: File | null;
+    resumeFile: File;
+    personaId: string;
+    maxTurns: number;
+  }) => {
+    const fd = new FormData();
+    fd.append('jd_text', payload.jdText);
+    if (payload.jdFile) fd.append('jd_file', payload.jdFile);
+    fd.append('resume_file', payload.resumeFile);
+    fd.append('persona_id', payload.personaId);
+    fd.append('max_turns', String(payload.maxTurns));
+    return request<{ session: InterviewSessionItem }>('/api/interview/sessions/quick-upload', {
+      method: 'POST',
+      body: fd,
+    });
+  },
+
+  sendInterviewMessage: (sessionId: string, message: string) =>
+    request<{ session: InterviewSessionItem; latest_analysis: any }>(
+      `/api/interview/sessions/${sessionId}/message`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ message }),
+      },
+    ),
+
+  endInterview: (sessionId: string) =>
+    request<{ session: InterviewSessionItem }>(`/api/interview/sessions/${sessionId}/end`, {
+      method: 'POST',
+    }),
+
+  synthesizeTTS: async (text: string, persona_id: string): Promise<Blob | null> => {
+    try {
+      const res = await fetch('/api/tts/synthesize', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text, persona_id }),
+      });
+      if (res.status === 200) {
+        return await res.blob();
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  },
+
+  // Feishu Bonus
+  getFeishuStatus: () =>
+    request<{
+      webhook_live: boolean;
+      bitable_live: boolean;
+      mode: string;
+      bitable_rows: any[];
+      logs: FeishuEventLogItem[];
+    }>('/api/feishu/status'),
+
+  pushScreeningCard: (candidate_id: string, sync_bitable = true) =>
+    request<{ ok: boolean; mode: string; card_log: FeishuEventLogItem }>('/api/feishu/push-screening', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ candidate_id, sync_bitable }),
+    }),
+
+  pushInterviewCard: (candidate_id: string, session_id: string, sync_bitable = true) =>
+    request<{ ok: boolean; mode: string; card_log: FeishuEventLogItem }>('/api/feishu/push-interview', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ candidate_id, session_id, sync_bitable }),
+    }),
+
+  syncBitable: (candidate_id: string) =>
+    request<{ ok: boolean; log: FeishuEventLogItem }>('/api/feishu/sync-bitable', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ candidate_id, sync_bitable: true }),
+    }),
+
+  triggerFeishuCardCallback: (action: string, candidate_id: string, operator = '技术负责人(飞书卡片点击)') =>
+    request<{ ok: boolean; toast: { type: string; content: string }; new_status: string; status_label: string }>(
+      '/api/feishu/webhook/card',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          operator,
+          action: { value: { action, candidate_id } },
+        }),
+      },
+    ),
+
+  simulateChatOps: (text: string, operator = 'HRBP 负责人') =>
+    request<{ ok: boolean; command: string; reply: string }>('/api/feishu/chatops/simulate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text, operator }),
+    }),
+
+  // Settings & Prompts
+  getSettings: () => request<any>('/api/settings'),
+  updateSettings: (patch: Record<string, any>) =>
+    request<{ ok: boolean; settings: any }>('/api/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    }),
+  testLLM: () => request<{ ok: boolean; message: string }>('/api/settings/test-llm', { method: 'POST' }),
+  getPrompts: () => request<{ prompts: any[]; personas: InterviewerPersona[] }>('/api/prompts'),
+};

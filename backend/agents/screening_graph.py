@@ -1,0 +1,327 @@
+"""Scenario 1: LangGraph Multi-Agent Screening, Grounding & Question-Reflection Workflow.
+
+Graph topology:
+    [parse_resume]
+          │
+          ▼
+    [vector_index] (ChromaDB persistence + semantic similarity + RAG top-K evidence recall)
+          │
+          ▼
+    [match_and_score] (5-dim rubric + RedFlag scan + Harness Evidence Grounding & Score Calibration)
+          │
+          ▼
+    [generate_questions] (≥10 tailored questions with rubrics & follow-up hints)
+          │
+          ▼
+    [critic_reflect] ──(approved=False & round < 1)──► [generate_questions] (Self-Reflection Loop)
+          │
+     (approved=True)
+          ▼
+        [END]
+"""
+
+from __future__ import annotations
+
+import json
+import time
+from datetime import datetime, timezone
+from typing import Any, Literal, TypedDict
+
+from langgraph.graph import END, StateGraph
+
+from backend.agents.local_intelligence import (
+    demo_critique_questions,
+    demo_generate_questions,
+    demo_match_and_score,
+    demo_parse_jd,
+    demo_parse_resume,
+)
+from backend.core.vector_store import vector_store
+from backend.harness.grounding import calibrate_evaluation
+from backend.harness.llm_gateway import llm_gateway
+from backend.models.schemas import (
+    CalibratedMatchingEvaluation,
+    HarnessStepTrace,
+    ParsedJD,
+    ParsedResume,
+    QuestionCritiqueResult,
+    QuestionSetOutput,
+    RawMatchingEvaluation,
+)
+from backend.prompts.templates import PROMPTS
+
+
+class ScreeningState(TypedDict, total=False):
+    candidate_id: str
+    jd_id: str
+    filename: str
+    raw_jd_text: str
+    raw_resume_text: str
+    parsed_jd: dict[str, Any]
+    parsed_resume: dict[str, Any]
+    semantic_similarity: float
+    rag_chunks: list[str]
+    evaluation: dict[str, Any]
+    questions: list[dict[str, Any]]
+    critique: dict[str, Any]
+    reflection_round: int
+    traces: list[dict[str, Any]]
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def parse_job_description(
+    raw_jd_text: str,
+    title_hint: str | None = None,
+    department_hint: str | None = None,
+) -> tuple[ParsedJD, HarnessStepTrace]:
+    """Parse raw JD text into structured ParsedJD contract via Harness LLM Gateway."""
+    user_prompt = (
+        f"<job_description>\n{raw_jd_text[:6000]}\n</job_description>\n"
+        + (f"提示岗位标题：{title_hint}\n" if title_hint else "")
+        + (f"提示所属部门：{department_hint}\n" if department_hint else "")
+    )
+    return llm_gateway.invoke_structured(
+        node_name="parse_jd_agent",
+        schema_cls=ParsedJD,
+        system_prompt=PROMPTS["jd_parser"]["system"],
+        user_prompt=user_prompt,
+        demo_builder=lambda: demo_parse_jd(raw_jd_text, title_hint, department_hint),
+    )
+
+
+def _node_parse_resume(state: ScreeningState) -> ScreeningState:
+    raw_resume = state["raw_resume_text"]
+    filename = state.get("filename", "")
+    user_prompt = f"<resume_text>\n{raw_resume[:9000]}\n</resume_text>"
+
+    parsed, trace = llm_gateway.invoke_structured(
+        node_name="parse_resume_agent",
+        schema_cls=ParsedResume,
+        system_prompt=PROMPTS["resume_parser"]["system"],
+        user_prompt=user_prompt,
+        demo_builder=lambda: demo_parse_resume(raw_resume, filename),
+    )
+    traces = list(state.get("traces", [])) + [trace.model_dump()]
+    return {"parsed_resume": parsed.model_dump(), "traces": traces}
+
+
+def _node_vector_index(state: ScreeningState) -> ScreeningState:
+    started = time.perf_counter()
+    resume = ParsedResume.model_validate(state["parsed_resume"])
+    chunk_count = vector_store.index_candidate(
+        candidate_id=state["candidate_id"],
+        jd_id=state["jd_id"],
+        name=resume.name,
+        raw_text=state["raw_resume_text"],
+        skills=resume.skills,
+        overall_score=0.0,
+    )
+    similarity = vector_store.compute_jd_resume_similarity(
+        state["raw_jd_text"], state["raw_resume_text"]
+    )
+    rag_chunks = vector_store.recall_evidence_chunks(
+        candidate_id=state["candidate_id"],
+        jd_text=state["raw_jd_text"],
+        top_k=5,
+    )
+    latency = max(5, int((time.perf_counter() - started) * 1000))
+    trace = HarnessStepTrace(
+        node="vector_index_rag",
+        status="success",
+        latency_ms=latency,
+        retries=0,
+        detail=(
+            f"已持久化写入 {vector_store.backend_name}（{chunk_count} 个简历语义块），"
+            f"JD-简历向量相似度 {similarity}%，RAG 召回 {len(rag_chunks)} 段高相关证据"
+        ),
+        timestamp=_now_iso(),
+    )
+    traces = list(state.get("traces", [])) + [trace.model_dump()]
+    return {
+        "semantic_similarity": similarity,
+        "rag_chunks": rag_chunks,
+        "traces": traces,
+    }
+
+
+def _node_match_and_score(state: ScreeningState) -> ScreeningState:
+    jd = ParsedJD.model_validate(state["parsed_jd"])
+    resume = ParsedResume.model_validate(state["parsed_resume"])
+    rag_chunks = state.get("rag_chunks", [])
+    raw_resume = state["raw_resume_text"]
+    sim = float(state.get("semantic_similarity", 60.0))
+
+    user_prompt = (
+        f"<job_description_structured>\n{json.dumps(jd.model_dump(), ensure_ascii=False)}\n</job_description_structured>\n\n"
+        f"<resume_structured>\n{json.dumps(resume.model_dump(), ensure_ascii=False)}\n</resume_structured>\n\n"
+        f"<rag_top_evidence_chunks>\n" + "\n---\n".join(rag_chunks) + "\n</rag_top_evidence_chunks>\n\n"
+        f"<resume_text>\n{raw_resume[:7500]}\n</resume_text>"
+    )
+
+    raw_eval, llm_trace = llm_gateway.invoke_structured(
+        node_name="evidence_matcher_agent",
+        schema_cls=RawMatchingEvaluation,
+        system_prompt=PROMPTS["evidence_matcher"]["system"],
+        user_prompt=user_prompt,
+        demo_builder=lambda: demo_match_and_score(jd, resume, raw_resume, rag_chunks),
+    )
+
+    # Harness deterministic Evidence Grounding + Score Calibration + Anti-Bias Audit
+    cal_started = time.perf_counter()
+    calibrated, audit_meta = calibrate_evaluation(raw_eval, raw_resume, sim)
+    vector_store.update_candidate_score(state["candidate_id"], calibrated.overall_score)
+    cal_latency = max(3, int((time.perf_counter() - cal_started) * 1000))
+
+    cal_trace = HarnessStepTrace(
+        node="harness_grounding_calibrator",
+        status="success",
+        latency_ms=cal_latency,
+        retries=0,
+        detail=(
+            f"证据链原文核验率 {int(audit_meta['grounding_rate'] * 100)}%"
+            f"（{audit_meta['verified_dims']}/{audit_meta['total_dims']} 维度精确命中原文），"
+            f"确定性加权校准分 {calibrated.overall_score}（风险扣分 -{audit_meta['risk_penalty']}），"
+            f"反偏见护栏={'通过' if audit_meta['bias_guardrail_passed'] else '告警'}"
+        ),
+        timestamp=_now_iso(),
+    )
+
+    traces = list(state.get("traces", [])) + [llm_trace.model_dump(), cal_trace.model_dump()]
+    return {
+        "evaluation": calibrated.model_dump(),
+        "traces": traces,
+    }
+
+
+def _node_generate_questions(state: ScreeningState) -> ScreeningState:
+    jd = ParsedJD.model_validate(state["parsed_jd"])
+    resume = ParsedResume.model_validate(state["parsed_resume"])
+    evaluation = CalibratedMatchingEvaluation.model_validate(state["evaluation"])
+    critique = state.get("critique") or {}
+    reflection_round = int(state.get("reflection_round", 0))
+    feedback_text = critique.get("improvement_instructions", "") if reflection_round > 0 else ""
+
+    user_prompt = (
+        f"<job_description_structured>\n{json.dumps(jd.model_dump(), ensure_ascii=False)}\n</job_description_structured>\n\n"
+        f"<resume_structured>\n{json.dumps(resume.model_dump(), ensure_ascii=False)}\n</resume_structured>\n\n"
+        f"<matching_evaluation>\n{json.dumps(evaluation.model_dump(), ensure_ascii=False)}\n</matching_evaluation>\n"
+    )
+    if feedback_text:
+        user_prompt += (
+            f"\n<critic_reflection_feedback>\n上一轮生成的试题未通过审校，请严格依据以下反思意见重写并强化质量：\n"
+            f"{feedback_text}\n发现问题：{critique.get('issues', [])}\n</critic_reflection_feedback>"
+        )
+
+    q_output, trace = llm_gateway.invoke_structured(
+        node_name=f"question_generator_r{reflection_round + 1}",
+        schema_cls=QuestionSetOutput,
+        system_prompt=PROMPTS["question_generator"]["system"],
+        user_prompt=user_prompt,
+        demo_builder=lambda: demo_generate_questions(jd, resume, evaluation, feedback_text),
+        temperature=0.35,
+    )
+    if reflection_round > 0 and trace.status == "success":
+        trace.status = "reflected"
+        trace.detail = f"根据 Critic 反思建议完成第 {reflection_round + 1} 轮题库重写（共 {len(q_output.questions)} 道定制题）"
+
+    traces = list(state.get("traces", [])) + [trace.model_dump()]
+    return {
+        "questions": [q.model_dump() for q in q_output.questions],
+        "traces": traces,
+    }
+
+
+def _node_critic_reflect(state: ScreeningState) -> ScreeningState:
+    resume = ParsedResume.model_validate(state["parsed_resume"])
+    q_output = QuestionSetOutput(questions=state["questions"])
+    reflection_round = int(state.get("reflection_round", 0))
+
+    user_prompt = (
+        f"<resume_projects_and_skills>\n项目: {[p.name for p in resume.projects]}\n技能: {resume.skills}\n</resume_projects_and_skills>\n\n"
+        f"<generated_questions>\n{json.dumps([q.model_dump() for q in q_output.questions], ensure_ascii=False)}\n</generated_questions>"
+    )
+
+    critique, trace = llm_gateway.invoke_structured(
+        node_name=f"question_critic_reflect_r{reflection_round + 1}",
+        schema_cls=QuestionCritiqueResult,
+        system_prompt=PROMPTS["question_critic"]["system"],
+        user_prompt=user_prompt,
+        demo_builder=lambda: demo_critique_questions(q_output, resume, reflection_round),
+        temperature=0.1,
+    )
+    trace.status = "success" if critique.approved else "reflected"
+    trace.detail = (
+        f"Critic 质量审校分 {critique.quality_score}/10，简历锚定率 {int(critique.resume_grounding_ratio * 100)}%，"
+        + ("审校通过 ✅" if critique.approved else f"触发自反思重写 🔁（{critique.issues[0] if critique.issues else '提升针对性'}）")
+    )
+
+    traces = list(state.get("traces", [])) + [trace.model_dump()]
+    return {
+        "critique": critique.model_dump(),
+        "reflection_round": reflection_round + 1,
+        "traces": traces,
+    }
+
+
+def _route_after_critic(state: ScreeningState) -> Literal["generate_questions", "__end__"]:
+    critique = state.get("critique") or {}
+    approved = bool(critique.get("approved", True))
+    reflection_round = int(state.get("reflection_round", 1))
+    # Cap self-reflection to 1 rewrite pass (2 total generations) to prevent runaway latency/cost
+    if not approved and reflection_round < 2:
+        return "generate_questions"
+    return END
+
+
+def _build_screening_graph():
+    graph = StateGraph(ScreeningState)
+    graph.add_node("parse_resume", _node_parse_resume)
+    graph.add_node("vector_index", _node_vector_index)
+    graph.add_node("match_and_score", _node_match_and_score)
+    graph.add_node("generate_questions", _node_generate_questions)
+    graph.add_node("critic_reflect", _node_critic_reflect)
+
+    graph.set_entry_point("parse_resume")
+    graph.add_edge("parse_resume", "vector_index")
+    graph.add_edge("vector_index", "match_and_score")
+    graph.add_edge("match_and_score", "generate_questions")
+    graph.add_edge("generate_questions", "critic_reflect")
+    graph.add_conditional_edges(
+        "critic_reflect",
+        _route_after_critic,
+        {
+            "generate_questions": "generate_questions",
+            END: END,
+        },
+    )
+    return graph.compile()
+
+
+screening_workflow = _build_screening_graph()
+
+
+def run_screening_pipeline(
+    *,
+    candidate_id: str,
+    jd_id: str,
+    filename: str,
+    raw_jd_text: str,
+    parsed_jd: dict[str, Any],
+    raw_resume_text: str,
+) -> dict[str, Any]:
+    """Execute full LangGraph Scenario-1 pipeline for one candidate resume."""
+    initial_state: ScreeningState = {
+        "candidate_id": candidate_id,
+        "jd_id": jd_id,
+        "filename": filename,
+        "raw_jd_text": raw_jd_text,
+        "parsed_jd": parsed_jd,
+        "raw_resume_text": raw_resume_text,
+        "reflection_round": 0,
+        "traces": [],
+    }
+    final_state = screening_workflow.invoke(initial_state)
+    return dict(final_state)
