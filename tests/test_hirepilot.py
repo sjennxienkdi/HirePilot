@@ -162,8 +162,53 @@ def test_full_end_to_end_real_jds_resumes_interview_and_feishu(client: TestClien
     assert "Q10." in exp.text
     assert f"{top_cand['overall_score']:.1f} / 10" in exp.text
 
-    # 4. Verify Vector Semantic Search across indexed candidates
-    vs = client.post("/api/vector/search", json={"query": "标书 确定性代码 溯源硬闸门 LangGraph", "top_k": 3})
+    # 4. Verify SQLite Structured Talent Search + NL2Filter + Zero-Noise + Cross-JD Deduplication
+    ts = client.post(
+        "/api/talent/search",
+        json={"query": "标书 确定性校验 溯源 LangGraph", "top_k": 5},
+    )
+    assert ts.status_code == 200
+    ts_data = ts.json()
+    assert ts_data["backend"] == "sqlite_structured_index"
+    assert ts_data["results"][0]["name"] == "黄骥峥"
+    assert ts_data["results"][0]["match_rate"] >= 85.0
+    assert len(ts_data["results"][0]["matched_terms"]) >= 3
+    # Same candidate evaluated on both DingTalk Harness JD & Design PM JD must be deduplicated!
+    names = [r["name"] for r in ts_data["results"]]
+    assert len(names) == len(set(names))
+
+    # NL2Filter extracts hard numeric & categorical constraints transparently
+    nl_ts = client.post(
+        "/api/talent/search",
+        json={"query": "7.5分以上 硕士 LangGraph", "top_k": 5},
+    )
+    assert nl_ts.status_code == 200
+    nl_data = nl_ts.json()
+    filter_fields = {f["field"] for f in nl_data["parsed_filters"]}
+    assert "overall_score" in filter_fields
+    assert "education_level" in filter_fields
+    assert all(r["overall_score"] >= 7.5 for r in nl_data["results"])
+
+    # Strict zero-noise filtering: unmatched gibberish returns 0 candidates (no fake vector scores)
+    noise_ts = client.post(
+        "/api/talent/search",
+        json={"query": "量子区块链火星移民不存在技能XYZ", "top_k": 5},
+    )
+    assert noise_ts.status_code == 200
+    assert noise_ts.json()["total_matched"] == 0
+    assert noise_ts.json()["results"] == []
+
+    # Pure structured facet search without free-text query
+    facet_ts = client.post(
+        "/api/talent/search",
+        json={"query": "", "min_score": 7.5, "skills": ["Python"], "top_k": 10},
+    )
+    assert facet_ts.status_code == 200
+    assert facet_ts.json()["total_matched"] >= 1
+    assert all(r["overall_score"] >= 7.5 for r in facet_ts.json()["results"])
+
+    # Legacy /api/vector/search route remains backward compatible via structured index
+    vs = client.post("/api/vector/search", json={"query": "标书 确定性代码 溯源 LangGraph", "top_k": 3})
     assert vs.status_code == 200
     assert vs.json()["results"][0]["name"] == "黄骥峥"
 

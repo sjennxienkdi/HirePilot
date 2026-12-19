@@ -23,14 +23,15 @@
 
 ---
 
-## 挑战三：Windows + NumPy 2.5 环境下 ChromaDB 原生 Rust 绑定崩溃与离线 Embedding 阻塞
+## 挑战三：为什么放弃简历纯向量数据库（ChromaDB），改用「SQLite 结构化关系索引 + NL2Filter」
 
 - **现象与根因**：
-  1. ChromaDB 默认的 `DefaultEmbeddingFunction` 首次运行会尝试从 HuggingFace 下载 ~80MB 的 ONNX 模型，在企业内网或国内弱网环境下极易超时卡死；
-  2. 在本项目实测验证（Windows + Python 3.12 + `chromadb 1.5.9` + `numpy 2.5.4`）中，我们捕获到一个真实底层坑：调用 ChromaDB Rust 扩展 `RustBindingsAPI._upsert` 时会触发 **OS 级 `Windows fatal exception: access violation (0xC0000005)`**（Python `try/except` 无法捕获，直接导致服务进程退出！）。
+  1. **业务数据形态错配**：在初版使用 ChromaDB + 本地 384d 向量检索实测后发现，简历经过 AI 提取本身就是高价值**结构化数据**（技能数组、工作年限、学历、城市、项目经历、初筛分、流程状态）。纯向量余弦相似度既容易给不相关简历打出 40%–50% 的模糊噪音分，又完全无法精确执行「经验 ≥ 3 年」「硕士及以上」「初筛分 ≥ 8.0」等硬条件过滤；
+  2. **双库一致性与跨平台崩溃风险**：引入独立向量库会产生 SQLite 与向量库双写同步、删除残留脏数据、跨岗位评估返回重复候选人等问题，且在 Windows + NumPy 2.5 环境下 `chromadb` 原生 Rust 绑定还会触发不可捕获的 `0xC0000005` 段错误。
 - **解决方案**：
-  1. **零下载中英双语混合 Embedding**：在 `backend/core/vector_store.py` 实现 `embed_texts()`——当 `.env` 配置了真实 Embedding API 时优先调用 API；未配置或离线时自动启用确定性 **384 维中英双语特征哈希向量**（融合中文 1/2/3-gram、英文词元及招聘领域同义概念映射，如「大模型 ↔ LLM」「飞书 ↔ Lark」），单次编码 < 2ms，零外部下载；
-  2. **子进程 ABI 安全探针 + 持久化 SQLite 向量双引擎**：系统启动时在**独立子进程**中对 ChromaDB 执行 6 秒安全探针（`upsert` + `query`）。若宿主环境 ChromaDB 原生扩展健康则直接启用 `ChromaDB PersistentClient`；若探针检测到 OS 级段错误/ABI 冲突，则无缝激活内置的 `SQLitePersistentVectorStore`（同样持久化于 `data/chroma_db/vectors.sqlite3`，支持余弦相似度与分片 RAG 召回），做到在任何操作系统与 NumPy 版本下 **100% 零崩溃启动**。
+  1. **单一事实源（SQLite 结构化关系库）**：在 `backend/core/talent_index.py` 直接基于主库 SQLite `Candidate` 结构化档案构建多维索引，彻底消除向量库双写漂移、零启动探针开销、支持跨 JD 自动按人去重；
+  2. **NL2Filter 自然语言转确定性过滤条件**：用户既可直接勾选「学历 / 年限 / 初筛分 / 流程状态 / 高频必选技能标签」，也可直接输入自然语言（如 `"3年以上 硕士 LangGraph FastAPI"`），系统自动将其拆解为可视化结构化硬条件（`years_experience >= 3`、`education >= 硕士`）+ 同义词归一化检索词；
+  3. **分字段加权精确匹配 + 零噪音过滤**：按 `技能标签 (4.0) > 项目经历 (3.2) > 工作履历 (2.6) > 档案概览 (2.0) > 原文 (1.6)` 计算透明可解释的命中率，**0 命中词噪音直接过滤不返回**，每条命中明确展示「命中字段标签」「缺失词」与围绕命中词截取的上下文片段；场景一筛选流水线同步改用结构化技能/领域契合度与项目履历词法精准召回。
 
 ---
 

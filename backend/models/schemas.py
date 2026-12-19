@@ -339,8 +339,23 @@ class LarkCLIIMRequest(BaseModel):
     idempotency_key: str = ""
 
 
+class TalentSearchRequest(BaseModel):
+    query: str = Field(default="", max_length=500)
+    top_k: int = Field(default=10, ge=1, le=50)
+    jd_id: Optional[str] = None
+    min_years: Optional[float] = Field(default=None, ge=0, le=50)
+    min_education: Optional[str] = None
+    min_score: Optional[float] = Field(default=None, ge=0, le=10)
+    pipeline_status: Optional[str] = None
+    location: Optional[str] = None
+    skills: list[str] = Field(default_factory=list)
+    deduplicate_by_person: bool = True
+
+
 class VectorSearchRequest(BaseModel):
-    query: str = Field(..., min_length=2, max_length=500)
+    """Backward-compatible alias payload for legacy /api/vector/search callers."""
+
+    query: str = Field(default="", max_length=500)
     top_k: int = Field(default=5, ge=1, le=20)
     jd_id: Optional[str] = None
 

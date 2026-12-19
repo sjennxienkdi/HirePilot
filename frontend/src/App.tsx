@@ -190,7 +190,7 @@ export default function App() {
             </span>
           </div>
           <p className="mt-1.5 text-[11px] leading-relaxed text-slate-500">
-            向量引擎：{dashboard?.vector_store.backend === 'chromadb_persistent' ? 'ChromaDB 持久化' : '本地向量引擎'}
+            人才索引：SQLite 结构化关系库 + NL2Filter
           </p>
           <button
             onClick={() => setActiveTab('settings')}
@@ -236,6 +236,11 @@ export default function App() {
               onSelectCandidate={(c) => {
                 setSelectedJdId(c.jd_id);
                 setSelectedCandidateId(c.id);
+                setActiveTab('screening');
+              }}
+              onOpenCandidateById={(candidateId, jdId) => {
+                if (jdId) setSelectedJdId(jdId);
+                setSelectedCandidateId(candidateId);
                 setActiveTab('screening');
               }}
               onStartInterviewForCandidate={(c) => {

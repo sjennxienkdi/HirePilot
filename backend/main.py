@@ -1,7 +1,7 @@
 """HirePilot AI - FastAPI Application Entrypoint.
 
 Serves:
-- Scenario 1: Intelligent Resume Screening, ChromaDB Vector RAG & Critic-Reflected Question Engine
+- Scenario 1: Intelligent Resume Screening, SQLite Structured Talent Index & Critic-Reflected Question Engine
 - Scenario 2: Multi-Persona Adaptive AI Mock Interviewer Agent + Neural Voice TTS + Live Report
 - Bonus: Feishu (Lark) Interactive Approval Cards, Bitable Sync, Callback Webhook & ChatOps Bot
 - Built-in SPA hosting for compiled React frontend (`frontend/dist`) for one-command deployment
@@ -44,7 +44,7 @@ from backend.core.security import (
     require_api_auth,
     verify_feishu_callback_origin,
 )
-from backend.core.vector_store import vector_store
+from backend.core.talent_index import talent_index
 from backend.harness.llm_gateway import llm_gateway
 from backend.models.orm import Candidate, FeishuEventLog, InterviewSession, JobDescription
 from backend.models.schemas import (
@@ -62,6 +62,7 @@ from backend.models.schemas import (
     ParsedJD,
     ParsedResume,
     TTSRequest,
+    TalentSearchRequest,
     VectorSearchRequest,
 )
 from backend.prompts.templates import INTERVIEWER_PERSONAS, list_personas_public, list_prompts_public
@@ -105,7 +106,7 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(
     title="HirePilot AI · 智能招聘与模拟面试 Agent 平台",
-    description="企业级 AI 招聘助手 MVP：LangGraph 多智能体编排 + Harness 防幻觉治理 + ChromaDB 向量检索 + 飞书深度融合",
+    description="企业级 AI 招聘助手 MVP：LangGraph 多智能体编排 + Harness 防幻觉治理 + SQLite 结构化人才库与 NL2Filter 精准检索 + 飞书深度融合",
     version="1.0.0",
     lifespan=lifespan,
 )
@@ -339,18 +340,20 @@ def _screen_batch_concurrent(
 
 
 # ============================================================
-# 1. Health, Dashboard & Vector Semantic Search
+# 1. Health, Dashboard & Structured Talent Pool Search
 # ============================================================
 
 @app.get("/api/health")
-def health_check():
+def health_check(db: Session = Depends(get_db)):
+    talent_stats = talent_index.get_facets_and_stats(db)
     return {
         "status": "ok",
         "app": "HirePilot AI",
         "score_scale": "0-10",
         "demo_mode": not settings.is_llm_configured,
         "llm_model": settings.llm_model if settings.is_llm_configured else "Demo 智能分析引擎",
-        "vector_store": vector_store.stats(),
+        "talent_index": talent_stats,
+        "vector_store": talent_stats,
         "api_auth_enabled": settings.is_api_auth_enabled,
         "enable_live_feishu_cli_writes": settings.enable_live_feishu_cli_writes,
         "feishu_verification_configured": settings.is_feishu_verification_configured,
@@ -365,6 +368,7 @@ def get_dashboard(db: Session = Depends(get_db)):
     candidates = db.query(Candidate).order_by(Candidate.overall_score.desc()).all()
     sessions = db.query(InterviewSession).order_by(InterviewSession.created_at.desc()).all()
     feishu_logs = db.query(FeishuEventLog).order_by(FeishuEventLog.created_at.desc()).limit(8).all()
+    talent_stats = talent_index.get_facets_and_stats(db)
 
     total = len(candidates)
     avg_score = round(sum(c.overall_score for c in candidates) / max(1, total), 1)
@@ -396,15 +400,39 @@ def get_dashboard(db: Session = Depends(get_db)):
         "top_candidates": [_serialize_candidate(c) for c in candidates[:6]],
         "recent_sessions": [_serialize_session(s) for s in sessions[:5]],
         "recent_feishu_logs": [_serialize_feishu_log(l) for l in feishu_logs],
-        "vector_store": vector_store.stats(),
+        "talent_index": talent_stats,
+        "vector_store": talent_stats,
         "demo_mode": not settings.is_llm_configured,
     }
 
 
+@app.post("/api/talent/search", dependencies=[Depends(require_api_auth)])
+def talent_search(req: TalentSearchRequest, db: Session = Depends(get_db)):
+    """Structured SQLite talent search with NL2Filter parsing and field-weighted exact matching."""
+    return talent_index.search_candidates(
+        db,
+        query=req.query,
+        top_k=req.top_k,
+        jd_id=req.jd_id,
+        min_years=req.min_years,
+        min_education=req.min_education,
+        min_score=req.min_score,
+        pipeline_status=req.pipeline_status,
+        location=req.location,
+        skills=req.skills,
+        deduplicate_by_person=req.deduplicate_by_person,
+    )
+
+
 @app.post("/api/vector/search", dependencies=[Depends(require_api_auth)])
-def vector_search(req: VectorSearchRequest):
-    results = vector_store.search_candidates(req.query, top_k=req.top_k, jd_id=req.jd_id)
-    return {"query": req.query, "backend": vector_store.backend_name, "results": results}
+def vector_search_compat(req: VectorSearchRequest, db: Session = Depends(get_db)):
+    """Backward-compatible route forwarding to SQLite Structured Talent Index."""
+    return talent_index.search_candidates(
+        db,
+        query=req.query,
+        top_k=req.top_k,
+        jd_id=req.jd_id,
+    )
 
 
 # ============================================================
@@ -1153,7 +1181,8 @@ def feishu_cli_send_im(req: LarkCLIIMRequest, db: Session = Depends(get_db)):
 # ============================================================
 
 @app.get("/api/settings", dependencies=[Depends(require_api_auth)])
-def get_settings_view():
+def get_settings_view(db: Session = Depends(get_db)):
+    talent_stats = talent_index.get_facets_and_stats(db)
     return {
         "demo_mode": settings.demo_mode,
         "effective_live_llm": settings.is_llm_configured,
@@ -1172,14 +1201,15 @@ def get_settings_view():
         "feishu_webhook_url_masked": mask_secret(settings.feishu_webhook_url),
         "enable_edge_tts": settings.enable_edge_tts,
         "provider_presets": PROVIDER_PRESETS,
-        "vector_store": vector_store.stats(),
+        "talent_index": talent_stats,
+        "vector_store": talent_stats,
     }
 
 
 @app.put("/api/settings", dependencies=[Depends(require_api_auth)])
-def put_settings(patch: RuntimeConfigUpdate):
+def put_settings(patch: RuntimeConfigUpdate, db: Session = Depends(get_db)):
     update_runtime_settings(patch)
-    return {"ok": True, "settings": get_settings_view()}
+    return {"ok": True, "settings": get_settings_view(db)}
 
 
 @app.post("/api/settings/test-llm", dependencies=[Depends(require_api_auth)])

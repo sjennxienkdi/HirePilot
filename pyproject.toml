@@ -1,7 +1,7 @@
 [project]
 name = "hirepilot-ai"
 version = "1.0.0"
-description = "企业级智能招聘与模拟面试 Agent 平台 MVP（LangGraph + Harness 防幻觉治理 + 向量 RAG + 飞书深度融合）"
+description = "企业级智能招聘与模拟面试 Agent 平台 MVP（LangGraph + Harness 防幻觉治理 + SQLite 结构化人才库 + 飞书深度融合）"
 readme = "README.md"
 requires-python = ">=3.10,<3.14"
 dependencies = [
@@ -16,8 +16,6 @@ dependencies = [
     "openai>=1.50.0",
     "langchain-core>=0.3.0",
     "langgraph>=0.2.0",
-    "chromadb>=0.5.0",
-    "numpy>=1.26.4,<2.3.0",
     "pypdf>=5.0.0",
     "PyMuPDF>=1.24.0",
     "python-docx>=1.1.2",

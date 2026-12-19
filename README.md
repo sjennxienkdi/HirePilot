@@ -11,7 +11,7 @@
 | 开源参考方向 | 借鉴的核心设计思想 | 本项目（HirePilot AI）的工程深化 |
 | :--- | :--- | :--- |
 | **`hule-recruitment` (Horo AI)** | Agent Harness 治理与原文证据链强约束 | 自研 `backend/harness/`：Pydantic V2 强契约 + 校验错误回传自愈重试 + **确定性原文摘录核验算法（Evidence Grounding）** + 代码公式校准总分 + 反偏见护栏 |
-| **`CareerLens_AI` / `Interview Forge`** | LangGraph 有状态多 Agent 编排与向量检索 RAG | 构建双 LangGraph `StateGraph`：场景一内置 **Critic 自反思重写闭环（Self-Reflection）**；场景二内置 **回答深度分析 + 防死循环追问策略路由器** |
+| **`CareerLens_AI` / `Interview Forge`** | LangGraph 有状态多 Agent 编排与结构化人才检索 | 构建双 LangGraph `StateGraph`：场景一内置 **Critic 自反思重写闭环（Self-Reflection）**；针对简历天然高度结构化的特点，采用 **SQLite 关系型结构化人才库 + NL2Filter 自然语言转硬条件过滤 + 分字段加权精确匹配**，消除纯向量库模糊噪音与双库同步负担 |
 | **`jobhunter-ai` / `lark-hire-cli`** | 飞书多维表格中枢、审批卡片与 ChatOps 协同 | 完整实现飞书 Interactive Card JSON 2.0 推送、HMAC-SHA256 签名、Bitable 多维表格同步、`/api/feishu/webhook/card` 双向回调审批及 `@HirePilot` 群机器人指令流（同时内置零门槛交互式全真沙盒！） |
 | **`interviewstreet/hiring-agent`** | 异构非标简历解析与 RedFlag 风险扫描 | PyMuPDF + pypdf 双引擎 PDF 解析（支持扫描件前置拦截）、Word 段落与表格全提取、高频跳槽/缺量化指标/必备技能缺口自动扫描 |
 
@@ -20,7 +20,7 @@
 ## 二、核心功能全景
 
 ### 场景一：智能简历解析与试题生成引擎（必选 · 完整闭环）
-1. **批量异构文档解析**：支持一次上传多份 `.pdf` / `.docx` / `.txt` 简历与 JD，自动提取结构化档案并持久化至 **SQLite + 向量数据库（ChromaDB / Crash-Safe SQLite Vector 双引擎）**。
+1. **批量异构文档解析与结构化人才库**：支持一次上传多份 `.pdf` / `.docx` / `.txt` 简历与 JD，AI 提取结构化字段（技能数组、工作年限、学历、城市、项目经历、工作履历）并单一事实源持久化至 **SQLite 关系数据库**；提供**多维硬条件筛选（学历/年限/初筛分/流程状态/必选技能标签）+ NL2Filter 自然语言转过滤条件 + 分字段精确加权检索**（0 命中噪音严格过滤，跨岗位自动按人去重）。
 2. **证据链驱动的智能匹配打分（对外统一 0–10 分制，内部保留 0–100 校准精度）**：
    - 五维权重体系（核心技能 30% / 项目深度 25% / 工作经验 20% / 教育基础 10% / 加分潜力 15%），Web 界面、API、Markdown 题本、飞书审批卡片、多维表格与飞书云文档全链路口径严格一致（如 `8.5 / 10`）；
    - 每个维度强制输出简历原文摘录（`evidence_quote`），由 Harness 层进行确定性逐字/N-gram 核验并展示**原文核验率**；
@@ -56,7 +56,7 @@
 ```mermaid
 flowchart TB
     subgraph Client["前端交互层 (React 18 + TypeScript + Tailwind + Recharts)"]
-        UI1["总览工作台 & 语义人才检索"]
+        UI1["总览工作台 & 结构化人才库精准检索 (NL2Filter)"]
         UI2["场景一: 简历批量筛选 & 12道定制题库"]
         UI3["场景二: AI模拟面试间 (语音STT/TTS + 实时报告)"]
         UI4["加分项: 飞书审批卡片预览 / Bitable / ChatOps"]
@@ -72,15 +72,14 @@ flowchart TB
 
     subgraph Orchestration["LangGraph 多智能体编排与 Harness 治理层"]
         H["Harness Governance Engine\nPydantic V2强契约 · 错误回传自愈重试\n原文证据链核验 · 确定性算分校准"]
-        G1["Scenario 1 StateGraph\nParse -> VectorRAG -> Match -> GenQ <-> CriticReflect"]
+        G1["Scenario 1 StateGraph\nParse -> StructuredRecall -> Match -> GenQ <-> CriticReflect"]
         G2["Scenario 2 StateGraph\nAnalyzeAnswer -> StrategyRouter -> PersonaReply -> Report"]
     end
 
-    subgraph Infra["模型与双库持久化底座"]
+    subgraph Infra["模型与单一事实源关系数据库底座"]
         LLM["OpenAI协议多模型网关\nOpenAI / DeepSeek / Qwen / Kimi / Ollama / Demo模式"]
-        DB["SQLite (SQLAlchemy ORM)\n岗位 · 候选人 · 面试记录 · 飞书审计日志"]
-        VDB["向量数据库 (ChromaDB / Crash-Safe SQLite Vector)\n384d中英双语向量 + 语义切片RAG"]
-        FS["飞书开放平台\n群机器人Webhook · Bitable API · 事件回调"]
+        DB["SQLite (SQLAlchemy ORM · 单一事实源)\n结构化简历档案 · 多维过滤与NL2Filter索引 · 面试记录 · 飞书幂等审计日志"]
+        FS["飞书开放平台\n官方 lark-cli · 群机器人Webhook · Bitable API · 回调验签"]
     end
 
     Client --> API
@@ -90,7 +89,7 @@ flowchart TB
     G1 <--> H
     G2 <--> H
     H <--> LLM
-    G1 <--> VDB
+    G1 <--> DB
     API <--> DB
     R3 <--> FS
 ```
@@ -103,14 +102,14 @@ sequenceDiagram
     participant Web as React Web UI
     participant API as FastAPI 后端
     participant LG as LangGraph + Harness
-    participant VDB as 向量库 (RAG)
+    participant DB as SQLite 结构化索引
     participant FS as 飞书 (卡片/Bitable)
 
     HR->>Web: 上传 JD + 批量 PDF/Word 简历
     Web->>API: POST /api/screening/upload
     API->>API: PyMuPDF/python-docx 清洗提取 + 扫描件防护
     API->>LG: 执行 Screening StateGraph
-    LG->>VDB: 简历切片向量化入库 + 召回 Top-5 相关证据
+    LG->>DB: 解析结构化档案 + 按 JD 技能/领域精准召回 Top-5 项目履历证据
     LG->>LG: 5维证据打分 + Harness 原文逐字核验 + 确定性校准总分
     LG->>LG: 生成 12 道定制面试题 -> Critic 反思审校 -> 必要时自动重写
     LG-->>API: 返回结构化档案 + 校准报告 + 题库 + Telemetry追踪
@@ -135,7 +134,7 @@ HirePilot-AI/
 │   │   ├── security.py              # API 鉴权、飞书回调 Verification Token 校验与服务端 Live 写入闸门
 │   │   ├── database.py              # SQLite + SQLAlchemy 会话管理与增量 schema 迁移
 │   │   ├── document_parser.py       # PDF (PyMuPDF+pypdf双引擎+OCR) / DOCX (含表格) / TXT 解析器
-│   │   └── vector_store.py          # ChromaDB + ABI安全探针 + SQLite持久化向量双引擎
+│   │   └── talent_index.py          # SQLite 结构化人才库多维筛选、NL2Filter 解析与分字段精准召回引擎
 │   ├── models/
 │   │   ├── orm.py                   # JobDescription / Candidate / InterviewSession / FeishuEventLog(含幂等键)
 │   │   └── schemas.py               # 严格 Pydantic V2 契约模型（对外统一 0–10 评分与长度强校验）

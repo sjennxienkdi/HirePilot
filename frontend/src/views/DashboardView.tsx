@@ -11,9 +11,11 @@ import {
   ArrowRight,
   Layers,
   Loader2,
+  SlidersHorizontal,
+  RotateCcw,
 } from 'lucide-react';
 import { api } from '../api';
-import type { CandidateItem, DashboardData, NavTab, VectorSearchHit } from '../types';
+import type { CandidateItem, DashboardData, NavTab, TalentSearchResponse } from '../types';
 import { PipelineStatusPill, ScoreRing } from '../components/ScoreBadge';
 
 interface Props {
@@ -22,6 +24,7 @@ interface Props {
   onLoadSamples: () => Promise<void>;
   onNavigate: (tab: NavTab) => void;
   onSelectCandidate: (c: CandidateItem) => void;
+  onOpenCandidateById: (candidateId: string, jdId?: string) => void;
   onStartInterviewForCandidate: (c: CandidateItem) => void;
 }
 
@@ -31,23 +34,72 @@ export function DashboardView({
   onLoadSamples,
   onNavigate,
   onSelectCandidate,
+  onOpenCandidateById,
   onStartInterviewForCandidate,
 }: Props) {
   const [searchQuery, setSearchQuery] = useState('');
+  const [minEducation, setMinEducation] = useState('');
+  const [minYears, setMinYears] = useState('');
+  const [minScore, setMinScore] = useState('');
+  const [pipelineStatus, setPipelineStatus] = useState('all');
+  const [selectedSkills, setSelectedSkills] = useState<string[]>([]);
   const [searching, setSearching] = useState(false);
-  const [searchHits, setSearchHits] = useState<VectorSearchHit[] | null>(null);
+  const [searchResult, setSearchResult] = useState<TalentSearchResponse | null>(null);
   const [seeding, setSeeding] = useState(false);
 
-  const handleVectorSearch = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!searchQuery.trim()) return;
+  const runStructuredSearch = async (overrides?: {
+    query?: string;
+    minEducation?: string;
+    minYears?: string;
+    minScore?: string;
+    pipelineStatus?: string;
+    skills?: string[];
+  }) => {
+    const q = overrides?.query ?? searchQuery;
+    const edu = overrides?.minEducation ?? minEducation;
+    const yrs = overrides?.minYears ?? minYears;
+    const sc = overrides?.minScore ?? minScore;
+    const st = overrides?.pipelineStatus ?? pipelineStatus;
+    const sks = overrides?.skills ?? selectedSkills;
+
     setSearching(true);
     try {
-      const res = await api.vectorSearch(searchQuery.trim(), 5);
-      setSearchHits(res.results);
+      const res = await api.talentSearch({
+        query: q.trim(),
+        top_k: 9,
+        min_education: edu || null,
+        min_years: yrs ? Number(yrs) : null,
+        min_score: sc ? Number(sc) : null,
+        pipeline_status: st !== 'all' ? st : null,
+        skills: sks,
+      });
+      setSearchResult(res);
     } finally {
       setSearching(false);
     }
+  };
+
+  const handleSearchSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await runStructuredSearch();
+  };
+
+  const handleToggleSkill = async (skill: string) => {
+    const next = selectedSkills.includes(skill)
+      ? selectedSkills.filter((s) => s !== skill)
+      : [...selectedSkills, skill];
+    setSelectedSkills(next);
+    await runStructuredSearch({ skills: next });
+  };
+
+  const handleResetFilters = () => {
+    setSearchQuery('');
+    setMinEducation('');
+    setMinYears('');
+    setMinScore('');
+    setPipelineStatus('all');
+    setSelectedSkills([]);
+    setSearchResult(null);
   };
 
   const handleSeed = async () => {
@@ -60,7 +112,11 @@ export function DashboardView({
   };
 
   const metrics = data?.metrics;
+  const talentStats = data?.talent_index || data?.vector_store;
   const maxFunnel = Math.max(1, ...(data?.pipeline_distribution.map((p) => p.count) || [1]));
+  const hasActiveFilter = Boolean(
+    searchQuery.trim() || minEducation || minYears || minScore || pipelineStatus !== 'all' || selectedSkills.length > 0,
+  );
 
   return (
     <div className="space-y-6">
@@ -70,13 +126,13 @@ export function DashboardView({
           <div className="max-w-2xl space-y-2">
             <div className="inline-flex items-center gap-2 rounded-full bg-white/90 px-3 py-1 text-xs font-semibold text-brand-700 shadow-sm ring-1 ring-brand-200/70">
               <Sparkles className="h-3.5 w-3.5" />
-              LangGraph Multi-Agent · Harness 防幻觉治理 · ChromaDB RAG · 飞书深度融合
+              LangGraph Multi-Agent · Harness 防幻觉治理 · SQLite 结构化人才库 · 飞书深度融合
             </div>
             <h1 className="text-2xl font-bold tracking-tight text-slate-900">
               HirePilot AI 智能招聘工作台
             </h1>
             <p className="text-sm leading-relaxed text-slate-600">
-              全链路自动化招聘 Agent 系统：支持批量 PDF/Word 简历结构化提取、原文证据链核验打分、Critic 自反思定制面试题库（≥10道）、多性格拟人语音模拟面试，以及飞书审批卡片与多维表格实时协同。
+              全链路自动化招聘 Agent 系统：支持批量 PDF/Word 简历结构化提取、SQLite 关系型人才库精准筛选、原文证据链核验打分（0–10）、Critic 自反思定制面试题库（≥10道）、多性格拟人语音模拟面试与飞书实时协同。
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-3">
@@ -105,7 +161,7 @@ export function DashboardView({
           {
             label: '已解析入库简历',
             value: metrics?.total_candidates ?? 0,
-            sub: `${metrics?.total_jds ?? 0} 个在招岗位 · ${data?.vector_store.indexed_chunks ?? 0} 语义切片`,
+            sub: `${metrics?.total_jds ?? 0} 个在招岗位 · ${talentStats?.indexed_candidates ?? 0} 位去重人才 · ${talentStats?.indexed_projects ?? talentStats?.indexed_chunks ?? 0} 段项目经历`,
             icon: Users,
             accent: 'text-brand-600 bg-brand-50',
           },
@@ -126,7 +182,7 @@ export function DashboardView({
           {
             label: 'AI 面试 & 飞书协同',
             value: `${metrics?.total_interviews ?? 0} / ${metrics?.feishu_events_count ?? 0}`,
-            sub: `模拟面试场次 / 飞书卡片与多维表格事件`,
+            sub: '模拟面试场次 / 飞书卡片与多维表格事件',
             icon: Send,
             accent: 'text-amber-600 bg-amber-50',
           },
@@ -149,7 +205,7 @@ export function DashboardView({
         ))}
       </div>
 
-      {/* ChromaDB Semantic Talent Search */}
+      {/* Structured Relational Talent Pool Search + NL2Filter */}
       <div className="rounded-2xl border border-slate-200/80 bg-white p-5 shadow-soft">
         <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
           <div className="flex items-center gap-2.5">
@@ -157,20 +213,28 @@ export function DashboardView({
               <Database className="h-4 w-4" />
             </div>
             <div>
-              <h2 className="text-sm font-semibold text-slate-900">ChromaDB 向量人才库语义检索 (RAG)</h2>
+              <h2 className="text-sm font-semibold text-slate-900">
+                结构化人才库精准检索（SQLite 关系筛选 + NL2Filter）
+              </h2>
               <p className="text-xs text-slate-500">
-                支持中英双语自然语言跨简历检索 · 引擎：{data?.vector_store.backend || 'chromadb_persistent'}（已索引 {data?.vector_store.indexed_candidates ?? 0} 位候选人）
+                放弃模糊向量猜测，基于 AI 提取的结构化档案执行精确条件过滤与分字段加权命中（已去重索引{' '}
+                {talentStats?.indexed_candidates ?? 0} 位人才）
               </p>
             </div>
           </div>
           <div className="flex flex-wrap gap-1.5">
-            {['LangGraph 确定性校验 溯源', 'vLLM QLoRA Prompt Registry', '多模态 音频 OCR 合同审查'].map((preset) => (
+            {[
+              '2年以上 硕士 LangGraph',
+              '8分以上 确定性校验 溯源',
+              'vLLM QLoRA Prompt Registry',
+              '多模态 OCR 合同审查',
+            ].map((preset) => (
               <button
                 key={preset}
                 type="button"
                 onClick={() => {
                   setSearchQuery(preset);
-                  api.vectorSearch(preset, 5).then((res) => setSearchHits(res.results));
+                  runStructuredSearch({ query: preset });
                 }}
                 className="rounded-full bg-slate-100 px-2.5 py-1 text-[11px] font-medium text-slate-600 transition hover:bg-brand-50 hover:text-brand-700"
               >
@@ -180,57 +244,227 @@ export function DashboardView({
           </div>
         </div>
 
-        <form onSubmit={handleVectorSearch} className="mt-4 flex gap-2">
-          <div className="relative flex-1">
-            <Search className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
-            <input
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="输入自然语言人才画像，例如：熟悉 LangGraph 多智能体编排、有飞书多维表格集成和量化提效经验..."
-              className="w-full rounded-xl border border-slate-200 bg-slate-50/70 py-2.5 pl-10 pr-4 text-sm text-slate-800 outline-none transition focus:border-brand-400 focus:bg-white focus:ring-2 focus:ring-brand-100"
-            />
+        {/* Search Input + Structured Facet Filters */}
+        <form onSubmit={handleSearchSubmit} className="mt-4 space-y-3">
+          <div className="flex gap-2">
+            <div className="relative flex-1">
+              <Search className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+              <input
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="支持自然语言硬条件 + 技能关键词，例如：3年以上 硕士 LangGraph FastAPI，或直接用下方筛选条件过滤..."
+                className="w-full rounded-xl border border-slate-200 bg-slate-50/70 py-2.5 pl-10 pr-4 text-sm text-slate-800 outline-none transition focus:border-brand-400 focus:bg-white focus:ring-2 focus:ring-brand-100"
+              />
+            </div>
+            <button
+              type="submit"
+              disabled={searching}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-medium text-white transition hover:bg-slate-800 disabled:opacity-50"
+            >
+              {searching ? <Loader2 className="h-4 w-4 animate-spin" /> : <Search className="h-4 w-4" />}
+              精准检索
+            </button>
+            {hasActiveFilter && (
+              <button
+                type="button"
+                onClick={handleResetFilters}
+                className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-xs font-medium text-slate-600 hover:bg-slate-50"
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+                重置
+              </button>
+            )}
           </div>
-          <button
-            type="submit"
-            disabled={searching || !searchQuery.trim()}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-medium text-white transition hover:bg-slate-800 disabled:opacity-50"
-          >
-            {searching ? <Loader2 className="h-4 w-4 animate-spin" /> : <Search className="h-4 w-4" />}
-            语义检索
-          </button>
+
+          {/* Deterministic Structured Facet Controls */}
+          <div className="flex flex-wrap items-center gap-2 rounded-xl bg-slate-50/90 p-2.5 text-xs">
+            <span className="inline-flex items-center gap-1 font-semibold text-slate-600">
+              <SlidersHorizontal className="h-3.5 w-3.5 text-brand-600" />
+              结构化硬筛选：
+            </span>
+            <select
+              value={minEducation}
+              onChange={(e) => {
+                setMinEducation(e.target.value);
+                runStructuredSearch({ minEducation: e.target.value });
+              }}
+              className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-700 outline-none focus:border-brand-400"
+            >
+              <option value="">学历：不限</option>
+              <option value="本科">本科及以上</option>
+              <option value="硕士">硕士及以上</option>
+              <option value="博士">博士</option>
+            </select>
+
+            <select
+              value={minYears}
+              onChange={(e) => {
+                setMinYears(e.target.value);
+                runStructuredSearch({ minYears: e.target.value });
+              }}
+              className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-700 outline-none focus:border-brand-400"
+            >
+              <option value="">经验：不限</option>
+              <option value="1">经验 ≥ 1 年</option>
+              <option value="2">经验 ≥ 2 年</option>
+              <option value="3">经验 ≥ 3 年</option>
+              <option value="5">经验 ≥ 5 年</option>
+            </select>
+
+            <select
+              value={minScore}
+              onChange={(e) => {
+                setMinScore(e.target.value);
+                runStructuredSearch({ minScore: e.target.value });
+              }}
+              className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-700 outline-none focus:border-brand-400"
+            >
+              <option value="">评分：不限</option>
+              <option value="6.8">初筛分 ≥ 6.8 / 10</option>
+              <option value="8.0">初筛分 ≥ 8.0 / 10</option>
+            </select>
+
+            <select
+              value={pipelineStatus}
+              onChange={(e) => {
+                setPipelineStatus(e.target.value);
+                runStructuredSearch({ pipelineStatus: e.target.value });
+              }}
+              className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-700 outline-none focus:border-brand-400"
+            >
+              <option value="all">流程状态：全部</option>
+              <option value="screened">已初筛</option>
+              <option value="advance_interview">推进面试</option>
+              <option value="interviewing">面试中</option>
+              <option value="offer">待发 Offer</option>
+              <option value="talent_pool">人才库</option>
+            </select>
+          </div>
+
+          {/* Live Top Structured Skills Facet Pills */}
+          {talentStats?.top_skills && talentStats.top_skills.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-[11px] font-semibold text-slate-500">高频技能标签（点选必含）：</span>
+              {talentStats.top_skills.slice(0, 12).map((item) => {
+                const active = selectedSkills.includes(item.skill);
+                return (
+                  <button
+                    key={item.skill}
+                    type="button"
+                    onClick={() => handleToggleSkill(item.skill)}
+                    className={`rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition ${
+                      active
+                        ? 'border-brand-500 bg-brand-500 text-white shadow-sm'
+                        : 'border-slate-200 bg-white text-slate-600 hover:border-brand-300 hover:text-brand-700'
+                    }`}
+                  >
+                    {item.skill} <span className={active ? 'text-white/80' : 'text-slate-400'}>({item.count})</span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
         </form>
 
-        {searchHits && (
-          <div className="mt-4 space-y-2">
-            {searchHits.length === 0 ? (
-              <p className="rounded-xl bg-slate-50 p-3 text-xs text-slate-500">
-                当前向量库暂无候选人，请先点击上方「一键加载演示包」或在场景一上传简历。
+        {/* Search Results & Transparent NL2Filter Explanation */}
+        {searchResult && (
+          <div className="mt-4 space-y-3 border-t border-slate-100 pt-4">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="font-semibold text-slate-700">
+                  精准命中 {searchResult.total_matched} 位候选人
+                </span>
+                {searchResult.parsed_filters.map((f, idx) => (
+                  <span
+                    key={idx}
+                    className="rounded-full bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-700 ring-1 ring-emerald-200/70"
+                  >
+                    条件：{f.label}
+                  </span>
+                ))}
+                {searchResult.query_terms.map((t) => (
+                  <span
+                    key={t}
+                    className="rounded-full bg-indigo-50 px-2 py-0.5 text-[11px] font-medium text-indigo-700"
+                  >
+                    关键词：{t}
+                  </span>
+                ))}
+              </div>
+              <span className="font-mono text-[10px] text-slate-400">engine: {searchResult.backend}</span>
+            </div>
+
+            {searchResult.results.length === 0 ? (
+              <p className="rounded-xl bg-slate-50 p-3.5 text-xs text-slate-500">
+                没有候选人满足当前全部结构化硬条件或检索词（已严格过滤 0 命中噪音）。你可以放宽上方学历/年限/技能条件后重试。
               </p>
             ) : (
               <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
-                {searchHits.map((hit) => (
+                {searchResult.results.map((hit) => (
                   <div
                     key={hit.candidate_id}
-                    className="rounded-xl border border-slate-200/80 bg-slate-50/60 p-3.5 transition hover:border-brand-300 hover:bg-white"
+                    className="flex flex-col justify-between rounded-xl border border-slate-200/80 bg-slate-50/60 p-3.5 transition hover:border-brand-300 hover:bg-white"
                   >
-                    <div className="flex items-center justify-between">
-                      <span className="font-semibold text-slate-900">{hit.name}</span>
-                      <span className="rounded-full bg-indigo-50 px-2 py-0.5 text-xs font-semibold text-indigo-700">
-                        向量相关度 {hit.similarity}%
-                      </span>
+                    <div>
+                      <div className="flex items-start justify-between gap-2">
+                        <div>
+                          <div className="flex items-center gap-1.5">
+                            <span className="font-semibold text-slate-900">{hit.name}</span>
+                            {hit.pipeline_status && (
+                              <PipelineStatusPill
+                                status={hit.pipeline_status}
+                                label={hit.pipeline_status_label || hit.pipeline_status}
+                              />
+                            )}
+                          </div>
+                          <p className="mt-0.5 text-[11px] text-slate-500">
+                            {[
+                              hit.education_level,
+                              hit.years_experience ? `${hit.years_experience}年经验` : '',
+                              hit.location,
+                            ]
+                              .filter(Boolean)
+                              .join(' · ')}
+                          </p>
+                        </div>
+                        <span className="shrink-0 rounded-full bg-indigo-50 px-2 py-0.5 text-[11px] font-bold text-indigo-700">
+                          匹配度 {hit.match_rate}%
+                        </span>
+                      </div>
+
+                      {/* Explainable matched / missed structured fields */}
+                      {(hit.matched_terms.length > 0 || hit.missed_terms.length > 0) && (
+                        <div className="mt-2 flex flex-wrap gap-1">
+                          {hit.matched_terms.map((m, i) => (
+                            <span
+                              key={i}
+                              className="rounded bg-emerald-50 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700 ring-1 ring-emerald-200/60"
+                            >
+                              ✓ {m.term} · {m.field}
+                            </span>
+                          ))}
+                          {hit.missed_terms.map((mt) => (
+                            <span
+                              key={mt}
+                              className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-400 line-through"
+                            >
+                              {mt}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+
+                      <p className="mt-2 line-clamp-2 text-[11px] leading-relaxed text-slate-600">
+                        {hit.snippet || hit.skills}
+                      </p>
                     </div>
-                    <p className="mt-1.5 line-clamp-2 text-xs text-slate-600">{hit.skills || hit.snippet}</p>
-                    <div className="mt-2.5 flex items-center justify-between text-xs">
-                      <span className="text-slate-500">综合初筛分：{hit.overall_score} / 10</span>
+
+                    <div className="mt-3 flex items-center justify-between border-t border-slate-200/60 pt-2 text-xs">
+                      <span className="text-slate-500">
+                        综合初筛分：<strong className="text-slate-800">{Number(hit.overall_score).toFixed(1)} / 10</strong>
+                      </span>
                       <button
-                        onClick={() => {
-                          const found = data?.top_candidates.find((c) => c.id === hit.candidate_id);
-                          if (found) {
-                            onSelectCandidate(found);
-                          } else {
-                            onNavigate('screening');
-                          }
-                        }}
+                        onClick={() => onOpenCandidateById(hit.candidate_id, hit.jd_id)}
                         className="font-medium text-brand-600 hover:underline"
                       >
                         查看档案 →

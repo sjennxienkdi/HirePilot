@@ -206,6 +206,18 @@ export interface FeishuEventLogItem {
   created_at: string;
 }
 
+export interface TalentIndexStats {
+  backend: string;
+  indexed_candidates: number;
+  total_evaluations?: number;
+  indexed_projects?: number;
+  indexed_chunks: number;
+  embedding_mode: string;
+  top_skills?: { skill: string; count: number }[];
+  educations?: { label: string; count: number }[];
+  locations?: { label: string; count: number }[];
+}
+
 export interface DashboardData {
   metrics: {
     total_jds: number;
@@ -222,23 +234,48 @@ export interface DashboardData {
   top_candidates: CandidateItem[];
   recent_sessions: InterviewSessionItem[];
   recent_feishu_logs: FeishuEventLogItem[];
-  vector_store: {
-    backend: string;
-    indexed_candidates: number;
-    indexed_chunks: number;
-    embedding_mode: string;
-  };
+  talent_index?: TalentIndexStats;
+  vector_store: TalentIndexStats;
   demo_mode: boolean;
 }
 
-export interface VectorSearchHit {
+export interface TalentSearchMatchedTerm {
+  term: string;
+  field: string;
+  matched: string;
+}
+
+export interface TalentSearchHit {
   candidate_id: string;
   name: string;
   jd_id: string;
+  jd_title?: string;
+  current_title?: string;
+  education_level?: string;
+  years_experience?: number;
+  location?: string;
+  pipeline_status?: string;
+  pipeline_status_label?: string;
   skills: string;
+  skills_list?: string[];
   overall_score: number;
   similarity: number;
+  match_rate: number;
+  matched_terms: TalentSearchMatchedTerm[];
+  missed_terms: string[];
+  match_reasons: string[];
   snippet: string;
 }
+
+export interface TalentSearchResponse {
+  query: string;
+  backend: string;
+  parsed_filters: { field: string; label: string }[];
+  query_terms: string[];
+  total_matched: number;
+  results: TalentSearchHit[];
+}
+
+export type VectorSearchHit = TalentSearchHit;
 
 export type NavTab = 'dashboard' | 'screening' | 'interview' | 'feishu' | 'settings';

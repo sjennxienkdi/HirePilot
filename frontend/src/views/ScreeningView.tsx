@@ -819,7 +819,7 @@ export function ScreeningView({
                   <div className="space-y-3">
                     <div className="flex items-center gap-2 rounded-xl bg-violet-50/70 px-3.5 py-2.5 text-xs text-violet-800">
                       <Cpu className="h-4 w-4 shrink-0" />
-                      以下为 LangGraph 多智能体状态机完整执行遥测记录（含 ChromaDB 向量召回、防幻觉证据核验及 Critic 自反思重写闭环）。
+                      以下为 LangGraph 多智能体状态机完整执行遥测记录（含 SQLite 结构化建档与精准证据召回、防幻觉证据核验及 Critic 自反思重写闭环）。
                     </div>
                     <div className="space-y-2">
                       {(activeCandidate.harness_trace || []).map((t, idx) => {

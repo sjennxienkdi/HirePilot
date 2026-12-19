@@ -5,7 +5,7 @@ import type {
   InterviewSessionItem,
   InterviewerPersona,
   JobDescriptionItem,
-  VectorSearchHit,
+  TalentSearchResponse,
 } from './types';
 
 const API_TOKEN_STORAGE_KEY = 'hirepilot_api_token';
@@ -69,8 +69,25 @@ export const api = {
     );
   },
 
+  talentSearch: (payload: {
+    query?: string;
+    top_k?: number;
+    jd_id?: string | null;
+    min_years?: number | null;
+    min_education?: string | null;
+    min_score?: number | null;
+    pipeline_status?: string | null;
+    location?: string | null;
+    skills?: string[];
+  }) =>
+    request<TalentSearchResponse>('/api/talent/search', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
   vectorSearch: (query: string, top_k = 5, jd_id?: string) =>
-    request<{ query: string; backend: string; results: VectorSearchHit[] }>('/api/vector/search', {
+    request<TalentSearchResponse>('/api/talent/search', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ query, top_k, jd_id: jd_id || null }),

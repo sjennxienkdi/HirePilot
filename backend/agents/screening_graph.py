@@ -4,7 +4,7 @@ Graph topology:
     [parse_resume]
           │
           ▼
-    [vector_index] (ChromaDB persistence + semantic similarity + RAG top-K evidence recall)
+    [structured_index_recall] (Structured skill/domain overlap + lexical top-K project/work evidence recall)
           │
           ▼
     [match_and_score] (5-dim rubric + RedFlag scan + Harness Evidence Grounding & Score Calibration)
@@ -36,7 +36,7 @@ from backend.agents.local_intelligence import (
     demo_parse_jd,
     demo_parse_resume,
 )
-from backend.core.vector_store import vector_store
+from backend.core.talent_index import talent_index
 from backend.harness.grounding import calibrate_evaluation
 from backend.harness.llm_gateway import llm_gateway
 from backend.models.schemas import (
@@ -108,41 +108,41 @@ def _node_parse_resume(state: ScreeningState) -> ScreeningState:
     return {"parsed_resume": parsed.model_dump(), "traces": traces}
 
 
-def _node_vector_index(state: ScreeningState) -> ScreeningState:
+def _node_structured_index_recall(state: ScreeningState) -> ScreeningState:
     started = time.perf_counter()
-    resume = ParsedResume.model_validate(state["parsed_resume"])
-    chunk_count = vector_store.index_candidate(
-        candidate_id=state["candidate_id"],
-        jd_id=state["jd_id"],
-        name=resume.name,
-        raw_text=state["raw_resume_text"],
-        skills=resume.skills,
-        overall_score=0.0,
+    parsed_jd = state.get("parsed_jd") or {}
+    parsed_resume = state.get("parsed_resume") or {}
+    overlap = talent_index.compute_jd_resume_overlap(
+        parsed_jd=parsed_jd,
+        parsed_resume=parsed_resume,
+        raw_jd_text=state["raw_jd_text"],
+        raw_resume_text=state["raw_resume_text"],
     )
-    similarity = vector_store.compute_jd_resume_similarity(
-        state["raw_jd_text"], state["raw_resume_text"]
-    )
-    rag_chunks = vector_store.recall_evidence_chunks(
-        candidate_id=state["candidate_id"],
-        jd_text=state["raw_jd_text"],
+    evidence_chunks = talent_index.recall_evidence_chunks(
+        parsed_jd=parsed_jd,
+        parsed_resume=parsed_resume,
+        raw_jd_text=state["raw_jd_text"],
+        raw_resume_text=state["raw_resume_text"],
         top_k=5,
     )
-    latency = max(5, int((time.perf_counter() - started) * 1000))
+    latency = max(3, int((time.perf_counter() - started) * 1000))
+    skills_cnt = len(parsed_resume.get("skills") or [])
+    proj_cnt = len(parsed_resume.get("projects") or [])
     trace = HarnessStepTrace(
-        node="vector_index_rag",
+        node="structured_index_recall",
         status="success",
         latency_ms=latency,
         retries=0,
         detail=(
-            f"已持久化写入 {vector_store.backend_name}（{chunk_count} 个简历语义块），"
-            f"JD-简历向量相似度 {similarity}%，RAG 召回 {len(rag_chunks)} 段高相关证据"
+            f"SQLite 结构化建档完成（{skills_cnt} 项技能 · {proj_cnt} 段项目经历），"
+            f"JD-简历结构化技能/领域契合度 {overlap}%，精准召回 {len(evidence_chunks)} 段项目与履历证据"
         ),
         timestamp=_now_iso(),
     )
     traces = list(state.get("traces", [])) + [trace.model_dump()]
     return {
-        "semantic_similarity": similarity,
-        "rag_chunks": rag_chunks,
+        "semantic_similarity": overlap,
+        "rag_chunks": evidence_chunks,
         "traces": traces,
     }
 
@@ -172,7 +172,6 @@ def _node_match_and_score(state: ScreeningState) -> ScreeningState:
     # Harness deterministic Evidence Grounding + Score Calibration + Anti-Bias Audit
     cal_started = time.perf_counter()
     calibrated, audit_meta = calibrate_evaluation(raw_eval, raw_resume, sim)
-    vector_store.update_candidate_score(state["candidate_id"], calibrated.overall_score)
     cal_latency = max(3, int((time.perf_counter() - cal_started) * 1000))
 
     cal_trace = HarnessStepTrace(
@@ -279,14 +278,14 @@ def _route_after_critic(state: ScreeningState) -> Literal["generate_questions", 
 def _build_screening_graph():
     graph = StateGraph(ScreeningState)
     graph.add_node("parse_resume", _node_parse_resume)
-    graph.add_node("vector_index", _node_vector_index)
+    graph.add_node("structured_index_recall", _node_structured_index_recall)
     graph.add_node("match_and_score", _node_match_and_score)
     graph.add_node("generate_questions", _node_generate_questions)
     graph.add_node("critic_reflect", _node_critic_reflect)
 
     graph.set_entry_point("parse_resume")
-    graph.add_edge("parse_resume", "vector_index")
-    graph.add_edge("vector_index", "match_and_score")
+    graph.add_edge("parse_resume", "structured_index_recall")
+    graph.add_edge("structured_index_recall", "match_and_score")
     graph.add_edge("match_and_score", "generate_questions")
     graph.add_edge("generate_questions", "critic_reflect")
     graph.add_conditional_edges(
