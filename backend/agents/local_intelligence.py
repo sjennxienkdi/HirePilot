@@ -1283,8 +1283,47 @@ def demo_analyze_answer(
     )
 
 
-def _build_jd_skill_questions(jd: ParsedJD, resume: ParsedResume) -> list[tuple[str, str, list[str]]]:
-    """Build ordered JD-must-have skill Q&As so every JD gets tailored skill probing."""
+def _build_jd_skill_questions(
+    jd: ParsedJD,
+    resume: ParsedResume,
+    already_asked: list[str] | None = None,
+    skill_offset: int = 0,
+) -> list[tuple[str, str, list[str]]]:
+    """Build ordered JD-must-have skill Q&As prioritizing the curated real-world interview question bank."""
+    from backend.services.question_bank import retrieve_jd_skill_set
+
+    result: list[tuple[str, str, list[str]]] = []
+    used_titles: set[str] = set()
+
+    # Rotate JD skills by skill_offset so each JD skill turn probes a distinct must-have skill!
+    base_skills = list(dict.fromkeys([s.strip() for s in (jd.must_have_skills or []) if s and s.strip()]))
+    if base_skills and skill_offset > 0:
+        rot = skill_offset % len(base_skills)
+        rotated_skills = base_skills[rot:] + base_skills[:rot]
+    else:
+        rotated_skills = base_skills
+
+    # 0. First retrieve authentic, non-repeating real interview questions matched to JD must-have skills!
+    bank_hits = retrieve_jd_skill_set(
+        must_have_skills=rotated_skills,
+        domain_keywords=jd.domain_keywords or [],
+        already_asked=already_asked or [],
+        prefer_difficulty="基础",
+        top_k=6,
+    )
+    for item in bank_hits:
+        matched_sk = item.get("matched_skill") or (item.get("tags") or ["核心技能"])[0]
+        title = f"JD必备技能：{matched_sk}（真题参考）"
+        if title in used_titles:
+            title = f"JD必备技能：{matched_sk} · {item['id']}"
+        used_titles.add(title)
+        hints = [
+            item.get("reference_summary") or item.get("answer_thoughts") or "结合概念定义、适用场景和自己平时用过的体会来回答即可。",
+        ]
+        if item.get("answer_thoughts") and item["answer_thoughts"] != hints[0]:
+            hints.append(f"回答要点：{item['answer_thoughts'][:120]}")
+        result.append((title, item["question"], hints))
+
     curated_rules: list[tuple[tuple[str, ...], str, str, list[str]]] = [
         (
             ("langgraph", "langchain", "agent", "工作流", "编排", "multi-agent"),
@@ -1351,11 +1390,9 @@ def _build_jd_skill_questions(jd: ParsedJD, resume: ParsedResume) -> list[tuple[
         ),
     ]
 
-    result: list[tuple[str, str, list[str]]] = []
     used_curated: set[int] = set()
-    used_titles: set[str] = set()
 
-    # 1. Walk JD's own must_have_skills & domain_keywords in order first!
+    # 1. Walk JD's own must_have_skills & domain_keywords in order to fill any uncovered custom skills!
     ordered_jd_skills = list(dict.fromkeys([*(jd.must_have_skills or []), *(jd.domain_keywords or [])]))
     for raw_skill in ordered_jd_skills:
         sk = raw_skill.strip()
@@ -1423,6 +1460,7 @@ def demo_interviewer_reply(
     topic_index: int,
     turn_index: int,
     max_turns: int = 11,
+    already_asked: list[str] | None = None,
 ) -> InterviewTurnResponse:
     action = analysis.recommended_action
     plan = plan_next_question_stage(turn_index, max_turns)
@@ -1513,8 +1551,14 @@ def demo_interviewer_reply(
     if stage == "jd_skill":
         skill_idx = plan["stage_idx"]
         skill_total = plan["stage_total"]
-        jd_skill_qs = _build_jd_skill_questions(jd, resume)
-        q_title, q_body, q_hints = jd_skill_qs[(skill_idx - 1) % len(jd_skill_qs)]
+        jd_skill_qs = _build_jd_skill_questions(
+            jd,
+            resume,
+            already_asked=already_asked,
+            skill_offset=max(0, skill_idx - 1),
+        )
+        # With rotated skills + already_asked filtering, index 0 is the freshest hit for the current JD skill!
+        q_title, q_body, q_hints = jd_skill_qs[0] if (already_asked and jd_skill_qs) else jd_skill_qs[(skill_idx - 1) % len(jd_skill_qs)]
         if skill_idx == 1:
             intro = (
                 "好呀，这个项目的业务和技术细节我了解得很清楚了！接下来帮技术团队顺便聊几道岗位 JD 里的必备技能问答，轻松答就行——"

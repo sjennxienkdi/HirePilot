@@ -45,6 +45,11 @@ from backend.models.schemas import (
     ParsedResume,
 )
 from backend.prompts.templates import INTERVIEWER_PERSONAS, PROMPTS
+from backend.services.question_bank import (
+    find_rubric_for_question,
+    format_bank_references_for_prompt,
+    retrieve_jd_skill_set,
+)
 
 
 class InterviewTurnState(TypedDict, total=False):
@@ -120,10 +125,25 @@ def _node_analyze_answer(state: InterviewTurnState) -> InterviewTurnState:
 
     calibration_memory = state.get("calibration_memory") or ""
     plan = plan_next_question_stage(turn_index, max_turns)
+    last_ai_q = next(
+        (m.get("content", "") for m in reversed(transcript) if m.get("role") == "interviewer"),
+        "",
+    )
+    rubric_hit = find_rubric_for_question(last_ai_q)
+    rubric_block = (
+        f"<question_rubric_reference>\n"
+        f"上一题真题参考考察点：{rubric_hit.get('point_analysis', '')[:160]}\n"
+        f"参考核心答题思路：{rubric_hit.get('answer_thoughts', '')[:200]}\n"
+        f"（提示：仅供初面判断候选人是否基本了解该知识点，用大白话讲清核心原理即应给予 7.5-9.0 分，严禁按标准答案逐条扣分）\n"
+        f"</question_rubric_reference>\n"
+        if rubric_hit
+        else ""
+    )
     user_prompt = (
         f"<job_title>{jd.title}（必备技能：{', '.join(jd.must_have_skills[:8])}）</job_title>\n"
         f"<candidate_summary>{resume.summary}；核心项目：{[p.name for p in resume.projects]}</candidate_summary>\n"
         + (f"{calibration_memory}\n" if calibration_memory else "")
+        + rubric_block
         + f"<conversation_history>\n{_format_transcript(transcript)}\n</conversation_history>\n"
         f"<latest_candidate_answer>\n{msg}\n</latest_candidate_answer>\n"
         f"当前候选人刚完成第 {turn_index}/{max_turns} 轮作答；下一题规划阶段：{plan['strategy_label']}（{plan['facet_name']}），"
@@ -255,6 +275,8 @@ def _node_generate_reply(state: InterviewTurnState) -> InterviewTurnState:
     jd_core_points = list(dict.fromkeys([*(jd.must_have_skills or []), *(jd.domain_keywords or [])]))[:8]
     merged_skills = list(dict.fromkeys([*jd_core_points, *(resume.skills or [])]))[:10]
     skills_str = "、".join(merged_skills) or "LangGraph、RAG、Python、FastAPI、Prompt工程"
+    already_asked_texts = [m.get("content", "") for m in transcript if m.get("role") == "interviewer"]
+    bank_ref_block = ""
 
     if stage == "project_intro":
         phase_instruction = (
@@ -278,6 +300,16 @@ def _node_generate_reply(state: InterviewTurnState) -> InterviewTurnState:
         skill_idx = plan["stage_idx"]
         skill_total = plan["stage_total"]
         target_skill = jd_core_points[(skill_idx - 1) % len(jd_core_points)] if jd_core_points else "核心专业技能"
+        # Retrieve authentic, non-repeating real interview questions grounded in the curated question bank
+        rotated_skills = jd_core_points[skill_idx - 1 :] + jd_core_points[: skill_idx - 1] if jd_core_points else []
+        bank_hits = retrieve_jd_skill_set(
+            must_have_skills=rotated_skills or jd_core_points,
+            domain_keywords=jd.domain_keywords,
+            already_asked=already_asked_texts,
+            prefer_difficulty="基础",
+            top_k=2,
+        )
+        bank_ref_block = format_bank_references_for_prompt(bank_hits, include_rubric=True)
         hr_framing = (
             "（你作为 HRBP，用亲和自然的口吻帮技术团队摸一下底，如『帮研发同事顺便了解一下』，对方不熟也没关系、绝不施压）"
             if persona_id == "warm_hr"
@@ -287,14 +319,14 @@ def _node_generate_reply(state: InterviewTurnState) -> InterviewTurnState:
             phase_instruction = (
                 f"【阶段切换 · JD 必备技能问答（第 1/{skill_total} 题）】{hr_framing}\n"
                 f"先自然过渡一句（如「刚才这个项目的业务和技术细节我了解得很清楚了，接下来围绕我们这个岗位 JD 里的几个必备技能轻松聊几道题」），"
-                f"优先围绕 JD 必备技能「{target_skill}」（备选 JD 核心技能池：{skills_str}，若前面项目已聊透该技能则换池中未问过的另一项）温和提问，"
-                f"试探是否了解原理或常见用途（45-95字、不重复前文）。"
+                f"优先参考下方 <real_interview_question_bank_references> 真题或围绕 JD 必备技能「{target_skill}」（备选技能池：{skills_str}）"
+                f"用轻松口语化的方式提 1 个问题，试探是否了解原理或常见用途（45-95字、不重复前文）。"
             )
         else:
             phase_instruction = (
                 f"【JD 必备技能问答（第 {skill_idx}/{skill_total} 题）】{hr_framing}\n"
-                f"先友好回应候选人上一题的回答（即便对方说不太熟也温和接住），再从岗位 JD 必备技能池（{skills_str}）里"
-                f"优先挑选「{target_skill}」（若历史对话已问过则换另一项未问过的 JD 必备技能）轻松提问，"
+                f"先友好回应候选人上一题的回答（即便对方说不太熟也温和接住），再优先参考下方 <real_interview_question_bank_references> 真题"
+                f"或从岗位 JD 必备技能池（{skills_str}）里挑选「{target_skill}」（若已聊过则换另一项未问过的必备技能）轻松提问，"
                 f"试探基本理解与使用场景即可，不考偏难题、不施压、45-95字、一次只问 1 题。"
             )
     elif stage == "closing_fit":
@@ -311,6 +343,7 @@ def _node_generate_reply(state: InterviewTurnState) -> InterviewTurnState:
         f"<job_description>{jd.title}，JD必备技能：{', '.join(jd.must_have_skills[:8])}</job_description>\n"
         f"<candidate_resume>{resume.summary}；核心项目：{[p.name for p in resume.projects[:3]]}；技术栈：{', '.join(resume.skills[:10])}</candidate_resume>\n\n"
         + (f"{calibration_memory}\n\n" if calibration_memory else "")
+        + (f"{bank_ref_block}\n\n" if bank_ref_block else "")
         + f"<conversation_history>\n{_format_transcript(transcript)}\n</conversation_history>\n"
         f"<latest_candidate_answer>\n{state['candidate_message']}\n</latest_candidate_answer>\n\n"
         f"<strategy_instruction>\n"
@@ -336,6 +369,7 @@ def _node_generate_reply(state: InterviewTurnState) -> InterviewTurnState:
             topic_index=topic_index,
             turn_index=turn_index,
             max_turns=max_turns,
+            already_asked=already_asked_texts,
         ),
         temperature=0.5,
     )

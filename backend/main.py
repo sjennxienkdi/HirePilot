@@ -56,6 +56,7 @@ from backend.core.security import (
     verify_feishu_callback_origin,
 )
 from backend.core.talent_index import talent_index
+from backend.services.question_bank import get_question_bank_stats
 from backend.harness.grounding import recalculate_evaluation_with_weights
 from backend.harness.llm_gateway import llm_gateway
 from backend.models.orm import Candidate, FeishuEventLog, HiringFeedback, InterviewSession, JobDescription
@@ -577,6 +578,7 @@ def health_check(db: Session = Depends(get_db)):
         "llm_model": settings.llm_model if settings.is_llm_configured else "Demo 智能分析引擎",
         "talent_index": talent_stats,
         "vector_store": talent_stats,
+        "question_bank": get_question_bank_stats(),
         "api_auth_enabled": settings.is_api_auth_enabled,
         "enable_live_feishu_cli_writes": settings.enable_live_feishu_cli_writes,
         "feishu_verification_configured": settings.is_feishu_verification_configured,
@@ -638,6 +640,7 @@ def get_dashboard(db: Session = Depends(get_db)):
         "recent_feishu_logs": [_serialize_feishu_log(l) for l in feishu_logs],
         "talent_index": talent_stats,
         "vector_store": talent_stats,
+        "question_bank": get_question_bank_stats(),
         "flywheel": flywheel_summary,
         "demo_mode": not settings.is_llm_configured,
     }
@@ -2388,6 +2391,7 @@ def get_settings_view(db: Session = Depends(get_db)):
         "provider_presets": PROVIDER_PRESETS,
         "talent_index": talent_stats,
         "vector_store": talent_stats,
+        "question_bank": get_question_bank_stats(),
     }
 
 

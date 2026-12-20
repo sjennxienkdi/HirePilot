@@ -2842,3 +2842,42 @@ def test_five_stage_11_turn_interview_blueprint(client: TestClient):
         "JD核心技术了解度",
         "协作与初面契合度",
     ]
+
+
+def test_curated_real_interview_question_bank_rag_and_privacy(client: TestClient):
+    """Verify the distilled zero-PII real interview question bank, RAG retrieval, rubric matching, and health stats."""
+    from backend.services.question_bank import (
+        find_rubric_for_question,
+        load_question_bank,
+        retrieve_jd_skill_set,
+    )
+
+    bank = load_question_bank()
+    assert len(bank) >= 300
+    # Strict zero-PII check across every stored question/rubric
+    for row in bank:
+        blob = f"{row['question']} {row.get('point_analysis', '')} {row.get('answer_thoughts', '')} {row.get('reference_summary', '')}"
+        assert "刘备" not in blob
+        assert "马淼聪" not in blob
+        assert "interviewee_answer" not in row
+
+    # Round-robin JD skill retrieval returns 4 distinct, non-repeating real questions
+    hits = retrieve_jd_skill_set(
+        must_have_skills=["Python", "FastAPI", "LangGraph", "RAG", "MCP"],
+        top_k=4,
+    )
+    assert len(hits) == 4
+    assert len({h["id"] for h in hits}) == 4
+    assert len({h["matched_skill"] for h in hits}) == 4
+
+    # Rubric lookup matches wrapped conversational interviewer question
+    wrapped_q = f"嗯，说得挺清楚的，接下来聊下一题：{hits[0]['question']}"
+    rubric = find_rubric_for_question(wrapped_q)
+    assert rubric is not None
+    assert rubric["id"] == hits[0]["id"]
+    assert rubric.get("point_analysis")
+
+    # /api/health exposes curated question bank stats
+    health = client.get("/api/health").json()
+    assert health["question_bank"]["total_questions"] == len(bank)
+    assert health["question_bank"]["covered_domains"] >= 15

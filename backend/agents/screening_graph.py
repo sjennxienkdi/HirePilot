@@ -49,6 +49,7 @@ from backend.models.schemas import (
     RawMatchingEvaluation,
 )
 from backend.prompts.templates import PROMPTS
+from backend.services.question_bank import format_bank_references_for_prompt, retrieve_jd_skill_set
 
 
 class ScreeningState(TypedDict, total=False):
@@ -232,10 +233,25 @@ def _node_generate_questions(state: ScreeningState) -> ScreeningState:
     feedback_text = critique.get("improvement_instructions", "") if reflection_round > 0 else ""
     calibration_memory = state.get("calibration_memory") or ""
 
+    bank_refs = retrieve_jd_skill_set(
+        must_have_skills=[*(jd.must_have_skills or []), *(resume.skills or [])[:4]],
+        domain_keywords=jd.domain_keywords or [],
+        prefer_difficulty="",
+        top_k=6,
+    )
+    bank_block = format_bank_references_for_prompt(bank_refs, include_rubric=True)
+
     user_prompt = (
         f"<job_description_structured>\n{json.dumps(jd.model_dump(), ensure_ascii=False)}\n</job_description_structured>\n\n"
         f"<resume_structured>\n{json.dumps(resume.model_dump(), ensure_ascii=False)}\n</resume_structured>\n\n"
         f"<matching_evaluation>\n{json.dumps(evaluation.model_dump(), ensure_ascii=False)}\n</matching_evaluation>\n"
+        + (
+            f"\n{bank_block}\n"
+            "（以上为真实面试真题库检索出的高相关参考题与考察思路，可借鉴其真实提问角度和可衡量评分标准，"
+            "并务必紧密结合候选人简历项目与岗位缺口做定制化命题。）\n"
+            if bank_block
+            else ""
+        )
         + (f"\n{calibration_memory}\n" if calibration_memory else "")
     )
     if feedback_text:
