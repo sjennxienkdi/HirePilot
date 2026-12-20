@@ -42,6 +42,7 @@ from backend.services.feishu import (
     build_jd_created_card,
     build_jd_selection_card,
     build_screening_card,
+    ensure_candidate_feishu_resume_url,
     classify_uploaded_document,
     download_im_file,
     handle_card_callback,
@@ -526,6 +527,10 @@ def process_incoming_feishu_resume_file(
             bitable_log = sync_candidate_to_bitable(db, cand, jd, reason="飞书群收件初筛入库")
         except Exception:
             bitable_log = None
+
+    # Upload original resume PDF/DOCX once to Feishu Cloud Drive so the card & doc carry a direct clickable preview link!
+    if mode == "live" and settings.is_feishu_app_configured:
+        ensure_candidate_feishu_resume_url(db, cand)
 
     # Build Card JSON 2.0 approval card and deliver directly to the originating Feishu chat!
     card_payload = build_screening_card(cand, jd, evaluation, len(questions))

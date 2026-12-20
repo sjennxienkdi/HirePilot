@@ -814,163 +814,190 @@ def demo_generate_questions(
     }
     q4_text, q9_text = track_q_map.get(jd_track, track_q_map["general_agent"])
 
+    # Build 4 distinct JD skill-family questions from the curated real interview question bank
+    from backend.services.question_bank import retrieve_jd_skill_set, select_diverse_jd_skills
+
+    diverse_jd_skills = select_diverse_jd_skills(jd.must_have_skills or [], jd.domain_keywords or [], limit=6)
+    bank_hits = retrieve_jd_skill_set(
+        must_have_skills=diverse_jd_skills or jd.must_have_skills or [],
+        domain_keywords=jd.domain_keywords or [],
+        prefer_difficulty="基础",
+        top_k=4,
+    )
+    jd_skill_slots: list[tuple[str, str, str, str, str]] = []
+    for idx_s in range(4):
+        if idx_s < len(bank_hits):
+            bh = bank_hits[idx_s]
+            sk_name = bh.get("matched_skill") or (bh.get("tags") or ["核心技能"])[0]
+            jd_skill_slots.append(
+                (
+                    sk_name,
+                    bh["question"],
+                    bh.get("point_analysis") or f"考察对岗位必备技能「{sk_name}」核心原理与适用场景的理解",
+                    bh.get("reference_summary") or bh.get("answer_thoughts") or f"能用通俗语言讲清「{sk_name}」解决的核心问题、常见用法及注意事项。",
+                    f"5分：用大白话讲透「{sk_name}」原理与常见场景；3分：知道基本概念但实践较浅；1分：完全不了解且说不清用途。",
+                )
+            )
+        else:
+            sk_name = diverse_jd_skills[idx_s] if idx_s < len(diverse_jd_skills) else (top_skills[idx_s % len(top_skills)] if top_skills else "工程实践")
+            jd_skill_slots.append(
+                (
+                    sk_name,
+                    f"我们岗位 JD 里比较看重「{sk_name}」，你平时在项目或学习里接触过吗？能简单聊聊你对它的理解和常见使用场景吗？",
+                    f"考察对岗位必备技能「{sk_name}」的理解程度与可迁移能力",
+                    f"结合自身经历清晰说明「{sk_name}」的核心作用、典型用法或同类技术迁移思路。",
+                    f"5分：理解扎实且能结合真实场景说明；3分：了解基础概念；1分：几乎无认知。",
+                )
+            )
+
     questions = [
+        # 阶段一：破冰开场 · 自我介绍（1 题）
         InterviewQuestion(
             id=1,
-            category="项目核验",
-            difficulty="进阶",
-            question=f"请以「{proj_1}」为例，说明你和团队的分工。哪项关键决策由你负责，出了问题你会怎样定位原因？",
-            competency_focus="真实项目主导度、复杂系统架构拆解与线上根因排障能力",
-            resume_anchor=f"核心项目：{proj_1}",
-            expected_good_answer="能清晰阐述上下游数据流、个人独立决策点与团队分工边界，复盘真实故障的根因定位路径、止血措施与机制级防复发手段。",
-            scoring_rubric="5分：架构清晰+个人核心决策明确+有真实踩坑与量化复盘；3分：流程清楚但技术权衡偏浅；1分：仅背诵项目简介、细节经不起追问。",
-            follow_up_hint="追问如果调用量或文档复杂度再翻 10 倍，这套架构最先遇到瓶颈的环节在哪里？",
+            category="行为与STAR",
+            difficulty="基础",
+            question=f"你好，欢迎来聊「{jd.title}」！先轻松开个场，方便用一两分钟做个简短的自我介绍，聊聊你的过往背景、在「{company_1}」主要做哪块以及最擅长的方向吗？",
+            competency_focus="个人沟通表达清晰度、职业主线与本岗位背景契合度",
+            resume_anchor=f"自我介绍与背景破冰 · {company_1}",
+            expected_good_answer="条理清晰地概括工作背景、近期核心方向与自身优势，沟通自然真诚，重点突出与目标岗位相关的实践主线。",
+            scoring_rubric="5分：表达流畅有重点、背景与岗位方向高度贴合；3分：信息完整但略显平铺直叙；1分：表达混乱或与简历明显出入。",
+            follow_up_hint="过往经历里哪一段做得最有成就感，为什么？",
         ),
+        # 阶段二：最近项目概述（1 题）
         InterviewQuestion(
             id=2,
-            category="技术深挖",
-            difficulty="专家",
-            question=f"结合你在「{proj_1}」中的实践，如何从 Harness 工程层将『语义判断交给大模型』与『切块、计算、溯源校验、写回交给确定性代码』做清晰解耦，以根治幻觉和格式错乱？",
-            competency_focus="Agent Harness 确定性治理、防幻觉溯源硬闸门与 Schema 强校验",
-            resume_anchor=f"简历核心技术栈：{', '.join(top_skills[:3])}",
-            expected_good_answer="明确区分推理层与确定性校验层，提及 Pydantic/JSON Schema 强契约、Validation Error 自愈重试、原文证据回验（Grounding）、数值计算脱离 LLM 等闭环方案。",
-            scoring_rubric="5分：具备系统化确定性防线+真实量化降错案例；3分：仅停留在调 Prompt 或调低 temperature；1分：缺乏工程兜底思路。",
-            follow_up_hint="追问当模型输出自信度很高但引用对象错配（如张冠李戴）时，你的硬闸门如何拦截？",
+            category="项目核验",
+            difficulty="基础",
+            question=f"看你简历里最近做过「{proj_1}」，能先从全局介绍一下这个项目吗？当时是解决什么问题的，你自己主要负责哪一块？",
+            competency_focus="最近核心项目的背景还原、全局视角与个人真实角色确认",
+            resume_anchor=f"最近项目概述：{proj_1}",
+            expected_good_answer="用通俗易懂的语言讲清项目背景、目标用户、整体链路以及个人在团队中的真实职责边界。",
+            scoring_rubric="5分：背景目标清晰、个人职责界定明确且可信；3分：大致讲清流程但个人角色偏模糊；1分：仅照念简历简介说不清来龙去脉。",
+            follow_up_hint="这个项目从立项到上线大概花了多久，团队里有几位同学一起配合？",
         ),
+        # 阶段三：项目递进追问（4 题：业务细节 → 技术方案 → 核心实现 → 难点优化）
         InterviewQuestion(
             id=3,
-            category="技术深挖",
+            category="业务场景",
             difficulty="进阶",
-            question=f"围绕「{skill_topic}」，请分享一次你亲自参与的优化。如何选定基线，怎样验证收益和成本？",
-            competency_focus="核心技术底层掌握度与效果/延迟/成本三角权衡能力",
-            resume_anchor=f"考察方向：{skill_topic}",
-            expected_good_answer="给出具体基线数据与优化后对比、定位瓶颈的 Profiling 工具、方案引入的 Trade-off 及线上灰度验证过程。",
-            scoring_rubric="5分：原理准确+数据翔实+权衡清醒；3分：能说出常规优化手段但缺少实测数据；1分：仅停留在调包与概念层。",
-            follow_up_hint="当时还评估过哪些备选方案，为什么最终淘汰了它们？",
+            question=f"顺着「{proj_1}」多了解一下业务细节：当时最核心的使用对象是谁、最头疼的业务痛点是什么，最后业务方或团队是怎么验收效果的？",
+            competency_focus="业务需求理解、痛点拆解能力与真实业务价值闭环意识",
+            resume_anchor=f"项目追问 1/4（业务细节）：{proj_1}",
+            expected_good_answer="能讲出真实一线使用场景、未改造前的核心耗时/出错痛点，以及上线后可感知的业务改进与验收口径。",
+            scoring_rubric="5分：对业务痛点理解深刻、能讲清落地后的真实收益；3分：偏纯技术视角、业务价值描述较浅；1分：完全说不清项目给谁用或解决了什么问题。",
+            follow_up_hint="需求一开始不明确时，你是怎么和业务方或产品把核心目标对齐下来的？",
         ),
         InterviewQuestion(
             id=4,
             category="系统设计",
-            difficulty="专家",
-            question=q4_text,
-            competency_focus=f"针对「{jd.title}」核心业务架构的端到端系统设计能力",
-            resume_anchor=f"岗位核心职责：{jd.title}",
-            expected_good_answer="覆盖核心状态机与协议抽象、隔离与权限边界、异构数据/工具容错、全链路 Trace 可观测与可扩展性设计。",
-            scoring_rubric="5分：架构完备、抽象优雅且兼顾容错/安全/成本；3分：能搭出主干流程但忽略异常恢复与边界安全；1分：方案碎片化难以落地。",
-            follow_up_hint="追问如果上游工具或模型突发连续超时与限流，整个状态机如何优雅降级且支持断点续跑？",
+            difficulty="进阶",
+            question=f"在「{proj_1}」的整体技术方案上，核心模块和「{', '.join(top_skills[:3])}」这套技术栈当时是怎么搭起来的？为什么选择这个方案而不是更简单的做法？",
+            competency_focus="项目整体架构设计能力、技术选型权衡与工程判断力",
+            resume_anchor=f"项目追问 2/4（技术方案）：{proj_1}",
+            expected_good_answer="清晰画出主干链路与模块分工，能结合开发周期、稳定性、可维护性说明技术选型依据与取舍逻辑。",
+            scoring_rubric="5分：架构分层清晰、选型理由务实且有取舍意识；3分：能讲清用了什么组件但说不清为什么选；1分：对整体方案缺乏独立认知。",
+            follow_up_hint="如果未来业务量或文档复杂度翻几倍，这套架构你觉得最先需要调整的是哪一环？",
         ),
         InterviewQuestion(
             id=5,
-            category="项目核验",
+            category="技术深挖",
             difficulty="进阶",
-            question=f"再看你的项目「{proj_2}」，当时业务痛点和验收口径是如何定下来的？如果让你今天重构这个项目，最想推翻重做的架构决策是什么？",
-            competency_focus="技术反思深度、业务目标对齐能力与架构演进视野",
-            resume_anchor=f"项目经历：{proj_2}",
-            expected_good_answer="能客观看待过往技术债，指出当时受限于时间/认知的妥协点，并给出结合最新 Agent/Harness 生态的演进方案。",
-            scoring_rubric="5分：反思真诚深刻+演进思路清晰可落地；3分：泛泛而谈『可以加更多模型』；1分：认为原方案毫无缺陷或说不清演进逻辑。",
-            follow_up_hint="当时有没有遇到『越优化某个指标、另一个指标反而变差』的跷跷板现象？怎么定位的？",
+            question=f"聚焦「{proj_1}」里最核心的技术实现——围绕「{skill_topic}」，具体的数据流转、状态管理或结果可靠性保障在代码/工程层面你是怎么落地的？",
+            competency_focus="核心技术链路的动手实操深度与工程可靠性落地能力",
+            resume_anchor=f"项目追问 3/4（核心实现）：{proj_1} · {skill_topic}",
+            expected_good_answer="讲出真实可信的实现步骤、关键校验/容错思路（如 Schema 约束、异常重试、状态追踪或检索优化），经得起自然追问。",
+            scoring_rubric="5分：实现细节真实扎实、体现一线动手能力；3分：能讲清大概步骤但关键环节偏概念化；1分：细节空洞、疑似未深度参与核心开发。",
+            follow_up_hint="这一环平时怎么测试验证效果好不好，有没有做过小规模回归样例？",
         ),
         InterviewQuestion(
             id=6,
             category="风险排查",
-            difficulty="进阶",
-            question=f"针对「{verification_topic}」，有哪些实际案例能说明你的经验？如果还没有相关实践，入职第一个月你会怎样验证方案并交付？",
-            competency_focus=f"核实「{verification_topic}」的经验范围与迁移能力",
-            resume_anchor=f"初筛待核实项：{verification_topic}",
-            expected_good_answer="坦诚界定当前能力边界，不虚夸经验，提出基于既有知识的迁移方案、最小可验证原型（MVP）与评测验收基线。",
-            scoring_rubric="5分：诚实客观+结构化迁移方案极强；3分：表态积极但缺少落地拆解；1分：强行编造未做过的经历或防御心重。",
-            follow_up_hint="你会怎么在前两周尽早发现自己对新领域认知的盲区？",
+            difficulty="专家",
+            question=f"做「{proj_1}」（或「{proj_2}」）推进和上线过程中，印象最深的一次棘手难点或踩坑是什么？当时怎么排查优化的，回头看还有哪块想做得更好？",
+            competency_focus="真实排障复盘能力、工程韧性与持续优化反思意识",
+            resume_anchor=f"项目追问 4/4（难点与优化）：{proj_1}",
+            expected_good_answer="真诚分享一次真实故障/瓶颈的现象、定位路径、解决与防复发措施，并有客观的复盘改进想法。",
+            scoring_rubric="5分：案例真实具体、排障逻辑严谨且复盘深刻；3分：能举出问题但改进停留在表面；1分：称全程一帆风顺或说不出具体难点。",
+            follow_up_hint="那次踩坑之后，你在后续项目里沉淀了哪些避免同类问题的习惯？",
         ),
+        # 阶段四：岗位 JD 必备技能问答（4 题按技能大类去重，温和摸底）
         InterviewQuestion(
             id=7,
             category="技术深挖",
-            difficulty="进阶",
-            question="在复杂企业文档 RAG 场景中，多粒度分块（如父子块）、混合检索（稠密向量 + BM25 + RRF）、Rerank 精排与生成后引用回验之间如何配合？你用哪些离线与线上指标持续防退化？",
-            competency_focus="RAG 全链路检索调优、幻觉抑制与量化评测（Hit@K / Faithfulness / RAGAS）",
-            resume_anchor="RAG 检索增强与评测体系",
-            expected_good_answer="结合真实分块边界设计、同义词/专有名词召回痛点、精排阈值拒答策略以及 Hit@K、Context Recall、Faithfulness 自动化回归闭环。",
-            scoring_rubric="5分：全链路细节扎实+有可复现评测集与 badcase 回流；3分：了解常规组件但缺少评测闭环；1分：仅停留在基础切分+向量 topK。",
-            follow_up_hint="面对扫描件 PDF、跨行合并表格或图片图表，你的文档预处理与兜底链路怎么建？",
+            difficulty="基础",
+            question=jd_skill_slots[0][1],
+            competency_focus=jd_skill_slots[0][2],
+            resume_anchor=f"JD必备技能 (1/4)：{jd_skill_slots[0][0]}",
+            expected_good_answer=jd_skill_slots[0][3],
+            scoring_rubric=jd_skill_slots[0][4],
+            follow_up_hint=f"平时在项目里用「{jd_skill_slots[0][0]}」时，最常见的一个注意事项是什么？",
         ),
         InterviewQuestion(
             id=8,
             category="系统设计",
-            difficulty="专家",
-            question="在多 Agent 协作与多轮交互系统中，如何设计状态持久化、长短期记忆压缩、工具权限隔离与安全防护（防 Prompt Injection / 防越权调用）？",
-            competency_focus="Multi-Agent 状态管理、记忆策略与生产级安全沙箱意识",
-            resume_anchor="多智能体协作与运行时稳定性",
-            expected_good_answer="阐述显式 TypedDict/Schema 状态契约、滑动窗口+摘要记忆压缩、XML/数据边界隔离防注入、最小权限工具注册与高危动作人工审批闸门（Human-in-the-loop）。",
-            scoring_rubric="5分：兼顾状态一致、上下文窗口成本与安全权限隔离；3分：仅靠历史消息拼接；1分：无状态隔离与安全意识。",
-            follow_up_hint="当多 Agent 之间出现信息冲突或工具调用死循环时，仲裁与短路出口怎么设计？",
+            difficulty="基础",
+            question=jd_skill_slots[1][1],
+            competency_focus=jd_skill_slots[1][2],
+            resume_anchor=f"JD必备技能 (2/4)：{jd_skill_slots[1][0]}",
+            expected_good_answer=jd_skill_slots[1][3],
+            scoring_rubric=jd_skill_slots[1][4],
+            follow_up_hint=f"如果向不太懂技术的业务同事解释「{jd_skill_slots[1][0]}」的价值，你会怎么概括？",
         ),
         InterviewQuestion(
             id=9,
-            category="业务场景",
+            category="技术深挖",
             difficulty="进阶",
-            question=q9_text,
-            competency_focus="岗位真实业务痛点洞察、可观测/评测或产品闭环落地能力",
-            resume_anchor=f"业务场景核心挑战：{jd.department}",
-            expected_good_answer="紧扣具体业务场景闭环与真实 ROI，能把技术指标翻译为业务可感知的效率、准确率或转化率收益。",
-            scoring_rubric="5分：业务洞察敏锐+方案可衡量可落地；3分：偏纯技术视角；1分：脱离真实业务约束空谈概念。",
-            follow_up_hint="如何判断某一步该用大模型动态决策，还是应该退回规则引擎或传统小模型？",
+            question=jd_skill_slots[2][1],
+            competency_focus=jd_skill_slots[2][2],
+            resume_anchor=f"JD必备技能 (3/4)：{jd_skill_slots[2][0]}",
+            expected_good_answer=jd_skill_slots[2][3],
+            scoring_rubric=jd_skill_slots[2][4],
+            follow_up_hint=f"围绕「{jd_skill_slots[2][0]}」，你觉得工程落地里最容易影响效果的是哪一环？",
         ),
         InterviewQuestion(
             id=10,
-            category="行为与STAR",
-            difficulty="基础",
-            question=f"请用 STAR 结构分享一段你在「{company_1}」或过往团队中，业务方需求模糊或对 AI 预期过高时，你如何对齐预期、划分优先级并推动方案从 0 到 1 上线的经历。",
-            competency_focus="跨团队沟通协作、需求抽象与高度不确定环境下的推进力",
-            resume_anchor=f"团队协作背景：{company_1}",
-            expected_good_answer="情境具体、行动聚焦个人如何用原型/数据建立共识、结果有真实业务反馈及自我复盘。",
-            scoring_rubric="5分：STAR 完整+同理心与推动力兼具+有量化结果；3分：叙事流畅但偏流水账；1分：归咎业务方不懂技术或无实质案例。",
-            follow_up_hint="如果重来一次，你会把哪一步沟通前置以减少返工？",
+            category="业务场景",
+            difficulty="进阶",
+            question=jd_skill_slots[3][1],
+            competency_focus=jd_skill_slots[3][2],
+            resume_anchor=f"JD必备技能 (4/4)：{jd_skill_slots[3][0]}",
+            expected_good_answer=jd_skill_slots[3][3],
+            scoring_rubric=jd_skill_slots[3][4],
+            follow_up_hint=f"如果岗位实际场景中需要把「{jd_skill_slots[3][0]}」和现有办公流结合，你大概会怎么切入？",
         ),
+        # 阶段四补充：待核验技能/边界与迁移潜力（1 题）
         InterviewQuestion(
             id=11,
             category="风险排查",
-            difficulty="基础",
-            question="面对高频迭代的 AI 工程研发，你平时如何使用 Claude Code / Cursor / Codex 等 AI 编程工具链提效，同时守住代码可读性、测试覆盖率与密钥/数据安全底线？",
-            competency_focus="现代 AI Coding 工具链成熟度与工程规范底线",
-            resume_anchor="工程规范与 AI 研发提效",
-            expected_good_answer="清晰区分人机职责（架构契约与边界把控由人主导，样板与单测由 AI 加速）、严格 Code Review、环境变量管理密钥、自动化测试门禁。",
-            scoring_rubric="5分：具备系统化 AI 辅助开发与质量门禁实践；3分：仅当自动补全用；1分：盲信生成代码不验证边界与安全。",
-            follow_up_hint="分享一次 AI 编程工具帮你发现或反向埋下隐蔽 Bug 的真实经历。",
+            difficulty="进阶",
+            question=f"我们岗位还会接触到「{verification_topic}」，你之前有实际接触过吗？如果还不算特别熟，入职后你会怎么用已有经验快速补齐并跑通第一个小版本？",
+            competency_focus=f"核验「{verification_topic}」的真实边界认知、坦诚度与迁移上手能力",
+            resume_anchor=f"初筛待核验项：{verification_topic}",
+            expected_good_answer="坦诚界定能力边界，不夸大编造，能提出结合既有工程基础的学习路径与最小可验证原型（MVP）推进思路。",
+            scoring_rubric="5分：坦诚客观且迁移上手思路清晰务实；3分：态度积极但落地拆解偏泛；1分：强行编造未做过的经历或回避问题。",
+            follow_up_hint="平时遇到陌生技术栈或新业务域时，你一般怎么最快建立体感？",
         ),
+        # 阶段五：收尾沟通 · 协作习惯与求职意向（1 题）
         InterviewQuestion(
             id=12,
-            category="业务场景",
+            category="行为与STAR",
             difficulty="基础",
-            question=f"如果加入我们担任「{jd.title}」，入职前 30 天你会如何快速摸清现有业务与系统现状，并交付第一个能证明价值的里程碑？",
-            competency_focus="自驱力、Owner 意识与从 0 到 1 务实交付节奏",
-            resume_anchor=f"目标岗位定位：{jd.title}",
-            expected_good_answer="第 1 周调研痛点/数据/评测基线，第 2-3 周跑通最小闭环并建立回归指标，第 4 周收集一线反馈迭代并沉淀可复用工程工具。",
-            scoring_rubric="5分：节奏清晰、紧扣评测与业务价值闭环；3分：偏被动等待分配任务；1分：规划空泛不切实际。",
-            follow_up_hint="你在挑选新机会时，最看重团队的哪两项特质？",
+            question=f"最后轻松聊一个收尾问题：平时在团队里和业务、产品或其他研发同事配合时，你习惯怎样的沟通协作方式？以及这次看机会为什么对我们「{jd.title}」比较感兴趣？",
+            competency_focus="团队沟通协作习惯、文化契合度、求职动机与岗位长期意愿",
+            resume_anchor=f"协作习惯与求职意向：{jd.title}",
+            expected_good_answer="沟通真诚自然、有主动同步与对齐目标的协作意识，对岗位方向与业务场景有真实兴趣和清晰期待。",
+            scoring_rubric="5分：协作方式务实舒服、求职动机真实且与岗位高度契合；3分：态度正常但动机偏泛；1分：沟通防备心重或与岗位方向明显错位。",
+            follow_up_hint="你对我们团队或这个岗位还有什么想了解的吗？",
         ),
     ]
     if critique_feedback and (resume.projects or top_skills):
-        # Rebuild prompts around the candidate's own projects and measurements.
         impact = resume.projects[0].quantified_impact if resume.projects else ""
         if impact:
-            questions[0].follow_up_hint = f"你提到的「{impact}」是怎样测量的？请说明基线、样本范围和你的贡献。"
-        questions[6].question = (
-            f"以「{proj_2}」作为资料来源，假设要为团队搭建可查证的问答服务，"
-            "你会如何组织资料、评估召回质量并验证回答引用？"
-        )
-        questions[6].resume_anchor = f"项目迁移：{proj_2}"
-        questions[7].question = (
-            f"如果把「{proj_1}」交给多个 Agent 协作，哪一步最容易出错？"
-            "你会怎样划分工具权限，并在任务中断后恢复进度？"
-        )
-        questions[7].resume_anchor = f"项目扩展：{proj_1}"
-        questions[10].question = (
-            f"假如同事使用 AI 编程工具修改「{proj_2}」，你在评审时会优先检查哪些数据风险和回归用例？"
-        )
-        questions[10].resume_anchor = f"项目风险：{proj_2}"
-        questions[11].question = (
-            f"从「{proj_1}」到「{jd.title}」，你会优先复用哪一项经验？如何验证它在入职前 30 天带来的实际收益？"
-        )
-        questions[11].resume_anchor = f"经验迁移：{proj_1}"
+            questions[1].follow_up_hint = f"你简历中提到的「{impact}」当时是怎么评估或感知到的？"
+        questions[6].question = f"结合你在「{proj_1}」的实践经验，聊聊：{jd_skill_slots[0][1]}"
+        questions[6].resume_anchor = f"项目迁移 + JD技能：{proj_1} · {jd_skill_slots[0][0]}"
+        questions[7].question = f"如果在「{proj_1}」中落地「{jd_skill_slots[1][0]}」，{jd_skill_slots[1][1]}"
+        questions[7].resume_anchor = f"项目迁移 + JD技能：{proj_1} · {jd_skill_slots[1][0]}"
     return QuestionSetOutput(questions=questions)
 
 

@@ -2899,3 +2899,67 @@ def test_curated_real_interview_question_bank_rag_and_privacy(client: TestClient
     health = client.get("/api/health").json()
     assert health["question_bank"]["total_questions"] == len(bank)
     assert health["question_bank"]["covered_domains"] >= 15
+
+
+def test_screening_card_layout_resume_link_and_five_stage_cloud_doc(client: TestClient):
+    """Verify redesigned screening card (candidate profile + clickable resume URL + clean operator note)
+    and 5-stage first-round interview Cloud Doc workbook alignment."""
+    from backend.core import database as db_module
+    from backend.models.orm import Candidate, JobDescription
+    from backend.services.feishu import (
+        _format_operator_display,
+        build_interview_guide_markdown,
+        build_screening_card,
+    )
+
+    if not client.get("/api/candidates").json()["items"]:
+        client.post("/api/demo/load-samples")
+
+    with db_module.SessionLocal() as db:
+        cand = db.query(Candidate).first()
+        assert cand is not None
+        jd = db.query(JobDescription).filter(JobDescription.id == cand.jd_id).first()
+        assert jd is not None
+
+        # Simulate uploaded Feishu Cloud Drive resume link + Cloud Doc link
+        cand.feishu_resume_url = "https://example.feishu.cn/file/TestResumeToken123"
+        cand.feishu_doc_url = "https://feishu.cn/docx/TestDocToken456"
+        db.commit()
+        db.refresh(cand)
+
+        eval_data = json.loads(cand.evaluation_json or "{}")
+        questions = json.loads(cand.questions_json or "[]")
+        assert len(questions) >= 10
+        # 5-stage ordering in generated question set
+        assert "自我介绍" in questions[0]["question"]
+        assert any(k in questions[-1]["question"] for k in ("协作", "求职", "兴趣", "期待"))
+
+        card_msg = build_screening_card(cand, jd, eval_data, len(questions))
+        card_json = json.dumps(card_msg, ensure_ascii=False)
+        assert "候选人基础档案" in card_json
+        assert "五维得分" in card_json
+        assert "查看简历原件" in card_json
+        assert "https://example.feishu.cn/file/TestResumeToken123" in card_json
+        assert "打开飞书云文档题本" in card_json
+
+        # Clean operator formatting masks raw Feishu open_id
+        assert _format_operator_display("ou_f76f0cc783eb1a209fa3e2368989babf") == "HR 招聘负责人"
+        assert _format_operator_display("张HR") == "张HR"
+
+        # 5-stage Cloud Doc workbook markdown verification
+        doc_md = build_interview_guide_markdown(cand, jd)
+        assert "五段式初面面试官题本" in doc_md
+        assert "https://example.feishu.cn/file/TestResumeToken123" in doc_md
+        assert "阶段一：破冰开场" in doc_md
+        assert "阶段二：最近项目概述" in doc_md
+        assert "阶段三：项目递进追问" in doc_md
+        assert "阶段四：岗位 JD 必备技能问答" in doc_md
+        assert "阶段五：收尾沟通" in doc_md
+        for dim_name in (
+            "问题回应质量",
+            "个人沟通表达",
+            "项目经历真实性",
+            "JD核心技术了解度",
+            "协作与初面契合度",
+        ):
+            assert dim_name in doc_md

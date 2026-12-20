@@ -73,6 +73,7 @@ class Candidate(Base):
     feishu_doc_url: Mapped[str] = mapped_column(String(512), default="")
     feishu_doc_token: Mapped[str] = mapped_column(String(128), default="")
     feishu_file_token: Mapped[str] = mapped_column(String(256), default="")
+    feishu_resume_url: Mapped[str] = mapped_column(String(512), default="")
     last_contacted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     archived_reason: Mapped[str] = mapped_column(String(255), default="")
 

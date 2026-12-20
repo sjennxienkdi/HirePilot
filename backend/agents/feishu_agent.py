@@ -46,6 +46,7 @@ from backend.services.feishu import (
     build_jd_created_card,
     build_recruiting_summary_markdown,
     build_screening_card,
+    ensure_candidate_feishu_resume_url,
     classify_uploaded_document,
     create_custom_feishu_doc_via_openapi,
     create_feishu_doc_via_openapi,
@@ -1216,6 +1217,7 @@ def _execute_tool(
 
         card_pushed = False
         if args.get("push_card", True):
+            ensure_candidate_feishu_resume_url(db, cand)
             card = build_screening_card(cand, jd, evaluation, len(questions))
             push_interactive_card(
                 db,
@@ -1570,6 +1572,7 @@ def _execute_tool(
         jd = db.query(JobDescription).filter(JobDescription.id == cand.jd_id).first()
         if not jd:
             return {"ok": False, "error": "未找到候选人关联岗位 JD"}
+        ensure_candidate_feishu_resume_url(db, cand)
         ev = json.loads(cand.evaluation_json or "{}")
         qs = json.loads(cand.questions_json or "[]")
         card = build_screening_card(cand, jd, ev, len(qs))

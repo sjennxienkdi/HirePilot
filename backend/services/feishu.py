@@ -167,24 +167,122 @@ def _strip_mentions(text: str) -> str:
 # 1. Markdown Interview Workbook Compiler (Shared by Open API & CLI)
 # ============================================================
 
+def _clip_card_text(text: str, max_len: int = 105) -> str:
+    """Keep card bullets scannable on both Feishu Desktop & Mobile without turning into walls of text."""
+    clean = re.sub(r"\s+", " ", (text or "").strip())
+    if len(clean) <= max_len:
+        return clean
+    return clean[: max_len - 1].rstrip("，、；：,. ") + "…"
+
+
+def _format_operator_display(operator: str) -> str:
+    """Avoid displaying raw Feishu open_id strings like `ou_f76f...` in user-facing approval notes."""
+    clean = (operator or "").strip()
+    if not clean or re.match(r"^(ou|on|oc|cli)_[a-zA-Z0-9]{8,}$", clean):
+        return "HR 招聘负责人"
+    return clean
+
+
+def _extract_candidate_profile_lines(candidate: Candidate) -> list[str]:
+    """Build crisp, scannable candidate basic-info summary lines from parsed resume JSON."""
+    try:
+        parsed = json.loads(candidate.parsed_json or "{}")
+    except Exception:
+        parsed = {}
+
+    edu_items = parsed.get("education") or []
+    top_edu = edu_items[0] if isinstance(edu_items, list) and edu_items else {}
+    school = str(top_edu.get("school") or "").strip()
+    major = str(top_edu.get("major") or "").strip()
+    degree = str(top_edu.get("degree") or candidate.education_level or "").strip()
+    edu_label = degree or "学历未注明"
+    if school:
+        edu_label += f"（{school}" + (f" · {major}" if major else "") + "）"
+
+    years_str = f"{candidate.years_experience:g} 年经验" if candidate.years_experience else "年限未注明"
+    loc_str = (candidate.location or "").strip() or "城市未注明"
+
+    lines = [f"**基础概况**：{years_str} ｜ {edu_label} ｜ {loc_str}"]
+
+    work_items = parsed.get("work_experience") or []
+    if isinstance(work_items, list) and work_items:
+        latest_w = work_items[0]
+        comp = str(latest_w.get("company") or "").strip()
+        role = str(latest_w.get("role") or "").strip()
+        dur = str(latest_w.get("duration") or "").strip()
+        if comp or role:
+            work_parts = [p for p in (comp, role) if p]
+            work_str = " · ".join(work_parts) + (f"（{dur}）" if dur else "")
+            lines.append(f"**最近履历**：{work_str}")
+
+    proj_items = parsed.get("projects") or []
+    if isinstance(proj_items, list) and proj_items:
+        proj_names = [str(p.get("name") or "").strip() for p in proj_items[:2] if isinstance(p, dict) and p.get("name")]
+        if proj_names:
+            lines.append(f"**代表项目**：{'、'.join(proj_names)}")
+
+    contact_parts = []
+    if (candidate.phone or "").strip():
+        contact_parts.append(f"📞 {candidate.phone.strip()}")
+    if (candidate.email or "").strip():
+        contact_parts.append(f"✉️ {candidate.email.strip()}")
+    if contact_parts:
+        lines.append(f"**联系方式**：{' ｜ '.join(contact_parts)}")
+
+    bio = str(parsed.get("summary") or "").strip()
+    if bio:
+        lines.append(f"**一句话画像**：{_clip_card_text(bio, 86)}")
+
+    return lines
+
+
+def _question_stage_bucket(q: dict[str, Any], idx: int, total: int) -> tuple[str, str]:
+    """Map each question in the tailored set cleanly into our 5-stage first-round interview guide."""
+    q_text = str(q.get("question") or "")
+    anchor = str(q.get("resume_anchor") or "")
+    cat = str(q.get("category") or "")
+    combined = f"{q_text} {anchor}"
+
+    if idx == 1 and ("自我介绍" in combined or "破冰" in combined or "个人背景" in combined):
+        return ("stage1", "阶段一：破冰开场 · 自我介绍（1 题）")
+    if idx == 2 and ("最近" in combined or "项目概述" in combined or cat == "项目核验"):
+        return ("stage2", "阶段二：最近项目概述（1 题）")
+    if idx == total and any(k in combined for k in ("协作", "求职", "意向", "团队", "期待", "沟通方式", "30 天")):
+        return ("stage5", "阶段五：收尾沟通 · 协作习惯与求职意向（1 题）")
+    if 3 <= idx <= 6 and any(k in combined for k in ("项目", "业务", "架构", "实现", "难点", "踩坑", "复盘", "优化", "分工")) or cat == "项目核验":
+        return ("stage3", "阶段三：项目递进追问（业务细节 → 技术方案 → 核心实现 → 难点优化）")
+    if any(k in combined for k in ("协作", "求职意向", "入职前 30 天", "沟通协作方式")):
+        return ("stage5", "阶段五：收尾沟通 · 协作习惯与求职意向（1 题）")
+    return ("stage4", "阶段四：岗位 JD 必备技能问答（按技能大类去重 · 温和摸底）")
+
+
 def build_interview_guide_markdown(candidate: Candidate, jd: JobDescription) -> str:
-    """Compile a rich Markdown interview workbook on unified 0–10 scale for Feishu Cloud Docs."""
+    """Compile a 5-stage first-round screening interview workbook on unified 0–10 scale for Feishu Cloud Docs."""
     eval_data = json.loads(candidate.evaluation_json or "{}")
     questions = json.loads(candidate.questions_json or "[]")
     grounding_pct = int(round(candidate.grounding_rate * 100))
+    profile_lines = _extract_candidate_profile_lines(candidate)
+    resume_url = (getattr(candidate, "feishu_resume_url", "") or "").strip()
+    resume_fname = (candidate.source_filename or f"{candidate.name}_简历原件").strip()
 
     lines = [
-        f"# 面试官专属题本与评估档案 · {candidate.name}",
+        f"# 五段式初面面试官题本 · {candidate.name}",
         "",
         f"> **应聘岗位**：{jd.title}（{jd.department}）",
-        f"> **AI 匹配度评分**：**{candidate.overall_score:.1f} / 10** | **推进建议**：{candidate.recommendation} | **原文证据核验率**：{grounding_pct}%",
-        f"> **候选人概况**：{candidate.education_level or '未注明'} · {candidate.years_experience:g} 年经验 · 联系方式：{candidate.phone or '-'} / {candidate.email or '-'}",
-        "",
-        "## 一、AI 综合评估与原文证据链",
-        eval_data.get("detailed_rationale", ""),
-        "",
-        "### 核心维度与原文摘录（0–10 分制）",
+        f"> **AI 初筛匹配度**：**{candidate.overall_score:.1f} / 10** ｜ **推进建议**：{candidate.recommendation} ｜ **原文核验率**：{grounding_pct}%",
+        *[f"> {pl}" for pl in profile_lines],
     ]
+    if resume_url:
+        lines.append(f"> **📎 简历原件**：[{resume_fname}（点击直接在飞书预览）]({resume_url})")
+    lines.extend(
+        [
+            "",
+            "## 一、AI 简历初筛评估与原文证据链",
+            eval_data.get("detailed_rationale", ""),
+            "",
+            "### 简历五维匹配与原文摘录（0–10 分制）",
+        ]
+    )
     for dim in eval_data.get("dimensions", []):
         badge = "✓原文核验" if dim.get("verification_status") == "verified" else "≈部分匹配"
         lines.append(
@@ -195,24 +293,72 @@ def build_interview_guide_markdown(candidate: Candidate, jd: JobDescription) -> 
 
     red_flags = eval_data.get("red_flags", [])
     if red_flags:
-        lines.extend(["", "### 重点风险排查清单（RedFlags）"])
+        lines.extend(["", "### 重点关注与初面核验清单"])
         for rf in red_flags:
             lines.append(f"- **[{rf.get('severity', 'medium').upper()}] {rf.get('category')}**：{rf.get('description')}")
 
-    lines.extend(["", f"## 二、定制化面试题库（共 {len(questions)} 道，含评分标准与追问方向）", ""])
-    for q in questions:
-        lines.extend(
-            [
-                f"### Q{q.get('id')}. [{q.get('category')} · {q.get('difficulty')}] {q.get('question')}",
-                f"- **核心考察点**：{q.get('competency_focus')}",
-                f"- **简历/JD 锚点**：{q.get('resume_anchor', '')}",
-                f"- **高分回答参考**：{q.get('expected_good_answer')}",
-                f"- **评分标准**：{q.get('scoring_rubric')}",
-                f"- **进阶追问提示**：{q.get('follow_up_hint', '')}",
-                "- **面试官现场记录**：_（点击此处直接记录候选人表现与打分）_",
-                "",
-            ]
-        )
+    lines.extend(
+        [
+            "",
+            f"## 二、五段式初面实施指南与定制题库（共 {len(questions)} 题）",
+            "",
+            "> **初面定位提醒**：本轮核心任务是**友好初筛摸底（绝不做压力测试）**。请按「问题回应质量、个人沟通表达、项目经历真实性、JD 核心技术了解度、协作与初面契合度」客观判断，不死抠 STAR 模板或偏难源码题；遇到候选人不熟悉的技能点礼貌接住即可。",
+            "",
+            "| 阶段 | 建议题量 | 考察重点 |",
+            "| :--- | :---: | :--- |",
+            "| 阶段一 · 破冰开场 | 1 题 | 自我介绍、整体背景与沟通流畅度 |",
+            "| 阶段二 · 最近项目概述 | 1 题 | 最近核心项目背景、目标与个人角色 |",
+            "| 阶段三 · 项目递进追问 | 4 题 | 业务细节 → 技术方案 → 核心实现 → 难点优化复盘 |",
+            "| 阶段四 · JD 必备技能问答 | 4–5 题 | 按技能大类去重温和试探是否了解原理与常见用途 |",
+            "| 阶段五 · 协作与求职意向 | 1 题 | 团队沟通协作风格、求职动机与岗位期待 |",
+            "",
+        ]
+    )
+
+    stage_order = ["stage1", "stage2", "stage3", "stage4", "stage5"]
+    stage_titles: dict[str, str] = {}
+    grouped: dict[str, list[dict[str, Any]]] = {k: [] for k in stage_order}
+    total_q = len(questions)
+    for idx, q in enumerate(questions, start=1):
+        key, title = _question_stage_bucket(q, idx, total_q)
+        stage_titles[key] = title
+        grouped[key].append(q)
+
+    for skey in stage_order:
+        bucket = grouped.get(skey) or []
+        if not bucket:
+            continue
+        lines.extend([f"### {stage_titles[skey]}", ""])
+        for q in bucket:
+            lines.extend(
+                [
+                    f"#### Q{q.get('id')}. [{q.get('category')} · {q.get('difficulty')}] {q.get('question')}",
+                    f"- **核心考察点**：{q.get('competency_focus')}",
+                    f"- **简历/JD 锚点**：{q.get('resume_anchor', '')}",
+                    f"- **理想回应要点**：{q.get('expected_good_answer')}",
+                    f"- **初面评分参考**：{q.get('scoring_rubric')}",
+                    f"- **顺势追问方向**：{q.get('follow_up_hint', '')}",
+                    "- **面试官现场记录**：_（记录候选人回应要点与初步印象）_",
+                    "",
+                ]
+            )
+
+    lines.extend(
+        [
+            "## 三、初面五维评分表（0–10 分制 · 推荐对齐 AI 初面维度）",
+            "",
+            "| 初面评估维度 | 评分（0–10） | 核心观察要点 |",
+            "| :--- | :---: | :--- |",
+            "| 1. 问题回应质量 | `___ / 10` | 是否正面、切题回应问题，逻辑是否自洽 |",
+            "| 2. 个人沟通表达 | `___ / 10` | 表达清晰度、交流顺畅度与态度真诚度 |",
+            "| 3. 项目经历真实性 | `___ / 10` | 业务分工、技术实现与踩坑复盘是否经得起核对 |",
+            "| 4. JD核心技术了解度 | `___ / 10` | 对岗位核心必备技能的理解深度与可迁移潜力 |",
+            "| 5. 协作与初面契合度 | `___ / 10` | 团队配合习惯、求职动机与岗位方向匹配度 |",
+            "",
+            "- **初面最终结论**：[ ] 推荐推进复试  [ ] 待讨论/加面  [ ] 暂不推进",
+            "- **交接给二面/技术面试官的重点核验事项**：_（填写需深入考察的 1–2 个方向）_",
+        ]
+    )
 
     return "\n".join(lines)
 
@@ -239,6 +385,11 @@ def build_decision_packet_markdown(
         f"> **应聘岗位**：{jd.title if jd else candidate.jd_id}（{jd.department if jd else ''}）",
         f"> **当前流程状态**：{PIPELINE_STATUS_LABELS.get(candidate.pipeline_status, candidate.pipeline_status)} | **来源文件**：{candidate.source_filename or '-'}",
         f"> **基础信息**：{candidate.education_level or '学历待核实'} · {candidate.years_experience:g} 年经验 · {candidate.location or '城市待核实'} · 邮箱：{candidate.email or '-'} · 电话：{candidate.phone or '-'}",
+        *(
+            [f"> **📎 简历原件**：[{candidate.source_filename or '点击预览简历原件'}]({getattr(candidate, 'feishu_resume_url', '')})"]
+            if (getattr(candidate, "feishu_resume_url", "") or "").startswith(("http://", "https://"))
+            else []
+        ),
         "",
         "## 一、AI 简历初筛与原文证据链（0–10 分制）",
         f"- **综合匹配分**：**{candidate.overall_score:.1f} / 10**（推荐结论：{candidate.recommendation} · 原文引文核验率：{int(round(candidate.grounding_rate * 100))}%）",
@@ -907,26 +1058,48 @@ def build_screening_card(
     *,
     operator_note: str = "",
 ) -> dict[str, Any]:
-    """Build authentic Feishu Card JSON 2.0 for Scenario 1 screening approval."""
+    """Build executive-grade Feishu Card JSON 2.0 for Scenario 1 screening approval.
+
+    Layout:
+      1. Candidate Basic Profile (years, education/school, location, latest role, key projects, contact)
+      2. Core KPI Grid (0-10 score, recommendation, grounding rate, 5-stage workbook count) + 5-dim bar
+      3. Skills, concise highlights & risk focus
+      4. Direct clickable original resume Cloud Drive link & Cloud Doc link
+      5. Two clean action button rows (Approval row + Resume/Doc row)
+    """
     score = float(evaluation.get("overall_score", candidate.overall_score))
     rec = evaluation.get("recommendation", candidate.recommendation)
     grounding_pct = int(round(float(evaluation.get("grounding_rate", candidate.grounding_rate)) * 100))
     matched = " / ".join(evaluation.get("matched_skills", [])[:6]) or "暂无"
-    missing = " / ".join(evaluation.get("missing_skills", [])[:4]) or "无核心缺口"
-    strengths = "\n".join(f"• {s}" for s in evaluation.get("strengths", [])[:3]) or "• 详见简历详情"
+    missing = " / ".join(evaluation.get("missing_skills", [])[:4]) or "无明显核心缺口"
+    strengths = "\n".join(f"• {_clip_card_text(str(s), 92)}" for s in evaluation.get("strengths", [])[:3]) or "• 详见简历详情"
     red_flags = evaluation.get("red_flags", [])
     risk_md = (
         "\n".join(
-            f"• [{r.get('severity', 'medium').upper()}] {r.get('category', '')}：{r.get('description', '')}"
+            f"• **[{str(r.get('severity', 'medium')).upper()}] {r.get('category', '')}**：{_clip_card_text(str(r.get('description', '')), 95)}"
             for r in red_flags[:2]
         )
         if red_flags
         else "• 未检测到高危风险项"
     )
+    dim_short_map = {
+        "核心技能匹配": "核心技能",
+        "项目深度与含金量": "项目深度",
+        "工作经验契合度": "经验契合",
+        "教育与基础素质": "基础素质",
+        "加分项与成长潜力": "成长潜力",
+    }
+    dims_summary = " ｜ ".join(
+        f"{dim_short_map.get(str(d.get('dimension', '')), str(d.get('dimension', ''))[:4])} **{float(d.get('score', 0)):.1f}**"
+        for d in (evaluation.get("dimensions") or [])[:5]
+    )
+    profile_md = "\n".join(_extract_candidate_profile_lines(candidate))
     status_label = PIPELINE_STATUS_LABELS.get(candidate.pipeline_status, candidate.pipeline_status)
     doc_url = (candidate.feishu_doc_url or "").strip()
+    resume_url = (getattr(candidate, "feishu_resume_url", "") or "").strip()
+    resume_fname = (candidate.source_filename or f"{candidate.name}_简历原件").strip()
 
-    buttons: list[dict[str, Any]] = [
+    decision_buttons: list[dict[str, Any]] = [
         _make_callback_button(
             "✅ 已推进正式面试" if candidate.pipeline_status == "advance_interview" else "✅ 推进正式面试",
             btn_type="primary",
@@ -961,12 +1134,16 @@ def build_screening_card(
             disabled=candidate.pipeline_status == "rejected",
         ),
     ]
+
+    resource_buttons: list[dict[str, Any]] = []
+    if resume_url.startswith(("http://", "https://")):
+        resource_buttons.append(_make_url_button("📎 查看简历原件", resume_url, btn_type="default"))
     if doc_url:
-        buttons.append(_make_url_button("📄 打开飞书云文档题本", doc_url, btn_type="default"))
+        resource_buttons.append(_make_url_button("📄 打开飞书云文档题本", doc_url, btn_type="default"))
     else:
-        buttons.append(
+        resource_buttons.append(
             _make_callback_button(
-                "📄 生成飞书云文档题本",
+                "📄 生成五段式云文档题本",
                 btn_type="default",
                 value={
                     "action": "generate_doc",
@@ -977,7 +1154,19 @@ def build_screening_card(
             )
         )
 
+    attachments_lines: list[str] = []
+    if resume_url.startswith(("http://", "https://")):
+        attachments_lines.append(f"📎 **简历原件**：[{resume_fname}（点击直接预览）]({resume_url})")
+    elif candidate.source_filename:
+        attachments_lines.append(f"📎 **简历文件**：{resume_fname}（已存档于本地及多维表格附件列）")
+    if doc_url:
+        attachments_lines.append(f"📄 **五段式面试题本**：[点击打开飞书云文档]({doc_url})")
+
     elements: list[dict[str, Any]] = [
+        {
+            "tag": "markdown",
+            "content": f"**👤 候选人基础档案**\n{profile_md}",
+        },
         {
             "tag": "column_set",
             "flex_mode": "bisect",
@@ -1001,24 +1190,31 @@ def build_screening_card(
                     "elements": [
                         {
                             "tag": "markdown",
-                            "content": f"**推进结论**\n{rec}\n\n**定制面试题库**\n已生成 {question_count} 道（含评分标准）",
+                            "content": f"**推进结论**\n{rec}\n\n**五段式面试题本**\n已生成 {question_count} 题（含初面评分标准）",
                         }
                     ],
                 },
             ],
         },
-        {"tag": "hr"},
-        {
-            "tag": "markdown",
-            "content": (
-                f"**命中核心技能**：{matched}\n"
-                f"**待补齐/核验**：{missing}\n\n"
-                f"**核心亮点**\n{strengths}\n\n"
-                f"**风险提示**\n{risk_md}"
-                + (f"\n\n**面试题本云文档**：[点击打开飞书云文档]({doc_url})" if doc_url else "")
-            ),
-        },
     ]
+    if dims_summary:
+        elements.append({"tag": "markdown", "content": f"📊 **五维得分**：{dims_summary}"})
+
+    elements.extend(
+        [
+            {"tag": "hr"},
+            {
+                "tag": "markdown",
+                "content": (
+                    f"**✅ 命中核心技能**：{matched}\n"
+                    f"**🔎 建议初面核验**：{missing}\n\n"
+                    f"**✨ 核心亮点**\n{strengths}\n\n"
+                    f"**⚠️ 重点关注**\n{risk_md}"
+                    + ("\n\n" + "\n".join(attachments_lines) if attachments_lines else "")
+                ),
+            },
+        ]
+    )
 
     if operator_note:
         elements.extend(
@@ -1028,15 +1224,15 @@ def build_screening_card(
             ]
         )
 
-    elements.extend(
-        [
-            {"tag": "hr"},
-            _wrap_buttons_row(buttons),
-            {
-                "tag": "markdown",
-                "content": f"<font color='grey'>由 HirePilot AI 智能招聘助手推送（Card JSON 2.0） · 候选人ID: {candidate.id}</font>",
-            },
-        ]
+    elements.append({"tag": "hr"})
+    elements.append(_wrap_buttons_row(decision_buttons))
+    if resource_buttons:
+        elements.append(_wrap_buttons_row(resource_buttons))
+    elements.append(
+        {
+            "tag": "markdown",
+            "content": f"<font color='grey'>由 HirePilot AI 智能招聘助手推送（Card JSON 2.0） · 候选人ID: {candidate.id}</font>",
+        }
     )
 
     card = {
@@ -1050,7 +1246,7 @@ def build_screening_card(
             },
             "subtitle": {
                 "tag": "plain_text",
-                "content": f"应聘岗位：{jd.title} | 当前状态：{status_label}",
+                "content": f"应聘岗位：{jd.title} ｜ 当前状态：{status_label}",
             },
         },
         "body": {"elements": elements},
@@ -1550,12 +1746,21 @@ def _markdown_to_plain_docx_blocks(markdown_text: str) -> list[dict[str, Any]]:
     return blocks
 
 
-def _grant_drive_tenant_permission(file_token: str, file_type: str = "docx") -> dict[str, Any]:
-    """Grant org-wide link sharing so HR/interviewers can open bot-created Docs/Bitables."""
+_DRIVE_ROOT_FOLDER_CACHE: dict[str, str] = {}
+
+
+def _grant_drive_tenant_permission(
+    file_token: str,
+    file_type: str = "docx",
+    *,
+    prefer_readonly: bool = False,
+) -> dict[str, Any]:
+    """Grant org-wide link sharing so HR/interviewers can open bot-created Docs/Files/Bitables."""
     headers = _feishu_headers()
     url = f"https://open.feishu.cn/open-apis/drive/v1/permissions/{file_token}/public"
+    entities = ("tenant_readable", "tenant_editable") if prefer_readonly else ("tenant_editable", "tenant_readable")
     with httpx.Client(timeout=10.0, trust_env=False) as client:
-        for entity in ("tenant_editable", "tenant_readable"):
+        for entity in entities:
             r = client.patch(
                 url,
                 headers=headers,
@@ -1566,6 +1771,80 @@ def _grant_drive_tenant_permission(file_token: str, file_type: str = "docx") -> 
             if r.status_code < 400 and data.get("code") == 0:
                 return {"ok": True, "link_share_entity": entity}
         return {"ok": False, "detail": "未能自动设置组织链接权限，请在应用权限中勾选 drive:drive / docs:permission"}
+
+
+def ensure_candidate_feishu_resume_url(db: Session, candidate: Candidate) -> str:
+    """Upload candidate's original resume PDF/DOCX to Feishu Cloud Drive once and return a direct preview URL.
+
+    Opens natively inside Feishu Desktop & Mobile (`https://<tenant>.feishu.cn/file/<file_token>`).
+    Never raises so card delivery and doc generation cannot be blocked by transient Drive errors.
+    """
+    existing = (getattr(candidate, "feishu_resume_url", "") or "").strip()
+    if existing.startswith(("http://", "https://")):
+        return existing
+    if not settings.is_feishu_app_configured:
+        return ""
+
+    resolved = _resolve_candidate_resume_bytes(candidate)
+    if not resolved:
+        return ""
+    raw_fname, raw_bytes = resolved
+    clean_cand = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', "_", (candidate.name or "候选人").strip()) or "候选人"
+    file_name = raw_fname if clean_cand in raw_fname else f"{clean_cand}_{raw_fname}"
+    file_name = file_name[:200]
+
+    mime_type, _ = mimetypes.guess_type(file_name)
+    if file_name.lower().endswith(".pdf"):
+        mime_type = "application/pdf"
+    elif file_name.lower().endswith(".docx"):
+        mime_type = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    mime_type = mime_type or "application/octet-stream"
+
+    try:
+        headers = _feishu_headers()
+        auth_only = {"Authorization": headers["Authorization"]} if "Authorization" in headers else {}
+        app_key = settings.feishu_app_id.strip()
+        with httpx.Client(timeout=30.0, trust_env=False) as client:
+            root_token = _DRIVE_ROOT_FOLDER_CACHE.get(app_key, "")
+            if not root_token:
+                r_meta = client.get(
+                    "https://open.feishu.cn/open-apis/drive/explorer/v2/root_folder/meta",
+                    headers=headers,
+                )
+                meta_data = r_meta.json() if r_meta.headers.get("content-type", "").startswith("application/json") else {}
+                root_token = str((meta_data.get("data") or {}).get("token") or "")
+                if root_token:
+                    _DRIVE_ROOT_FOLDER_CACHE[app_key] = root_token
+            if not root_token:
+                return ""
+
+            r_up = client.post(
+                "https://open.feishu.cn/open-apis/drive/v1/files/upload_all",
+                headers=auth_only,
+                data={
+                    "file_name": file_name,
+                    "parent_type": "explorer",
+                    "parent_node": root_token,
+                    "size": str(len(raw_bytes)),
+                },
+                files={"file": (file_name, raw_bytes, mime_type)},
+            )
+            up_data = r_up.json() if r_up.headers.get("content-type", "").startswith("application/json") else {}
+            if r_up.status_code >= 400 or up_data.get("code") != 0:
+                return ""
+            payload = up_data.get("data") or {}
+            file_token = str(payload.get("file_token") or "").strip()
+            file_url = str(payload.get("url") or "").strip() or (f"https://feishu.cn/file/{file_token}" if file_token else "")
+            if not file_token or not file_url:
+                return ""
+
+        _grant_drive_tenant_permission(file_token, file_type="file", prefer_readonly=True)
+        candidate.feishu_resume_url = file_url
+        db.commit()
+        db.refresh(candidate)
+        return file_url
+    except Exception:
+        return ""
 
 
 def create_custom_feishu_doc_via_openapi(
@@ -1631,7 +1910,7 @@ def create_custom_feishu_doc_via_openapi(
             if not document_id:
                 raise RuntimeError(f"飞书未返回 document_id: {doc_resp}")
 
-            sections = [s.strip() for s in re.split(r"\n(?=## |### Q)", markdown_content) if s.strip()]
+            sections = [s.strip() for s in re.split(r"\n(?=## |### |#### Q)", markdown_content) if s.strip()]
             written_blocks = 0
             for sec in sections:
                 r_conv = client.post(
@@ -1760,8 +2039,9 @@ def create_feishu_doc_via_openapi(
     notify_chat: bool = False,
     chat_id: str = "",
 ) -> dict[str, Any]:
-    """Create a real Feishu Cloud Doc interview workbook directly via Open API (`docx/v1`)."""
-    title = f"面试官题本 · {candidate.name}（{jd.title} · {candidate.overall_score:.1f}/10）"
+    """Create a real Feishu Cloud Doc 5-stage interview workbook directly via Open API (`docx/v1`)."""
+    ensure_candidate_feishu_resume_url(db, candidate)
+    title = f"五段式初面题本 · {candidate.name}（{jd.title} · {candidate.overall_score:.1f}/10）"
     markdown_content = build_interview_guide_markdown(candidate, jd)
     return create_custom_feishu_doc_via_openapi(
         db,
@@ -3139,6 +3419,9 @@ def _run_post_approval_background(
         if not jd:
             return
 
+        if settings.is_feishu_app_configured:
+            ensure_candidate_feishu_resume_url(db, cand)
+
         if settings.feishu_auto_sync_bitable and settings.is_feishu_bitable_configured:
             try:
                 status_label = PIPELINE_STATUS_LABELS.get(cand.pipeline_status, cand.pipeline_status)
@@ -3166,10 +3449,14 @@ def _run_post_approval_background(
             if doc_res.get("ok") and doc_res.get("doc_url") and message_id:
                 eval_data = json.loads(cand.evaluation_json or "{}")
                 questions = json.loads(cand.questions_json or "[]")
-                note = (
-                    f"✅ **已由 {operator} 更新状态为「{PIPELINE_STATUS_LABELS.get(cand.pipeline_status, cand.pipeline_status)}」**"
-                    f"（{_now_cn_str()}）· 飞书云文档题本已自动生成"
-                )
+                actor = _format_operator_display(operator)
+                if action == "generate_doc":
+                    note = f"📄 **五段式飞书云文档题本已生成**（{_now_cn_str()}），点击下方按钮或链接即可直接查看"
+                else:
+                    note = (
+                        f"✅ **已由 {actor} 更新状态为「{PIPELINE_STATUS_LABELS.get(cand.pipeline_status, cand.pipeline_status)}」**"
+                        f"（{_now_cn_str()}）· 飞书云文档题本已自动生成"
+                    )
                 if decision_stage == "interview" and session_id:
                     sess = db.query(InterviewSession).filter(InterviewSession.id == session_id).first()
                     if sess:
@@ -3400,7 +3687,7 @@ def handle_card_callback(
         if fill_status and fill_status.get("headcount_reached") and jd
         else ""
     )
-    operator_note = f"✅ **审批已生效**：已由 **{operator}** 更新为「**{status_label}**」（{_now_cn_str()}）{fill_hint}"
+    operator_note = f"✅ **审批已生效**：已由 **{_format_operator_display(operator)}** 更新为「**{status_label}**」（{_now_cn_str()}）{fill_hint}"
 
     # Build updated Card JSON 2.0 for instant inline Feishu card refresh
     updated_card_data: dict[str, Any] | None = None
@@ -4334,6 +4621,9 @@ def create_feishu_interview_event(
         db.add(log)
         db.commit()
         db.refresh(candidate)
+
+        if settings.is_feishu_app_configured:
+            ensure_candidate_feishu_resume_url(db, candidate)
 
         if settings.feishu_auto_sync_bitable and settings.is_feishu_bitable_configured:
             sync_candidate_to_bitable(db, candidate, jd, reason="飞书日历约面")

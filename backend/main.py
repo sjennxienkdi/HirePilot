@@ -98,6 +98,7 @@ from backend.services.feishu import (
     bootstrap_bitable_table,
     build_interview_report_card,
     build_screening_card,
+    ensure_candidate_feishu_resume_url,
     create_feishu_doc_via_openapi,
     handle_card_callback,
     handle_chatops_command,
@@ -349,6 +350,7 @@ def _serialize_candidate(c: Candidate, include_raw: bool = False) -> dict[str, A
         "last_contacted_at": _iso_utc(c.last_contacted_at) if c.last_contacted_at else "",
         "feishu_record_id": c.feishu_record_id,
         "feishu_doc_url": c.feishu_doc_url or "",
+        "feishu_resume_url": getattr(c, "feishu_resume_url", "") or "",
         "feishu_doc_token": c.feishu_doc_token or "",
         "created_at": _iso_utc(c.created_at),
         "updated_at": _iso_utc(c.updated_at),
@@ -838,6 +840,7 @@ async def upload_and_screen_resumes(
     for cand in cands:
         eval_data = json.loads(cand.evaluation_json or "{}")
         if auto_push_feishu and _candidate_should_advance(cand):
+            ensure_candidate_feishu_resume_url(db, cand)
             q_list = json.loads(cand.questions_json or "[]")
             card = build_screening_card(cand, jd, eval_data, len(q_list))
             push_interactive_card(
@@ -1016,6 +1019,7 @@ async def upload_and_screen_resumes_stream(
                     )
                     eval_data = json.loads(cand.evaluation_json or "{}")
                     if auto_push_feishu and _candidate_should_advance(cand):
+                        ensure_candidate_feishu_resume_url(db, cand)
                         q_list = json.loads(cand.questions_json or "[]")
                         card = build_screening_card(cand, jd, eval_data, len(q_list))
                         push_interactive_card(
@@ -1879,6 +1883,7 @@ def feishu_status(db: Session = Depends(get_db)):
                 "candidate_id": c.id,
                 "record_id": c.feishu_record_id or "待同步",
                 "feishu_doc_url": c.feishu_doc_url or "",
+        "feishu_resume_url": getattr(c, "feishu_resume_url", "") or "",
                 "feishu_doc_token": c.feishu_doc_token or "",
                 "name": c.name,
                 "source_filename": c.source_filename,
@@ -2044,6 +2049,7 @@ def feishu_push_screening(req: FeishuPushRequest, db: Session = Depends(get_db))
     if not jd:
         raise HTTPException(status_code=404, detail="关联岗位 JD 不存在")
 
+    ensure_candidate_feishu_resume_url(db, cand)
     eval_data = json.loads(cand.evaluation_json or "{}")
     questions = json.loads(cand.questions_json or "[]")
     card_payload = build_screening_card(cand, jd, eval_data, len(questions))
@@ -2525,6 +2531,7 @@ def load_demo_samples(db: Session = Depends(get_db)):
     for cand in sorted(saved_cands, key=lambda x: x.overall_score, reverse=True):
         # Auto-push Feishu card & Bitable sync for top candidate(s) on 0–10 scale
         if _candidate_should_advance(cand) and len(created_candidates) < 2:
+            ensure_candidate_feishu_resume_url(db, cand)
             eval_data = json.loads(cand.evaluation_json or "{}")
             questions = json.loads(cand.questions_json or "[]")
             card = build_screening_card(cand, primary_jd, eval_data, len(questions))
