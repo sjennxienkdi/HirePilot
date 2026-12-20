@@ -581,6 +581,77 @@ def process_incoming_feishu_resume_file(
     }
 
 
+def _extract_post_node_text(node: Any) -> str:
+    """Recursively flatten a Feishu rich-text (`post`) element or line into clean plain text."""
+    if node is None:
+        return ""
+    if isinstance(node, str):
+        return node
+    if isinstance(node, list):
+        return "".join(_extract_post_node_text(child) for child in node)
+    if isinstance(node, dict):
+        tag = str(node.get("tag") or "").lower()
+        if tag in ("text", "a", "md", "code_block"):
+            return str(node.get("text") or "")
+        if tag == "at":
+            name = str(node.get("user_name") or node.get("text") or "").strip()
+            return f"@{name}" if name else ""
+        if tag == "hr":
+            return "\n"
+        # Nested containers (e.g. list items / spans / future Feishu rich-text blocks)
+        parts: list[str] = []
+        if node.get("text"):
+            parts.append(str(node["text"]))
+        for key in ("content", "children", "elements"):
+            if key in node and node[key] is not None:
+                val = node[key]
+                if isinstance(val, list) and val and all(isinstance(x, list) for x in val):
+                    parts.append("\n".join(_extract_post_node_text(line) for line in val))
+                else:
+                    parts.append(_extract_post_node_text(val))
+        return "".join(parts)
+    return ""
+
+
+def _extract_feishu_message_text(
+    msg_type: str,
+    parsed_content: dict[str, Any],
+    body: dict[str, Any],
+) -> str:
+    """Extract clean multi-line text from Feishu `text` OR `post` (rich-text) messages."""
+    mtype = (msg_type or "text").lower().strip()
+    if mtype == "post" or (
+        not parsed_content.get("text")
+        and (
+            isinstance(parsed_content.get("content"), list)
+            or any(
+                isinstance(parsed_content.get(lang), dict) and "content" in parsed_content[lang]
+                for lang in ("zh_cn", "en_us", "ja_jp")
+            )
+        )
+    ):
+        post_obj = parsed_content
+        for lang in ("zh_cn", "en_us", "ja_jp"):
+            if isinstance(parsed_content.get(lang), dict):
+                post_obj = parsed_content[lang]
+                break
+        lines: list[str] = []
+        title = str(post_obj.get("title") or "").strip()
+        if title:
+            lines.append(title)
+        raw_lines = post_obj.get("content")
+        if isinstance(raw_lines, list):
+            for para in raw_lines:
+                line_text = _extract_post_node_text(para).strip()
+                if line_text:
+                    lines.append(line_text)
+        extracted = "\n".join(lines).strip()
+        if extracted:
+            return extracted
+
+    return str(parsed_content.get("text") or body.get("text") or "").strip()
+
+
 def dispatch_feishu_im_message_payload(
     body: dict[str, Any],
     *,
@@ -698,10 +769,21 @@ def dispatch_feishu_im_message_payload(
                 event_id=event_id,
             )
 
-        # Case 2: Text Message (@HirePilot ChatOps / DM)
-        text = str(parsed_content.get("text") or body.get("text") or "").strip()
+        # Case 2: Text OR Rich-Text (`post`) Message (@HirePilot ChatOps / DM)
+        text = _extract_feishu_message_text(msg_type, parsed_content, body)
         if not text:
-            return {"ok": True, "ignored": "empty_text"}
+            if chat_type == "p2p" and mode == "live" and settings.is_feishu_app_configured and message_id:
+                try:
+                    reply_im_message(
+                        message_id,
+                        text=(
+                            f"收到一条 `{msg_type}` 类型消息，暂未提取到可识别的文字内容。\n"
+                            "请直接发送文字/富文本岗位 JD，或拖入 PDF / Word / TXT 格式的岗位 JD 或候选人简历文件。"
+                        ),
+                    )
+                except Exception:
+                    pass
+            return {"ok": True, "ignored": f"empty_text:{msg_type}"}
 
         # In group chats, only respond when bot is mentioned or user typed an explicit `/` command
         if chat_type == "group":
@@ -730,6 +812,20 @@ def dispatch_feishu_im_message_payload(
                 chat_id=chat_id,
             )
         else:
+            if (
+                mode == "live"
+                and settings.is_feishu_app_configured
+                and message_id
+                and len(stripped_text) >= 80
+                and classify_uploaded_document("", stripped_text)["doc_type"] == "jd"
+            ):
+                try:
+                    reply_im_message(
+                        message_id,
+                        text="📋 识别到你发送的岗位 JD，正在结构化解析并建立新岗位，请稍候...",
+                    )
+                except Exception:
+                    pass
             res = run_feishu_copilot_agent(
                 db,
                 text,

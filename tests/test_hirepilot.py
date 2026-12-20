@@ -3249,3 +3249,67 @@ def test_plan_a_standalone_candidate_ai_interview_invite_and_isolation(client: T
     assert len(hr_sess["report"]["dimensions"]) == 5
     assert hr_sess["overall_score"] > 0
 
+
+def test_feishu_rich_text_post_jd_message_extraction_and_auto_create(client: TestClient):
+    """Regression test: pasting formatted JD from Boss/Notion/Web into Feishu arrives as `message_type='post'`
+    with rich-text JSON (`title` + `content` arrays) and modern headings (`你将负责` / `我们希望你具备` / `薪资待遇`).
+    Verify it is cleanly flattened, classified as `jd`, and creates a real JobDescription!
+    """
+    from backend.services.feishu import classify_uploaded_document
+    from backend.services.feishu_ws import _extract_feishu_message_text, dispatch_feishu_im_message_payload
+
+    post_content = {
+        "title": "",
+        "content": [
+            [{"tag": "text", "text": "Agent 后端工程师", "style": ["bold"]}],
+            [{"tag": "text", "text": "薪资待遇：35-65K·14薪"}],
+            [{"tag": "text", "text": "工作城市：杭州 · 萧山区 · 西兴"}],
+            [{"tag": "text", "text": "招聘公司："}, {"tag": "a", "text": "虹影生长", "href": "https://example.com"}, {"tag": "text", "text": " (Hologrow)"}],
+            [{"tag": "text", "text": "岗位标签：分布式经验、Django、MySQL、MongoDB、Python、Flask"}],
+            [{"tag": "text", "text": "你将负责", "style": ["bold"]}],
+            [{"tag": "text", "text": "1. 开发与维护 Agent 执行链路：工具调用（tool/function calling）、Prompt 模板、上下文拼装。"}],
+            [{"tag": "text", "text": "2. 接入主流 LLM API，封装统一调用层，处理超时、重试、限流与降级。"}],
+            [{"tag": "text", "text": "我们希望你具备", "style": ["bold"]}],
+            [{"tag": "text", "text": "1. 1-3年后端开发经验，Python 或 Node.js / TypeScript 扎实。"}],
+            [{"tag": "text", "text": "2. 理解 LLM / Agent 基本原理：prompt、function calling、RAG、上下文窗口。"}],
+            [{"tag": "text", "text": "加分项"}],
+            [{"tag": "text", "text": "1. 用过 LangChain / LangGraph / LlamaIndex 等 Agent 框架。"}],
+        ],
+    }
+
+    flat = _extract_feishu_message_text("post", post_content, {})
+    assert "Agent 后端工程师" in flat
+    assert "虹影生长" in flat
+    assert "你将负责" in flat
+    assert "LangGraph" in flat
+
+    cls = classify_uploaded_document("", flat)
+    assert cls["doc_type"] == "jd", f"Expected jd classification, got {cls}"
+
+    # Also test localized `zh_cn` post wrapper
+    flat_zh = _extract_feishu_message_text("post", {"zh_cn": post_content}, {})
+    assert "Agent 后端工程师" in flat_zh
+
+    # Dispatch through IM webhook event pipeline in simulated mode -> must create the JD automatically!
+    before_jds = len(client.get("/api/jds").json()["items"])
+    ev = {
+        "header": {"event_id": "evt_post_jd_001"},
+        "event": {
+            "sender": {"sender_type": "user", "sender_id": {"open_id": "ou_hr_post_test"}},
+            "message": {
+                "message_id": "om_post_jd_001",
+                "chat_id": "oc_dm_post_test",
+                "chat_type": "p2p",
+                "message_type": "post",
+                "content": json.dumps(post_content, ensure_ascii=False),
+            },
+        },
+    }
+    res = dispatch_feishu_im_message_payload(ev, mode="simulated")
+    assert res.get("ignored") is None
+    assert any(t["tool"] == "create_job_description" and t["ok"] for t in (res.get("tools_used") or []))
+    after_jds = client.get("/api/jds").json()["items"]
+    assert len(after_jds) == before_jds + 1
+    assert any("Agent" in j["title"] or "后端" in j["title"] for j in after_jds)
+
+

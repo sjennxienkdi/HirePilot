@@ -853,7 +853,33 @@ def classify_uploaded_document(filename: str, text: str) -> dict[str, Any]:
         resume_score += 4
         signals.append("filename:resume")
 
-    jd_markers = ("岗位职责", "任职要求", "工作职责", "职位描述", "岗位描述", "招聘岗位", "岗位要求", "任职资格", "职位要求", "岗位名称")
+    jd_markers = (
+        "岗位职责",
+        "任职要求",
+        "工作职责",
+        "职位描述",
+        "岗位描述",
+        "招聘岗位",
+        "岗位要求",
+        "任职资格",
+        "职位要求",
+        "岗位名称",
+        "你将负责",
+        "我们希望你具备",
+        "你需要具备",
+        "期望你具备",
+        "薪资待遇",
+        "招聘公司",
+        "招聘人",
+        "岗位标签",
+        "工作城市",
+        "工作地址",
+        "经验与学历",
+        "职位亮点",
+        "Responsibilities",
+        "Requirements",
+        "Qualifications",
+    )
     resume_markers = ("个人简历", "教育背景", "教育经历", "工作经历", "实习经历", "项目经历", "求职意向", "自我评价", "在校经历", "获奖经历")
 
     for m in jd_markers:
@@ -865,8 +891,9 @@ def classify_uploaded_document(filename: str, text: str) -> dict[str, Any]:
             resume_score += 2
             signals.append(f"resume:{m}")
 
-    if "加分项" in raw and ("岗位" in raw or "负责" in raw or "熟悉" in raw):
-        jd_score += 1
+    if "加分项" in raw and ("岗位" in raw or "负责" in raw or "熟悉" in raw or "具备" in raw or "用过" in raw):
+        jd_score += 2
+        signals.append("jd:加分项")
     if re.search(r"(?<!\d)1[3-9]\d{9}(?!\d)", raw):
         resume_score += 2
         signals.append("resume:phone")

@@ -2672,7 +2672,7 @@ def _build_agent_system_prompt(db: Session, chat_key: str, operator_open_id: str
         + mem_block
         + "\n\n【严格工作原则】\n"
         "1. **绝不编造数据**：任何候选人分数、状态、活跃度天数、云文档链接、视频会议链接、空闲时段、飞轮数据都必须通过调用工具获取真实结果。\n"
-        "2. **干净建岗 & 按需捞人**：用户发来岗位职责/任职要求时调用 `create_job_description` 建岗即可，**绝不要**主动顺带调用 `recommend_candidates_for_jd` 捞人；仅当用户明确提出「从人才库捞人」时才按需调用（且只推荐活跃有效期内的人才）。\n"
+        "2. **干净建岗 & 按需捞人**：用户直接粘贴或发来岗位 JD 文本（含岗位职责/你将负责/任职要求/我们希望你具备/薪资待遇等）时，立即调用 `create_job_description` 建岗并将用户原文完整传入 `raw_text`（绝不要反问要不要建岗或只做口头复述），且**绝不要**主动顺带调用 `recommend_candidates_for_jd` 捞人；仅当用户明确提出「从人才库捞人」时才按需调用（且只推荐活跃有效期内的人才）。\n"
         "3. **岗位与人才库活跃生命周期管理**：仅「招聘中」的活跃岗位参与简历多岗反问与飞书多维表格实时维护（关闭/暂停岗位会自动把该岗位行从飞书多维表格撤下、重开自动恢复）；当某位候选人状态更新为 `offer` 且工具返回 `jd_fill_status.headcount_reached=true` 时，主动提示 HR 岗位已招满并询问是否调用 `update_job_status` 关闭结束招聘；用户查询人才库过期/巡检/清理/激活时调用 `manage_talent_lifecycle`。\n"
         "4. **准确理解「人才库」语义**：当用户问「现在人才库有哪些人 / 看看人才库」时，指的是系统全库所有活跃候选人（所有未淘汰、未超期失效的简历），调用 `search_candidates` 时请**不要**传 `pipeline_status='talent_pool'`（仅当用户明确问「储备池/待定池/已放入人才库状态」时才按 `talent_pool` 过滤），避免误报 0 人。\n"
         "5. **未定岗简历智能反问**：用户发来简历且未指明岗位、未锁定默认岗位时，调用 `analyze_resume_text` 或 `match_resume_to_jds` 列出最匹配的活跃岗位及匹配度反问用户；用户回复“选第1个/用XX岗”时立即调用 `confirm_pending_resume_jd` 完成深度评估。\n"
