@@ -75,6 +75,7 @@ from backend.models.schemas import (
     FeishuSandboxActionRequest,
     FeishuSandboxResumeDropRequest,
     HarnessStepTrace,
+    InterviewInviteCreateRequest,
     InterviewMessageRequest,
     InterviewStartRequest,
     JDCreateRequest,
@@ -133,6 +134,12 @@ from backend.services.flywheel import (
     normalize_weights,
     record_candidate_calibration,
     record_question_feedback,
+)
+from backend.services.interview_invite import (
+    create_candidate_ai_invite,
+    finish_public_candidate_interview,
+    process_public_candidate_turn,
+    serialize_public_interview_session,
 )
 from backend.services.lark_cli import (
     create_interview_guide_doc,
@@ -1863,6 +1870,85 @@ async def tts_synthesize(req: TTSRequest):
     mp3_path = await synthesize_speech_mp3(req.text, req.persona_id)
     if mp3_path is None or not mp3_path.exists():
         # Signal frontend cleanly to use browser Web Speech API
+        return Response(status_code=204)
+    return FileResponse(str(mp3_path), media_type="audio/mpeg", filename="interviewer.mp3")
+
+
+# ============================================================
+# 4b. Plan A: Standalone Candidate AI First-Round Interview Portal
+# ============================================================
+
+@app.post("/api/interview/invites", dependencies=[Depends(require_api_auth)])
+def create_interview_invite(
+    req: InterviewInviteCreateRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    """HR creates an isolated, token-scoped AI First-Round Interview invite link for a candidate."""
+    base_url = (req.public_base_url or "").strip()
+    if not base_url:
+        origin = (request.headers.get("origin") or "").strip().rstrip("/")
+        if origin.startswith(("http://", "https://")):
+            base_url = origin
+    res = create_candidate_ai_invite(
+        db,
+        candidate_id=req.candidate_id,
+        persona_id=req.persona_id,
+        max_turns=req.max_turns,
+        force_new=req.force_new,
+        notify_feishu_chat=req.notify_feishu_chat,
+        chat_id=req.chat_id,
+        public_base_url=base_url,
+    )
+    if not res.get("ok"):
+        raise HTTPException(status_code=404, detail=str(res.get("error") or "生成 AI 初面邀请失败"))
+    return res
+
+
+@app.get("/api/public/interview/{invite_token}")
+def get_public_candidate_interview(invite_token: str, db: Session = Depends(get_db)):
+    """Token-scoped public endpoint for the isolated candidate AI interview portal (zero HR admin exposure)."""
+    session = db.query(InterviewSession).filter(InterviewSession.invite_token == invite_token).first()
+    if not session:
+        raise HTTPException(status_code=404, detail="面试邀请链接无效或已失效")
+    jd = db.query(JobDescription).filter(JobDescription.id == session.jd_id).first()
+    return {"ok": True, "session": serialize_public_interview_session(session, jd)}
+
+
+@app.post("/api/public/interview/{invite_token}/message")
+def send_public_candidate_message(
+    invite_token: str,
+    req: InterviewMessageRequest,
+    db: Session = Depends(get_db),
+):
+    """Submit one candidate answer on the isolated portal; auto-generates report & pushes to HR Feishu DM on finish."""
+    res = process_public_candidate_turn(db, invite_token=invite_token, message=req.message)
+    if not res.get("ok"):
+        raise HTTPException(status_code=int(res.get("status_code") or 400), detail=str(res.get("error") or "提交回答失败"))
+    return res
+
+
+@app.post("/api/public/interview/{invite_token}/finish")
+def finish_public_candidate_session(invite_token: str, db: Session = Depends(get_db)):
+    """Allow candidate to submit & wrap up the AI interview early; compiles report & pushes to HR Feishu DM."""
+    res = finish_public_candidate_interview(db, invite_token=invite_token)
+    if not res.get("ok"):
+        raise HTTPException(status_code=int(res.get("status_code") or 400), detail=str(res.get("error") or "提交结束失败"))
+    return res
+
+
+@app.post("/api/public/interview/{invite_token}/tts")
+async def synthesize_public_candidate_tts(
+    invite_token: str,
+    req: TTSRequest,
+    db: Session = Depends(get_db),
+):
+    """Token-scoped TTS endpoint for the standalone candidate interview room (does not require HR API token)."""
+    session = db.query(InterviewSession).filter(InterviewSession.invite_token == invite_token).first()
+    if not session:
+        raise HTTPException(status_code=404, detail="面试邀请链接无效")
+    mp3_path = await synthesize_speech_mp3(req.text, session.persona_id or req.persona_id)
+    if mp3_path is None or not mp3_path.exists():
         return Response(status_code=204)
     return FileResponse(str(mp3_path), media_type="audio/mpeg", filename="interviewer.mp3")
 

@@ -72,6 +72,10 @@ def init_db() -> None:
             if "archived_reason" not in cand_cols:
                 conn.execute(text("ALTER TABLE candidates ADD COLUMN archived_reason VARCHAR(255) DEFAULT ''"))
 
+            int_cols = {row[1] for row in conn.execute(text("PRAGMA table_info(interview_sessions)")).fetchall()}
+            if "invite_token" not in int_cols:
+                conn.execute(text("ALTER TABLE interview_sessions ADD COLUMN invite_token VARCHAR(96) DEFAULT ''"))
+
 
 def get_db() -> Generator[Session, None, None]:
     """FastAPI dependency yielding a scoped SQLAlchemy session."""

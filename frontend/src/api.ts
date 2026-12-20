@@ -835,6 +835,108 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
+  // Plan A: Standalone Candidate AI First-Round Interview Invites & Isolated Portal APIs
+  createInterviewInvite: (payload: {
+    candidate_id: string;
+    persona_id?: string;
+    max_turns?: number;
+    force_new?: boolean;
+    notify_feishu_chat?: boolean;
+    public_base_url?: string;
+  }) =>
+    request<{
+      ok: boolean;
+      reused: boolean;
+      session_id: string;
+      invite_token: string;
+      invite_url: string;
+      invitation_text: string;
+      persona_id: string;
+      persona_name: string;
+      max_turns: number;
+      candidate_id: string;
+      candidate_name: string;
+      jd_title: string;
+      feishu_card_sent: boolean;
+    }>('/api/interview/invites', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
+  getPublicInterview: (inviteToken: string) =>
+    request<{
+      ok: boolean;
+      session: {
+        invite_token: string;
+        candidate_name: string;
+        jd_title: string;
+        jd_department: string;
+        persona_id: string;
+        persona_name: string;
+        persona_title: string;
+        status: string;
+        current_turn: number;
+        max_turns: number;
+        transcript: Array<{
+          role: 'interviewer' | 'candidate';
+          turn: number;
+          content: string;
+          stage_label?: string;
+          timestamp?: string;
+        }>;
+      };
+    }>(`/api/public/interview/${encodeURIComponent(inviteToken)}`),
+
+  sendPublicInterviewMessage: (inviteToken: string, message: string) =>
+    request<{
+      ok: boolean;
+      completed: boolean;
+      session: {
+        invite_token: string;
+        candidate_name: string;
+        jd_title: string;
+        jd_department: string;
+        persona_id: string;
+        persona_name: string;
+        persona_title: string;
+        status: string;
+        current_turn: number;
+        max_turns: number;
+        transcript: Array<{
+          role: 'interviewer' | 'candidate';
+          turn: number;
+          content: string;
+          stage_label?: string;
+          timestamp?: string;
+        }>;
+      };
+    }>(`/api/public/interview/${encodeURIComponent(inviteToken)}/message`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ message }),
+    }),
+
+  finishPublicInterview: (inviteToken: string) =>
+    request<{ ok: boolean; completed: boolean; session: any }>(
+      `/api/public/interview/${encodeURIComponent(inviteToken)}/finish`,
+      { method: 'POST' },
+    ),
+
+  synthesizePublicTts: async (inviteToken: string, text: string, personaId = 'warm_hr'): Promise<Blob | null> => {
+    try {
+      const res = await fetch(`/api/public/interview/${encodeURIComponent(inviteToken)}/tts`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text, persona_id: personaId }),
+      });
+      if (res.status === 204 || !res.ok) return null;
+      return await res.blob();
+    } catch {
+      return null;
+    }
+  },
+
   // Feishu Open API Direct Video Meeting Booking (Web UI <-> Feishu Calendar & VC)
   getFeishuMeetingSlots: (durationMinutes = 60, maxSlots = 4) =>
     request<{

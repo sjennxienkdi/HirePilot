@@ -323,6 +323,16 @@ class InterviewStartRequest(BaseModel):
     max_turns: int = Field(default=11, ge=3, le=14)
 
 
+class InterviewInviteCreateRequest(BaseModel):
+    candidate_id: str
+    persona_id: Literal["warm_hr", "strict_cto", "sharp_architect", "product_vp", "fusion_lead"] = "warm_hr"
+    max_turns: int = Field(default=11, ge=3, le=14)
+    force_new: bool = False
+    notify_feishu_chat: bool = True
+    chat_id: str = ""
+    public_base_url: str = ""
+
+
 class InterviewMessageRequest(BaseModel):
     message: str = Field(..., min_length=1, max_length=4000)
 

@@ -49,6 +49,7 @@ FIELD_TO_ENV_KEY: dict[str, str] = {
     "feishu_calendar_id": "FEISHU_CALENDAR_ID",
     "talent_pool_ttl_days": "TALENT_POOL_TTL_DAYS",
     "enable_edge_tts": "ENABLE_EDGE_TTS",
+    "public_base_url": "PUBLIC_BASE_URL",
 }
 ALLOWED_PERSIST_ENV_KEYS: frozenset[str] = frozenset(FIELD_TO_ENV_KEY.values())
 
@@ -110,6 +111,7 @@ class Settings(BaseSettings):
     # Server (safe local loopback by default)
     app_host: str = Field(default="127.0.0.1", alias="APP_HOST")
     app_port: int = Field(default=8000, alias="APP_PORT")
+    public_base_url: str = Field(default="http://127.0.0.1:8000", alias="PUBLIC_BASE_URL")
     cors_origins: str = Field(
         default="http://localhost:5173,http://127.0.0.1:5173,http://127.0.0.1:8000,http://localhost:8000",
         alias="CORS_ORIGINS",
@@ -186,6 +188,7 @@ class RuntimeConfigUpdate(BaseModel):
     feishu_calendar_id: Optional[str] = None
     talent_pool_ttl_days: Optional[int] = None
     enable_edge_tts: Optional[bool] = None
+    public_base_url: Optional[str] = None
 
 
 PROVIDER_PRESETS = {

@@ -3107,3 +3107,145 @@ def test_advance_interview_schedule_card_and_feishu_vc_booking(client: TestClien
         assert bdata["meeting_no"] == "141 160 024"
         assert "141 160 024" in bdata["invitation_text"]
         assert "https://vc.feishu.cn/j/141160024" in bdata["invitation_text"]
+
+
+def test_plan_a_standalone_candidate_ai_interview_invite_and_isolation(client: TestClient, monkeypatch):
+    """Verify Plan A closed loop:
+    1. HR creates token-scoped candidate AI first-round interview invite (`POST /api/interview/invites`)
+       and reuses active invite unless `force_new=True`.
+    2. Feishu screening card includes `create_ai_invite` action and callback creates/reuses invite.
+    3. Candidate accesses `/api/public/interview/{token}` WITHOUT HR API token and sees ZERO HR-internal
+       scores/hints/reports/traces; invalid tokens return 404.
+    4. Candidate answers a turn and finishes -> backend compiles 5-dim HR report visible ONLY on HR
+       `/api/interview/sessions/{id}`, while public response still hides report/scores.
+    """
+    from backend.core import database as db_mod
+    from backend.models.orm import Candidate, JobDescription
+    from backend.services import feishu as feishu_mod
+
+    # Ensure at least one JD + candidate exist
+    cands = client.get("/api/candidates").json()["items"]
+    if not cands:
+        client.post("/api/demo/load-samples")
+        cands = client.get("/api/candidates").json()["items"]
+    cand_id = cands[0]["id"]
+
+    # 1. HR generates standalone invite link
+    r_inv = client.post(
+        "/api/interview/invites",
+        json={
+            "candidate_id": cand_id,
+            "persona_id": "warm_hr",
+            "max_turns": 11,
+            "notify_feishu_chat": False,
+            "public_base_url": "https://hire.example.com",
+        },
+    )
+    assert r_inv.status_code == 200
+    inv = r_inv.json()
+    assert inv["ok"] is True
+    token = inv["invite_token"]
+    session_id = inv["session_id"]
+    assert len(token) >= 24
+    assert inv["invite_url"] == f"https://hire.example.com/?invite={token}"
+    assert inv["candidate_name"] in inv["invitation_text"]
+    assert inv["invite_url"] in inv["invitation_text"]
+
+    # Re-calling without force_new reuses active invite
+    r_inv2 = client.post(
+        "/api/interview/invites",
+        json={
+            "candidate_id": cand_id,
+            "persona_id": "warm_hr",
+            "max_turns": 11,
+            "notify_feishu_chat": False,
+            "public_base_url": "https://hire.example.com",
+        },
+    )
+    assert r_inv2.status_code == 200
+    assert r_inv2.json()["reused"] is True
+    assert r_inv2.json()["invite_token"] == token
+
+    # 2. Verify screening card contains `create_ai_invite` button & Feishu callback works
+    with db_mod.SessionLocal() as db:
+        cand = db.query(Candidate).filter(Candidate.id == cand_id).first()
+        jd = db.query(JobDescription).filter(JobDescription.id == cand.jd_id).first()
+        assert cand is not None and jd is not None
+        eval_data = json.loads(cand.evaluation_json or "{}")
+        questions = json.loads(cand.questions_json or "[]")
+        sc_card = feishu_mod.build_screening_card(cand, jd, eval_data, len(questions))
+        sc_btns = extract_card_callback_buttons(sc_card)
+        assert any(b.get("value", {}).get("action") == "create_ai_invite" for b in sc_btns)
+
+        cb_res = feishu_mod.handle_card_callback(
+            db,
+            {"action": {"value": {"action": "create_ai_invite", "candidate_id": cand_id}}},
+            mode="simulated",
+            run_background_post_actions=False,
+        )
+        assert cb_res["ok"] is True
+        assert cb_res["invite_result"]["invite_token"] == token
+
+    # 3. Verify strict HR-data isolation & API-key exemption on public candidate endpoints
+    monkeypatch.setattr(settings, "api_access_token", "hr-secret-key-plan-a")
+
+    # HR endpoint rejects missing API key
+    r_unauth = client.post("/api/interview/invites", json={"candidate_id": cand_id})
+    assert r_unauth.status_code == 401
+
+    # Invalid public token returns 404
+    r_bad = client.get("/api/public/interview/nonexistent_token_12345")
+    assert r_bad.status_code == 404
+
+    # Valid public token works WITHOUT HR API key and leaks ZERO HR fields
+    r_pub = client.get(f"/api/public/interview/{token}")
+    assert r_pub.status_code == 200
+    pub_sess = r_pub.json()["session"]
+    assert pub_sess["invite_token"] == token
+    assert pub_sess["status"] == "active"
+    assert len(pub_sess["transcript"]) == 1
+    assert pub_sess["transcript"][0]["role"] == "interviewer"
+    forbidden_keys = {
+        "report",
+        "overall_score",
+        "recommendation",
+        "analysis_snapshot",
+        "strategy_reason",
+        "suggested_candidate_hints",
+        "harness_trace",
+        "state",
+    }
+    assert not (forbidden_keys & set(pub_sess.keys()))
+    assert not (forbidden_keys & set(pub_sess["transcript"][0].keys()))
+
+    # 4. Candidate answers 1 turn and submits early -> HR report generated, public response stays clean
+    r_msg = client.post(
+        f"/api/public/interview/{token}/message",
+        json={"message": "你好！我过去三年一直在做 Python 与 LangGraph 多智能体应用开发，最近主导了企业智能问答与工作流编排系统。"},
+    )
+    assert r_msg.status_code == 200
+    msg_data = r_msg.json()
+    assert msg_data["ok"] is True
+    assert not (forbidden_keys & set(msg_data["session"].keys()))
+    assert len(msg_data["session"]["transcript"]) >= 3
+
+    r_fin = client.post(f"/api/public/interview/{token}/finish")
+    assert r_fin.status_code == 200
+    fin_data = r_fin.json()
+    assert fin_data["ok"] is True
+    assert fin_data["completed"] is True
+    assert fin_data["session"]["status"] == "completed"
+    assert not (forbidden_keys & set(fin_data["session"].keys()))
+
+    # HR fetches full session WITH X-API-Key and sees compiled 5-dimension report
+    r_hr = client.get(
+        f"/api/interview/sessions/{session_id}",
+        headers={"X-API-Key": "hr-secret-key-plan-a"},
+    )
+    assert r_hr.status_code == 200
+    hr_sess = r_hr.json()["session"]
+    assert hr_sess["status"] == "completed"
+    assert hr_sess["report"] is not None
+    assert len(hr_sess["report"]["dimensions"]) == 5
+    assert hr_sess["overall_score"] > 0
+

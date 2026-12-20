@@ -1191,7 +1191,18 @@ def build_screening_card(
         ),
     ]
 
-    resource_buttons: list[dict[str, Any]] = []
+    resource_buttons: list[dict[str, Any]] = [
+        _make_callback_button(
+            "🤖 发起 AI 初面",
+            btn_type="default",
+            value={
+                "action": "create_ai_invite",
+                "candidate_id": candidate.id,
+                "candidate_name": candidate.name,
+                "decision_stage": "screening",
+            },
+        )
+    ]
     if candidate.pipeline_status == "advance_interview":
         resource_buttons.append(
             _make_callback_button(
@@ -1350,7 +1361,7 @@ def build_interview_report_card(
     status_label = PIPELINE_STATUS_LABELS.get(candidate.pipeline_status, candidate.pipeline_status)
 
     review_btn = _make_callback_button(
-        "📅 安排加面复核",
+        "📅 推进复试 / 约飞书会议" if has_complete_evidence else "📅 安排加面复核",
         btn_type="default",
         value={
             "action": "advance_interview",
@@ -1391,6 +1402,8 @@ def build_interview_report_card(
     else:
         buttons = [review_btn]
 
+    if getattr(candidate, "feishu_resume_url", "") and str(candidate.feishu_resume_url).startswith(("http://", "https://")):
+        buttons.append(_make_url_button("📎 查看简历原件", candidate.feishu_resume_url, btn_type="default"))
     if candidate.feishu_doc_url:
         buttons.append(_make_url_button("📄 打开题本云文档", candidate.feishu_doc_url, btn_type="default"))
 
@@ -1838,6 +1851,70 @@ def build_interview_booked_card(
             "subtitle": {
                 "tag": "plain_text",
                 "content": f"应聘岗位：{jd.title} ｜ {start_time} ~ {end_time}",
+            },
+        },
+        "body": {"elements": elements},
+    }
+    return {"msg_type": "interactive", "card": card}
+
+
+def build_ai_interview_invite_card(
+    candidate: Candidate,
+    jd: JobDescription,
+    *,
+    session: InterviewSession,
+    invite_url: str,
+    invitation_text: str,
+) -> dict[str, Any]:
+    """Build Feishu Card JSON 2.0 delivering an isolated candidate AI First-Round Interview invite link."""
+    buttons: list[dict[str, Any]] = []
+    if invite_url.startswith(("http://", "https://")):
+        buttons.append(_make_url_button("🔗 预览候选人 AI 面试间", invite_url, btn_type="primary"))
+    if getattr(candidate, "feishu_resume_url", "") and str(candidate.feishu_resume_url).startswith(("http://", "https://")):
+        buttons.append(_make_url_button("📎 查看简历原件", candidate.feishu_resume_url, btn_type="default"))
+    if candidate.feishu_doc_url:
+        buttons.append(_make_url_button("📄 打开五段式题本", candidate.feishu_doc_url, btn_type="default"))
+
+    elements: list[dict[str, Any]] = [
+        {
+            "tag": "markdown",
+            "content": (
+                f"已为 **{candidate.name}** 创建专属 **AI 初面语音面试间**（面试官：{session.persona_name} · 共 {session.max_turns} 轮五段式友好初筛）。\n"
+                f"候选人点开下方链接即可独立完成语音/文字初面（**完全隔离 HR 后台与内部评分**）；"
+                f"面完提交后，系统将**自动生成 5 维初面评估报告并推送回你的飞书私聊**，同步更新多维表格！"
+            ),
+        },
+        {"tag": "hr"},
+        {
+            "tag": "markdown",
+            "content": (
+                f"**🔗 候选人专属链接**：[{invite_url}]({invite_url})\n\n"
+                f"**📋 可直接复制发给候选人的 AI 初面邀请话术**\n"
+                f"```\n{invitation_text}\n```"
+            ),
+        },
+    ]
+    if buttons:
+        elements.extend([{"tag": "hr"}, _wrap_buttons_row(buttons)])
+    elements.append(
+        {
+            "tag": "markdown",
+            "content": f"<font color='grey'>由 HirePilot AI 生成专属初面链接 · 会话ID: {session.id}</font>",
+        }
+    )
+
+    card = {
+        "schema": "2.0",
+        "config": {"update_multi": True, "wide_screen_mode": True},
+        "header": {
+            "template": "indigo",
+            "title": {
+                "tag": "plain_text",
+                "content": f"🤖 AI 初面邀请已生成 · {candidate.name}",
+            },
+            "subtitle": {
+                "tag": "plain_text",
+                "content": f"应聘岗位：{jd.title} ｜ {session.persona_name} · {session.max_turns} 轮五段式初面",
             },
         },
         "body": {"elements": elements},
@@ -4056,7 +4133,55 @@ def handle_card_callback(
             "card": {"type": "raw", "data": updated_card},
         }
 
-    # Special card action 3: Open the interactive Feishu VC Interview Scheduling Card on demand
+    # Special card action 3: Create standalone Candidate AI First-Round Interview Invite Link!
+    if action == "create_ai_invite":
+        cand = db.query(Candidate).filter(Candidate.id == candidate_id).first()
+        if not cand:
+            return {"toast": {"type": "error", "content": f"未找到候选人 {candidate_id}"}}
+        jd = db.query(JobDescription).filter(JobDescription.id == cand.jd_id).first()
+        if not jd:
+            return {"toast": {"type": "error", "content": "未找到关联岗位 JD"}}
+        if effective_mode == "live" and settings.is_feishu_app_configured and run_background_post_actions:
+            def _bg_create_ai_invite() -> None:
+                from backend.core import database as db_module
+                from backend.services.interview_invite import create_candidate_ai_invite
+
+                with db_module.SessionLocal() as bg_db:
+                    create_candidate_ai_invite(
+                        bg_db,
+                        candidate_id=cand.id,
+                        persona_id="warm_hr",
+                        max_turns=11,
+                        notify_feishu_chat=True,
+                        chat_id=open_chat_id,
+                    )
+
+            threading.Thread(target=_bg_create_ai_invite, daemon=True).start()
+            return {
+                "ok": True,
+                "candidate_id": cand.id,
+                "toast": {"type": "info", "content": f"正在为「{cand.name}」生成专属 AI 初面邀请链接，马上发到私聊…"},
+            }
+        from backend.services.interview_invite import create_candidate_ai_invite
+
+        inv_res = create_candidate_ai_invite(
+            db,
+            candidate_id=cand.id,
+            persona_id="warm_hr",
+            max_turns=11,
+            notify_feishu_chat=False,
+            chat_id=open_chat_id,
+        )
+        if not inv_res.get("ok"):
+            return {"toast": {"type": "error", "content": str(inv_res.get("error") or "生成 AI 初面链接失败")}}
+        return {
+            "ok": True,
+            "candidate_id": cand.id,
+            "invite_result": inv_res,
+            "toast": {"type": "success", "content": f"已为「{cand.name}」生成专属 AI 初面链接！"},
+        }
+
+    # Special card action 3b: Open the interactive Feishu VC Interview Scheduling Card on demand
     if action == "open_schedule_card":
         cand = db.query(Candidate).filter(Candidate.id == candidate_id).first()
         if not cand:

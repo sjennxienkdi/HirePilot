@@ -29,6 +29,7 @@ import {
   FileCheck2,
   ExternalLink,
   Video,
+  Bot,
 } from 'lucide-react';
 import { api } from '../api';
 import type { CandidateItem, FlywheelInsights, JobDescriptionItem, ScreeningStreamEvent } from '../types';
@@ -39,6 +40,7 @@ import {
   VerificationBadge,
 } from '../components/ScoreBadge';
 import { ScheduleMeetingModal } from '../components/ScheduleMeetingModal';
+import { AiInviteModal } from '../components/AiInviteModal';
 
 interface Props {
   jds: JobDescriptionItem[];
@@ -78,6 +80,7 @@ export function ScreeningView({
 
   const [confirmDeleteCandidate, setConfirmDeleteCandidate] = useState<CandidateItem | null>(null);
   const [meetingTarget, setMeetingTarget] = useState<CandidateItem | null>(null);
+  const [aiInviteTarget, setAiInviteTarget] = useState<CandidateItem | null>(null);
   const [deletingCandidate, setDeletingCandidate] = useState(false);
 
   const [uploading, setUploading] = useState(false);
@@ -1471,6 +1474,15 @@ export function ScreeningView({
                   )}
                   <button
                     type="button"
+                    onClick={() => setAiInviteTarget(activeCandidate)}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-violet-200 bg-violet-50 px-3 py-2 text-xs font-semibold text-violet-700 transition hover:bg-violet-100"
+                    title="生成候选人专属 AI 初面独立链接，候选人免登录在线完成初面，完成后报告自动回推飞书"
+                  >
+                    <Bot className="h-3.5 w-3.5" />
+                    发起 AI 初面
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => setMeetingTarget(activeCandidate)}
                     className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3 py-2 text-xs font-semibold text-white shadow-sm transition hover:bg-indigo-700"
                   >
@@ -2485,6 +2497,13 @@ export function ScreeningView({
         jdTitle={activeJd?.title}
         onClose={() => setMeetingTarget(null)}
         onBooked={onRefresh}
+        onToast={onToast}
+      />
+      <AiInviteModal
+        candidate={aiInviteTarget}
+        jdTitle={activeJd?.title}
+        onClose={() => setAiInviteTarget(null)}
+        onCreated={onRefresh}
         onToast={onToast}
       />
     </div>

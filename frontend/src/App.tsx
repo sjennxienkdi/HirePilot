@@ -24,8 +24,20 @@ import { ScreeningView } from './views/ScreeningView';
 import { InterviewView } from './views/InterviewView';
 import { FeishuHubView } from './views/FeishuHubView';
 import { SettingsView } from './views/SettingsView';
+import { CandidateInterviewPortal } from './views/CandidateInterviewPortal';
 
 export default function App() {
+  const inviteToken =
+    typeof window !== 'undefined'
+      ? (new URLSearchParams(window.location.search).get('invite') || '').trim()
+      : '';
+  if (inviteToken) {
+    return <CandidateInterviewPortal inviteToken={inviteToken} />;
+  }
+  return <HirePilotAdminApp />;
+}
+
+function HirePilotAdminApp() {
   const [activeTab, setActiveTab] = useState<NavTab>('dashboard');
   const [dashboard, setDashboard] = useState<DashboardData | null>(null);
   const [jds, setJds] = useState<JobDescriptionItem[]>([]);

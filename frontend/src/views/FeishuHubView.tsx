@@ -31,6 +31,7 @@ import { api } from '../api';
 import type { FeishuChatItem, FeishuEventLogItem, FeishuWsStatus, JobDescriptionItem } from '../types';
 import { PipelineStatusPill } from '../components/ScoreBadge';
 import { ScheduleMeetingModal } from '../components/ScheduleMeetingModal';
+import { AiInviteModal } from '../components/AiInviteModal';
 
 interface Props {
   jds?: JobDescriptionItem[];
@@ -81,6 +82,10 @@ export function FeishuHubView({ jds = [], onRefreshGlobal, onToast }: Props) {
   const [syncingAll, setSyncingAll] = useState(false);
   const [updatingRowId, setUpdatingRowId] = useState<string>('');
   const [meetingTarget, setMeetingTarget] = useState<{
+    candidate: { id: string; jd_id: string; name: string; overall_score: number };
+    jdTitle: string;
+  } | null>(null);
+  const [aiInviteTarget, setAiInviteTarget] = useState<{
     candidate: { id: string; jd_id: string; name: string; overall_score: number };
     jdTitle: string;
   } | null>(null);
@@ -1562,6 +1567,25 @@ export function FeishuHubView({ jds = [], onRefreshGlobal, onToast }: Props) {
                               <button
                                 type="button"
                                 onClick={() =>
+                                  setAiInviteTarget({
+                                    candidate: {
+                                      id: row.candidate_id,
+                                      jd_id: row.jd_id || '',
+                                      name: row.name,
+                                      overall_score: Number(row.overall_score || 0),
+                                    },
+                                    jdTitle: row.job_title || '',
+                                  })
+                                }
+                                title="生成候选人专属 AI 初面独立链接，完成后评估报告自动回推飞书"
+                                className="inline-flex items-center gap-1 rounded-md bg-violet-50 px-1.5 py-0.5 text-[10px] font-semibold text-violet-700 hover:bg-violet-100"
+                              >
+                                <Bot className="h-3 w-3" />
+                                AI初面
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
                                   setMeetingTarget({
                                     candidate: {
                                       id: row.candidate_id,
@@ -1969,6 +1993,15 @@ export function FeishuHubView({ jds = [], onRefreshGlobal, onToast }: Props) {
         jdTitle={meetingTarget?.jdTitle}
         onClose={() => setMeetingTarget(null)}
         onBooked={async () => {
+          await Promise.all([loadFeishu(), onRefreshGlobal()]);
+        }}
+        onToast={onToast}
+      />
+      <AiInviteModal
+        candidate={aiInviteTarget?.candidate || null}
+        jdTitle={aiInviteTarget?.jdTitle}
+        onClose={() => setAiInviteTarget(null)}
+        onCreated={async () => {
           await Promise.all([loadFeishu(), onRefreshGlobal()]);
         }}
         onToast={onToast}

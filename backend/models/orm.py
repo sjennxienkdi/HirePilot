@@ -87,6 +87,7 @@ class InterviewSession(Base):
     __tablename__ = "interview_sessions"
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=lambda: new_id("int"))
+    invite_token: Mapped[str] = mapped_column(String(96), default="", index=True)
     jd_id: Mapped[str] = mapped_column(String(32), ForeignKey("job_descriptions.id"), index=True)
     candidate_id: Mapped[str] = mapped_column(String(32), ForeignKey("candidates.id"), index=True)
     candidate_name: Mapped[str] = mapped_column(String(120), default="")
