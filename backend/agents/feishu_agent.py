@@ -25,17 +25,28 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
-from backend.agents.screening_graph import run_screening_pipeline
+from backend.agents.screening_graph import parse_job_description, run_screening_pipeline
 from backend.core.config import persist_env_values, settings
 from backend.core.talent_index import talent_index
+from backend.harness.grounding import recalculate_evaluation_with_weights
 from backend.harness.llm_gateway import llm_gateway
-from backend.models.orm import Candidate, FeishuEventLog, HiringFeedback, InterviewSession, JobDescription
+from backend.models.orm import (
+    AgentMemory,
+    Candidate,
+    FeishuEventLog,
+    HiringFeedback,
+    InterviewSession,
+    JobDescription,
+    PendingResumeUpload,
+)
 from backend.services.feishu import (
     CN_TZ,
     PIPELINE_STATUS_LABELS,
     build_decision_packet_markdown,
+    build_jd_created_card,
     build_recruiting_summary_markdown,
     build_screening_card,
+    classify_uploaded_document,
     create_custom_feishu_doc_via_openapi,
     create_feishu_doc_via_openapi,
     create_feishu_interview_event,
@@ -44,6 +55,8 @@ from backend.services.feishu import (
     list_feishu_calendar_events,
     push_interactive_card,
     query_feishu_freebusy,
+    rank_jds_for_resume,
+    recommend_existing_candidates_for_jd,
     resolve_feishu_active_jd,
     schedule_live_bitable_delete,
     schedule_live_bitable_upsert,
@@ -51,7 +64,16 @@ from backend.services.feishu import (
     sync_candidate_to_bitable,
     update_feishu_calendar_event,
 )
-from backend.services.flywheel import build_calibration_memory_xml, record_candidate_calibration
+from backend.services.flywheel import (
+    build_calibration_memory_xml,
+    compute_flywheel_insights,
+    delete_agent_memory,
+    list_agent_memories,
+    normalize_weights,
+    record_candidate_calibration,
+    record_question_feedback,
+    save_agent_memory,
+)
 
 logger = logging.getLogger("hirepilot.feishu_agent")
 
@@ -131,6 +153,7 @@ def _get_memory_bucket(chat_key: str) -> dict[str, Any]:
                 "last_candidate_name": "",
                 "last_jd_id": "",
                 "last_event_id": "",
+                "last_pending_id": "",
                 "updated_at": now,
             }
             _CHAT_MEMORY[chat_key] = bucket
@@ -145,9 +168,10 @@ def remember_chat_context(
     candidate_name: str = "",
     jd_id: str = "",
     event_id: str = "",
+    pending_id: str = "",
     system_note: str = "",
 ) -> None:
-    """Record contextual entity references (e.g., right after a PDF resume drop in DM)."""
+    """Record contextual entity references (e.g., right after a PDF resume/JD drop in DM)."""
     if not chat_key.strip():
         return
     bucket = _get_memory_bucket(chat_key.strip())
@@ -160,6 +184,8 @@ def remember_chat_context(
             bucket["last_jd_id"] = jd_id
         if event_id:
             bucket["last_event_id"] = event_id
+        if pending_id:
+            bucket["last_pending_id"] = pending_id
         if system_note:
             bucket["messages"].append({"role": "assistant", "content": system_note})
             bucket["messages"] = bucket["messages"][-_MAX_HISTORY_MESSAGES:]
@@ -257,8 +283,14 @@ def _resolve_jd_by_keyword(db: Session, jd_keyword: str = "", jd_id: str = "") -
             return jd
     if jd_keyword.strip():
         kw = jd_keyword.strip().lower()
-        for j in db.query(JobDescription).order_by(JobDescription.created_at.desc()).all():
-            if kw in j.title.lower() or kw in (j.department or "").lower():
+        all_jds = db.query(JobDescription).order_by(JobDescription.created_at.desc()).all()
+        # Priority 1: explicit title match (stronger signal than department match)
+        for j in all_jds:
+            if kw in j.title.lower():
+                return j
+        # Priority 2: department match
+        for j in all_jds:
+            if kw in (j.department or "").lower():
                 return j
     return resolve_feishu_active_jd(db)
 
@@ -540,6 +572,213 @@ AGENT_TOOL_SPECS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "create_job_description",
+            "description": "当用户发来一段岗位 JD 要求或要求建立新岗位时调用：自动结构化解析岗位名称、部门、必备技能与加分项，存入岗位库，同时扫描现有人才库推荐跨岗匹配候选人，并推送建岗卡片。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "raw_text": {"type": "string", "description": "完整的岗位 JD 描述文本（职责、任职要求、加分项等）"},
+                    "title": {"type": "string", "description": "可选：明确指定的岗位名称"},
+                    "department": {"type": "string", "description": "可选：所属部门名称"},
+                    "set_as_active": {"type": "boolean", "description": "是否将该新岗位设为当前默认筛岗 JD，默认 false（不锁定时发简历会自动匹配多岗并反问确认）"},
+                },
+                "required": ["raw_text"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "clear_active_job",
+            "description": "取消锁定默认筛岗岗位，切回「智能多岗匹配与反问选岗模式」（后续发简历会自动算出与所有 JD 的匹配度并用选项卡片反问用户选哪个岗）。",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "match_resume_to_jds",
+            "description": "快速评估一份简历（或已有候选人）与系统内全部在招岗位的匹配度，按 0-10 分和百分比排序返回 Top 4 最匹配岗位选项。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "resume_text": {"type": "string", "description": "待评估的简历正文（与 candidate_name 二选一）"},
+                    "candidate_name": {"type": "string", "description": "已有候选人姓名（与 resume_text 二选一）"},
+                    "top_k": {"type": "integer", "description": "返回前几个最匹配岗位，默认 4"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "confirm_pending_resume_jd",
+            "description": "当系统刚暂存了一份待选岗位的简历、且用户通过自然语言回复选择某个岗位（如'选第1个'/'按核聚变那个岗筛'）时调用，立即对该简历执行完整 LangGraph 深度评估、12道出题并同步多维表格。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "pending_id": {"type": "string", "description": "待选岗简历的暂存 ID（留空自动取本会话最新待选简历）"},
+                    "choice_rank": {"type": "integer", "description": "用户选择的推荐序号（如 1、2、3）"},
+                    "jd_keyword": {"type": "string", "description": "或用户指定的岗位名称关键词"},
+                    "jd_id": {"type": "string", "description": "可选：精确岗位 ID"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "save_org_memory",
+            "description": "沉淀一条持久化长期记忆（写入 SQLite，重启不丢失）。用人偏好与面试规则会自动注入后续 LangGraph 简历筛选、出题和模拟面试的数据飞轮中；日程偏好会被约面 Agent 长期遵守。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "content": {"type": "string", "description": "要长期记住的规则/偏好，如'核聚变岗位重点看确定性校验与物理仿真，不强制要求飞书经验'或'面试官陈锋周三下午不方便约面'"},
+                    "category": {
+                        "type": "string",
+                        "enum": ["hiring_preference", "interview_rule", "scheduling_preference", "workflow_preference"],
+                        "description": "记忆分类：hiring_preference(用人标准偏好) / interview_rule(出题与面试要求) / scheduling_preference(约面日程习惯) / workflow_preference(流程协作偏好)",
+                    },
+                    "jd_keyword": {"type": "string", "description": "可选：若仅针对某一个岗位生效，填岗位关键词；留空则为全组织通用记忆"},
+                },
+                "required": ["content"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_org_memories",
+            "description": "查看 Agent 当前已经持久化记住的全部组织/岗位用人偏好、面试规则和约面日程习惯。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "jd_keyword": {"type": "string", "description": "可选：按岗位过滤"},
+                    "category": {"type": "string", "description": "可选：按分类过滤"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "delete_org_memory",
+            "description": "遗忘/删除某条过时的长期记忆规则。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "memory_id": {"type": "string", "description": "记忆 ID（如 mem_xxx）"},
+                    "keyword": {"type": "string", "description": "按内容关键词匹配删除"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_flywheel_insights",
+            "description": "查看数据飞轮运行状态：AI-HR 评分一致率、累计校准次数、高赞/标踩面试题风格、已生效五维权重及长期记忆条数。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "jd_keyword": {"type": "string", "description": "可选：指定岗位关键词；留空查全组织"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "update_jd_weights",
+            "description": "通过自然语言调整某个岗位的五维评分权重（自动归一化为100%），并瞬时零延迟重算该岗位全部已有候选人分数且同步原地更新飞书多维表格。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "jd_keyword": {"type": "string", "description": "岗位关键词（留空则使用当前活跃 JD）"},
+                    "weights": {
+                        "type": "object",
+                        "description": "五维权重映射，键名从 ['核心技能匹配', '项目深度与含金量', '工作经验契合度', '教育与基础素质', '加分项与成长潜力'] 中选取，值可为百分比(如35)或小数(0.35)",
+                    },
+                    "recalculate_existing": {"type": "boolean", "description": "是否立刻重算该岗位已有候选人分数并同步表格，默认 true"},
+                },
+                "required": ["weights"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "rate_interview_question",
+            "description": "对候选人定制面试题库中的某道题点赞(up)或点踩(down)以训练数据飞轮，让后续出题更贴合团队口味。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "候选人姓名（留空取上文候选人）"},
+                    "question_id": {"type": "integer", "description": "题目编号（如 1 到 12）"},
+                    "rating": {"type": "string", "enum": ["up", "down"], "description": "up(好题点赞) 或 down(泛题点踩)"},
+                    "note": {"type": "string", "description": "评价原因（可选）"},
+                },
+                "required": ["question_id", "rating"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "compare_candidates",
+            "description": "横向对比 2–4 位候选人的综合匹配分、五维得分、核心技能差异、风险项、HR 校准分与 AI 模拟面试表现，辅助录用决策。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "candidate_names": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "要对比的 2-4 位候选人姓名列表",
+                    },
+                    "jd_keyword": {"type": "string", "description": "可选：岗位关键词消歧"},
+                },
+                "required": ["candidate_names"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "recommend_candidates_for_jd",
+            "description": "跨岗位人才库主动捞人：扫描其他岗位/人才库中的历史候选人，推荐与目标新岗位最匹配的 Top 候选人（附预估匹配分与命中技能）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "jd_keyword": {"type": "string", "description": "目标岗位关键词（留空取当前默认/最新岗位）"},
+                    "top_k": {"type": "integer", "description": "返回推荐人数，默认 3"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "draft_candidate_outreach",
+            "description": "根据候选人真实档案、岗位亮点及已约面试日程/视频会议链接，一键起草专业可直接发送的面试邀请函、录用意向沟通、人才库关怀或礼貌拒信话术。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "候选人姓名（留空取上文候选人）"},
+                    "outreach_type": {
+                        "type": "string",
+                        "enum": ["interview_invite", "offer", "talent_pool", "rejection"],
+                        "description": "话术类型：interview_invite(面试邀请函) / offer(录用沟通) / talent_pool(人才库储备关怀) / rejection(礼貌感谢拒信)",
+                    },
+                    "jd_keyword": {"type": "string", "description": "岗位关键词（可选）"},
+                    "extra_notes": {"type": "string", "description": "附加信息，如面试地点/携带材料等"},
+                },
+                "required": ["outreach_type"],
+            },
+        },
+    },
 ]
 
 
@@ -763,10 +1002,43 @@ def _execute_tool(
     if tool_name == "analyze_resume_text":
         raw_text = str(args.get("resume_text") or "").strip()
         if len(raw_text) < 20:
-            return {"ok": False, "error": "简历正文过短（少于 20 字），请提供更完整的简历文本或直接上传 PDF/DOCX 文件。"}
-        jd = _resolve_jd_by_keyword(db, str(args.get("jd_keyword") or ""))
+            return {"ok": False, "error": "文本过短（少于 20 字），请提供更完整的内容或直接上传 PDF/DOCX 文件。"}
+
+        # Auto-guard: if the user actually pasted a Job Description, route cleanly to JD creation!
+        cls = classify_uploaded_document("", raw_text)
+        if cls["doc_type"] == "jd":
+            return _execute_tool(
+                db,
+                "create_job_description",
+                {"raw_text": raw_text, "set_as_active": False},
+                chat_key=chat_key,
+                chat_id=chat_id,
+                operator_open_id=operator_open_id,
+                mode=mode,
+            )
+
+        jd_kw = str(args.get("jd_keyword") or "").strip()
+        all_jds = db.query(JobDescription).order_by(JobDescription.created_at.desc()).all()
+        if not all_jds:
+            return {"ok": False, "error": "当前系统暂无岗位 JD，请先把岗位 JD 发给我建立岗位后再分析简历。"}
+
+        # Smart multi-JD disambiguation: if no JD was specified AND no active JD is locked AND >= 2 JDs exist,
+        # pre-match all JDs, stage pending resume, push interactive JD selection Card 2.0, and ask HR!
+        if not jd_kw and not settings.feishu_active_jd_id.strip() and len(all_jds) >= 2:
+            from backend.services.feishu_ws import stage_pending_resume_for_jd_selection
+
+            return stage_pending_resume_for_jd_selection(
+                db,
+                filename="飞书私聊粘贴简历.txt",
+                raw_text=raw_text,
+                chat_id=chat_id,
+                operator=operator_open_id or "飞书用户",
+                mode=mode,
+            )
+
+        jd = _resolve_jd_by_keyword(db, jd_kw)
         if not jd:
-            return {"ok": False, "error": "当前系统暂无岗位 JD，请先创建岗位后再分析简历。"}
+            return {"ok": False, "error": "当前系统暂无匹配岗位 JD，请先创建岗位后再分析简历。"}
 
         cid = f"cand_{uuid.uuid4().hex[:10]}"
         parsed_jd = json.loads(jd.parsed_json or "{}")
@@ -1262,6 +1534,416 @@ def _execute_tool(
             description=str(args.get("reason") or ""),
         )
 
+    if tool_name == "create_job_description":
+        raw_jd = str(args.get("raw_text") or "").strip()
+        if len(raw_jd) < 20:
+            return {"ok": False, "error": "岗位 JD 内容过短（少于 20 字），请提供岗位职责或任职要求。"}
+        title_hint = str(args.get("title") or "").strip() or None
+        dept_hint = str(args.get("department") or "").strip() or None
+        parsed, _trace = parse_job_description(raw_jd, title_hint, dept_hint)
+        jd = JobDescription(
+            title=title_hint or parsed.title,
+            department=dept_hint or parsed.department,
+            raw_text=raw_jd,
+            parsed_json=json.dumps(parsed.model_dump(), ensure_ascii=False),
+            source_filename="飞书对话识别建岗",
+        )
+        db.add(jd)
+        db.commit()
+        db.refresh(jd)
+
+        set_active = bool(args.get("set_as_active", False))
+        if set_active:
+            settings.feishu_active_jd_id = jd.id
+            try:
+                persist_env_values({"FEISHU_ACTIVE_JD_ID": jd.id})
+            except Exception:
+                pass
+
+        top_talent = recommend_existing_candidates_for_jd(db, jd, top_k=3)
+        card = build_jd_created_card(
+            jd, parsed.model_dump(), top_talent, is_active=(settings.feishu_active_jd_id == jd.id)
+        )
+        push_interactive_card(
+            db,
+            event_type="jd_created_card",
+            title=f"飞书 Agent 建岗卡片 · {jd.title}",
+            candidate_id="",
+            payload=card,
+            chat_id=chat_id,
+        )
+        remember_chat_context(chat_key, jd_id=jd.id)
+        return {
+            "ok": True,
+            "jd_id": jd.id,
+            "title": jd.title,
+            "department": jd.department,
+            "must_have_skills": parsed.must_have_skills[:8],
+            "nice_to_have_skills": parsed.nice_to_have_skills[:5],
+            "min_years": parsed.min_years,
+            "education_requirement": parsed.education_requirement,
+            "set_as_active": set_active,
+            "top_talent_rediscovery": top_talent,
+            "message": f"已成功识别并建立新岗位 JD「{jd.title}」（{jd.department}），并从现有人才库发现 {len(top_talent)} 位跨岗匹配人选。",
+        }
+
+    if tool_name == "clear_active_job":
+        settings.feishu_active_jd_id = ""
+        try:
+            persist_env_values({"FEISHU_ACTIVE_JD_ID": ""})
+        except Exception:
+            pass
+        return {
+            "ok": True,
+            "message": "已取消默认筛岗岗位锁定，切换为「智能多岗匹配反问模式」：后续发简历时会自动给出最匹配的 Top 岗位及匹配度选项供你确认。",
+        }
+
+    if tool_name == "match_resume_to_jds":
+        res_text = str(args.get("resume_text") or "").strip()
+        cand_name = str(args.get("candidate_name") or "").strip()
+        filename = "简历匹配评估.txt"
+        if not res_text and (cand_name or fallback_cid):
+            cand, err = _resolve_candidate(db, name=cand_name, fallback_candidate_id=fallback_cid)
+            if err or not cand:
+                return err or {"ok": False, "error": "请提供简历正文或已有候选人姓名"}
+            res_text = cand.raw_text
+            filename = cand.source_filename or cand.name
+        if not res_text:
+            return {"ok": False, "error": "请提供待匹配的简历内容或候选人姓名。"}
+        return {
+            "ok": True,
+            **rank_jds_for_resume(db, res_text, filename, top_k=int(args.get("top_k") or 4)),
+        }
+
+    if tool_name == "confirm_pending_resume_jd":
+        from backend.services.feishu_ws import finalize_pending_resume_screening
+
+        pend_id = str(args.get("pending_id") or bucket.get("last_pending_id") or "").strip()
+        pend = db.query(PendingResumeUpload).filter(PendingResumeUpload.id == pend_id).first() if pend_id else None
+        if pend is None or pend.status != "pending":
+            q_p = db.query(PendingResumeUpload).filter(PendingResumeUpload.status == "pending")
+            if chat_id:
+                cand_p = q_p.filter(PendingResumeUpload.chat_id == chat_id).order_by(PendingResumeUpload.created_at.desc()).first()
+                pend = cand_p or q_p.order_by(PendingResumeUpload.created_at.desc()).first()
+            else:
+                pend = q_p.order_by(PendingResumeUpload.created_at.desc()).first()
+        if not pend:
+            return {"ok": False, "error": "当前没有等待确认岗位的暂存简历。"}
+
+        ranked = json.loads(pend.ranked_jds_json or "[]")
+        target_jd_id = str(args.get("jd_id") or "").strip()
+        choice_rank = args.get("choice_rank")
+        jd_kw = str(args.get("jd_keyword") or "").strip()
+
+        if not target_jd_id and choice_rank is not None:
+            idx = int(choice_rank) - 1
+            if 0 <= idx < len(ranked):
+                target_jd_id = str(ranked[idx].get("jd_id") or "")
+        if not target_jd_id and jd_kw:
+            # First try matching within ranked options, then all JDs
+            for item in ranked:
+                if jd_kw.lower() in str(item.get("jd_title") or "").lower() or jd_kw.lower() in str(item.get("department") or "").lower():
+                    target_jd_id = str(item.get("jd_id") or "")
+                    break
+            if not target_jd_id:
+                jd_obj = _resolve_jd_by_keyword(db, jd_kw)
+                if jd_obj:
+                    target_jd_id = jd_obj.id
+        if not target_jd_id:
+            return {"ok": False, "error": "请指明要选择的岗位序号（如第 1 个）或岗位名称关键词。", "ranked_jds": ranked}
+
+        fin_res = finalize_pending_resume_screening(
+            db,
+            pending_id=pend.id,
+            jd_id=target_jd_id,
+            operator=operator_open_id or "飞书用户",
+            chat_id=chat_id or pend.chat_id,
+            reply_message_id=pend.reply_message_id,
+            mode=mode,
+        )
+        if fin_res.get("ok") and fin_res.get("candidate_id"):
+            remember_chat_context(
+                chat_key,
+                candidate_id=str(fin_res["candidate_id"]),
+                candidate_name=str(fin_res.get("candidate_name") or ""),
+                jd_id=str(fin_res.get("jd_id") or target_jd_id),
+            )
+            with _MEMORY_LOCK:
+                if chat_key in _CHAT_MEMORY:
+                    _CHAT_MEMORY[chat_key]["last_pending_id"] = ""
+        return fin_res
+
+    if tool_name == "save_org_memory":
+        content = str(args.get("content") or "").strip()
+        category = str(args.get("category") or "hiring_preference").strip()
+        jd_kw = str(args.get("jd_keyword") or "").strip()
+        jd_obj = _resolve_jd_by_keyword(db, jd_kw) if jd_kw else None
+        try:
+            mem = save_agent_memory(
+                db,
+                content=content,
+                category=category,
+                scope="jd" if jd_obj else "org",
+                jd_id=jd_obj.id if jd_obj else "",
+                chat_id=chat_id,
+                created_by=operator_open_id or "HR",
+            )
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+        scope_desc = f"岗位「{jd_obj.title}」专属" if jd_obj else "全组织通用"
+        return {
+            "ok": True,
+            "memory_id": mem.id,
+            "scope": scope_desc,
+            "category": mem.category,
+            "content": mem.content,
+            "injected_to_flywheel": mem.category in {"hiring_preference", "interview_rule"},
+            "message": f"已持久化记住（{scope_desc} · {mem.category}）：「{mem.content}」"
+            + ("，并已自动接入数据飞轮，后续简历筛选、定制出题与模拟面试都将参考此偏好！" if mem.category in {"hiring_preference", "interview_rule"} else "，后续对话与约面将长期遵守！"),
+        }
+
+    if tool_name == "list_org_memories":
+        jd_kw = str(args.get("jd_keyword") or "").strip()
+        jd_obj = _resolve_jd_by_keyword(db, jd_kw) if jd_kw else None
+        mems = list_agent_memories(
+            db,
+            jd_id=jd_obj.id if jd_obj else "",
+            category=str(args.get("category") or ""),
+            limit=20,
+        )
+        return {"ok": True, "count": len(mems), "memories": mems}
+
+    if tool_name == "delete_org_memory":
+        deleted = delete_agent_memory(
+            db,
+            memory_id=str(args.get("memory_id") or ""),
+            keyword=str(args.get("keyword") or ""),
+        )
+        return {
+            "ok": deleted > 0,
+            "deleted_count": deleted,
+            "message": f"已遗忘并删除 {deleted} 条长期记忆规则。" if deleted > 0 else "未找到匹配的长期记忆条目。",
+        }
+
+    if tool_name == "get_flywheel_insights":
+        jd_kw = str(args.get("jd_keyword") or "").strip()
+        jd_obj = _resolve_jd_by_keyword(db, jd_kw) if jd_kw else None
+        insights = compute_flywheel_insights(db, jd_id=jd_obj.id if jd_obj else None)
+        return {"ok": True, **insights}
+
+    if tool_name == "update_jd_weights":
+        jd = _resolve_jd_by_keyword(db, str(args.get("jd_keyword") or ""))
+        if not jd:
+            return {"ok": False, "error": "未找到目标岗位 JD"}
+        raw_w = args.get("weights") or {}
+        if not isinstance(raw_w, dict) or not raw_w:
+            return {"ok": False, "error": "请提供需要调整的五维权重配置。"}
+        # Convert percentage inputs (>1) to 0-1 decimals cleanly before normalization
+        scaled: dict[str, float] = {}
+        for k, v in raw_w.items():
+            try:
+                fv = float(v)
+                scaled[k] = fv / 100.0 if fv > 1.0 else fv
+            except (TypeError, ValueError):
+                continue
+        normalized = normalize_weights(scaled)
+        jd.custom_weights_json = json.dumps(normalized, ensure_ascii=False)
+        db.commit()
+        db.refresh(jd)
+
+        recalculated_ids: list[str] = []
+        if args.get("recalculate_existing", True):
+            for cand in db.query(Candidate).filter(Candidate.jd_id == jd.id).all():
+                try:
+                    ev = json.loads(cand.evaluation_json or "{}")
+                except json.JSONDecodeError:
+                    continue
+                if not ev.get("dimensions"):
+                    continue
+                new_ev, meta = recalculate_evaluation_with_weights(ev, normalized)
+                if meta.get("updated"):
+                    cand.evaluation_json = json.dumps(new_ev, ensure_ascii=False)
+                    cand.overall_score = float(new_ev.get("overall_score", cand.overall_score))
+                    cand.grounding_rate = float(new_ev.get("grounding_rate", cand.grounding_rate))
+                    cand.recommendation = str(new_ev.get("recommendation", cand.recommendation))
+                    recalculated_ids.append(cand.id)
+            if recalculated_ids:
+                db.commit()
+                schedule_live_bitable_upsert(recalculated_ids, reason="飞书Agent调整岗位权重重算")
+
+        w_desc = " / ".join(f"{k} {int(round(v * 100))}%" for k, v in normalized.items())
+        return {
+            "ok": True,
+            "jd_id": jd.id,
+            "jd_title": jd.title,
+            "active_weights": normalized,
+            "recalculated_count": len(recalculated_ids),
+            "message": f"已更新岗位「{jd.title}」的五维权重（{w_desc}），并瞬时重算了 {len(recalculated_ids)} 位已有候选人得分（已排队原地同步飞书多维表格）。",
+        }
+
+    if tool_name == "rate_interview_question":
+        cand, err = _resolve_candidate(
+            db,
+            name=str(args.get("name") or ""),
+            fallback_candidate_id=fallback_cid,
+        )
+        if err or not cand:
+            return err or {"ok": False, "error": "请指定候选人姓名"}
+        q_id = int(args.get("question_id") or 1)
+        rating = "down" if str(args.get("rating") or "up").lower() == "down" else "up"
+        note = str(args.get("note") or "")
+        try:
+            fb, _qs = record_question_feedback(db, candidate=cand, question_id=q_id, rating=rating, note=note)
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+        return {
+            "ok": True,
+            "feedback_id": fb.id,
+            "candidate_name": cand.name,
+            "question_id": q_id,
+            "rating": rating,
+            "question_text": fb.question_text,
+            "message": f"已为「{cand.name}」的 Q{q_id} 记录{'👍 高赞好题' if rating == 'up' else '👎 标踩避坑'}反馈，数据飞轮将用于优化后续定制出题！",
+        }
+
+    if tool_name == "compare_candidates":
+        raw_names = [str(n).strip() for n in (args.get("candidate_names") or []) if str(n).strip()]
+        jd_kw = str(args.get("jd_keyword") or "").strip()
+        if len(raw_names) < 2:
+            return {"ok": False, "error": "请至少提供 2 位候选人姓名进行横向对比（例如：对比赵博和黄骥峥）。"}
+        jds_map = {j.id: j.title for j in db.query(JobDescription).all()}
+        compared: list[dict[str, Any]] = []
+        missing_names: list[str] = []
+        for nm in raw_names[:4]:
+            c, err = _resolve_candidate(db, name=nm, jd_keyword=jd_kw)
+            if not c and err and err.get("ambiguous") and err.get("matches"):
+                # Pick highest-scoring match for side-by-side comparison while noting JD
+                top_cid = err["matches"][0]["candidate_id"]
+                c = db.query(Candidate).filter(Candidate.id == top_cid).first()
+            if not c:
+                missing_names.append(nm)
+                continue
+            ev = json.loads(c.evaluation_json or "{}")
+            sess = (
+                db.query(InterviewSession)
+                .filter(InterviewSession.candidate_id == c.id, InterviewSession.status == "completed")
+                .order_by(InterviewSession.completed_at.desc())
+                .first()
+            )
+            compared.append(
+                {
+                    "candidate_id": c.id,
+                    "name": c.name,
+                    "jd_title": jds_map.get(c.jd_id, ""),
+                    "overall_score": round(c.overall_score, 1),
+                    "hr_calibrated_score": c.hr_calibrated_score,
+                    "interview_score": round(sess.overall_score, 1) if sess else None,
+                    "years_experience": c.years_experience,
+                    "education_level": c.education_level,
+                    "recommendation": c.recommendation,
+                    "pipeline_status_label": PIPELINE_STATUS_LABELS.get(c.pipeline_status, c.pipeline_status),
+                    "dimensions": {
+                        str(d.get("dimension")): round(float(d.get("score", 0.0)), 1)
+                        for d in (ev.get("dimensions") or [])
+                    },
+                    "matched_skills": (ev.get("matched_skills") or [])[:6],
+                    "missing_skills": (ev.get("missing_skills") or [])[:4],
+                    "red_flags": [rf.get("category") for rf in (ev.get("red_flags") or [])[:3]],
+                }
+            )
+        if len(compared) < 2:
+            return {"ok": False, "error": f"有效匹配到的候选人不足 2 人（未找到：{', '.join(missing_names)}）。"}
+        compared.sort(key=lambda x: x["overall_score"], reverse=True)
+        return {
+            "ok": True,
+            "compared_count": len(compared),
+            "leader": compared[0]["name"],
+            "candidates": compared,
+            "missing_names": missing_names,
+        }
+
+    if tool_name == "recommend_candidates_for_jd":
+        jd = _resolve_jd_by_keyword(db, str(args.get("jd_keyword") or ""))
+        if not jd:
+            return {"ok": False, "error": "未找到目标岗位 JD"}
+        recs = recommend_existing_candidates_for_jd(db, jd, top_k=int(args.get("top_k") or 3))
+        return {
+            "ok": True,
+            "jd_id": jd.id,
+            "jd_title": jd.title,
+            "recommendations": recs,
+            "message": f"从现有人才库为岗位「{jd.title}」跨岗发掘出 {len(recs)} 位潜在匹配人选。" if recs else f"现有人才库中暂未发现与「{jd.title}」高度契合的跨岗候选人。",
+        }
+
+    if tool_name == "draft_candidate_outreach":
+        cand, err = _resolve_candidate(
+            db,
+            name=str(args.get("name") or ""),
+            jd_keyword=str(args.get("jd_keyword") or ""),
+            fallback_candidate_id=fallback_cid,
+        )
+        if not cand and err and err.get("ambiguous") and err.get("matches"):
+            # Drafting outreach copy is read-only: pick highest-scoring JD record cleanly
+            cand = db.query(Candidate).filter(Candidate.id == err["matches"][0]["candidate_id"]).first()
+        if not cand:
+            return err or {"ok": False, "error": "请指定要起草沟通话术的候选人姓名"}
+        jd = db.query(JobDescription).filter(JobDescription.id == cand.jd_id).first()
+        jd_title = jd.title if jd else "研发岗位"
+        outreach_type = str(args.get("outreach_type") or "interview_invite")
+        extra = str(args.get("extra_notes") or "").strip()
+
+        # Check if there is a recent scheduled calendar event for this candidate
+        recent_cal = (
+            db.query(FeishuEventLog)
+            .filter(FeishuEventLog.candidate_id == cand.id, FeishuEventLog.event_type == "feishu_calendar", FeishuEventLog.status == "success")
+            .order_by(FeishuEventLog.created_at.desc())
+            .first()
+        )
+        cal_payload = json.loads(recent_cal.payload_json or "{}") if recent_cal else {}
+        cal_resp = json.loads(recent_cal.response_json or "{}") if recent_cal else {}
+        ev_time = f"{cal_payload.get('start_time', '')} ~ {cal_payload.get('end_time', '')}".strip(" ~")
+        vc_url = str(cal_resp.get("vc_url") or "")
+
+        if outreach_type == "interview_invite":
+            time_line = f"• 面试时间：{ev_time}\n" if ev_time else "• 面试时间：[请确认具体时段]\n"
+            vc_line = f"• 飞书视频会议链接：{vc_url}\n" if vc_url else "• 面试方式：飞书视频面试（确认后发送会议链接）\n"
+            draft = (
+                f"【正式面试邀请函 · {jd_title}】\n"
+                f"{cand.name} 您好：\n"
+                f"非常感谢您应聘我们的「{jd_title}」岗位！您的工程实践背景与团队研发方向高度契合，我们诚挚邀请您参加技术/业务面试：\n"
+                f"{time_line}{vc_line}"
+                + (f"• 温馨提示：{extra}\n" if extra else "")
+                + "请回复确认是否方便准时参加，如需调整时间请随时告知。期待与您深入交流！"
+            )
+        elif outreach_type == "offer":
+            draft = (
+                f"【录用意向沟通 · {jd_title}】\n"
+                f"{cand.name} 您好：\n"
+                f"恭喜您顺利通过「{jd_title}」岗位的全部面试评估！面试团队对您的专业深度与项目落地能力给予了高度评价。"
+                f"我们非常期待邀请您加入团队，想约您方便的时间进一步沟通薪资方案、入职节奏与后续正式 Offer 事宜。"
+                + (f"\n补充说明：{extra}" if extra else "")
+            )
+        elif outreach_type == "talent_pool":
+            draft = (
+                f"【人才库长期关怀 · {jd_title}】\n"
+                f"{cand.name} 您好：\n"
+                f"非常感谢您此前对「{jd_title}」岗位的关注与交流！虽然当前批次名额有限，但您扎实的技术背景给我们留下了深刻印象。"
+                f"我们已将您的档案纳入核心高潜人才库，后续有高度匹配的新研发方向或岗位开放时将第一时间与您联系，期待未来合作！"
+            )
+        else:
+            draft = (
+                f"【应聘进展感谢信 · {jd_title}】\n"
+                f"{cand.name} 您好：\n"
+                f"非常感谢您抽出宝贵时间应聘「{jd_title}」岗位。经团队综合评估，您当前的经历与本岗位本阶段的细分侧重略有差异，很遗憾本次暂时无法继续推进后续流程。"
+                f"祝您求职顺利，也期待未来有更合适的机会再次合作！"
+            )
+        return {
+            "ok": True,
+            "candidate_name": cand.name,
+            "outreach_type": outreach_type,
+            "draft_text": draft,
+        }
+
     return {"ok": False, "error": f"未知工具：{tool_name}"}
 
 
@@ -1349,12 +2031,153 @@ def _run_deterministic_agent_fallback(
 
     mentioned_name = _find_mentioned_candidate_name(db, text)
     mentioned_jd_kw = _find_mentioned_jd_keyword(db, text)
+    bucket = _get_memory_bucket(chat_key)
 
-    # 1. Pasted resume analysis
+    # 0a. Check if user is replying to choose a JD for a pending staged resume ("选第1个" / "按核聚变那个筛")
+    has_pending = bool(bucket.get("last_pending_id")) or (
+        db.query(PendingResumeUpload)
+        .filter(PendingResumeUpload.status == "pending")
+        .first()
+        is not None
+    )
+    if has_pending and any(k in text for k in ("选第", "第一个", "第二个", "第三个", "第四个", "选1", "选2", "选3", "用第", "按第", "就选", "就用")):
+        rank_map = {"一": 1, "二": 2, "三": 3, "四": 4, "1": 1, "2": 2, "3": 3, "4": 4}
+        m_rank = re.search(r"(?:第|选|用)\s*([1-4一二三四])", text)
+        choice_rank = rank_map.get(m_rank.group(1)) if m_rank else None
+        confirm_args: dict[str, Any] = {}
+        if choice_rank:
+            confirm_args["choice_rank"] = choice_rank
+        if mentioned_jd_kw:
+            confirm_args["jd_keyword"] = mentioned_jd_kw
+        if confirm_args:
+            res = _call("confirm_pending_resume_jd", confirm_args)
+            if res.get("ok"):
+                return (
+                    f"✅ 已按岗位「**{res.get('jd_title', '')}**」完成深度评估！\n"
+                    f"• 候选人：**{res.get('candidate_name', '')}** — **{float(res.get('overall_score', 0)):.1f} / 10**（{res.get('recommendation', '')}）\n"
+                    f"• 已生成 {res.get('question_count', 0)} 道定制面试题，并同步写入飞书多维表格与推送审批卡片！",
+                    tools_used,
+                )
+            return f"⚠️ {res.get('error') or '未能确认岗位'}", tools_used
+
+    # 0b. Data Flywheel insights (placed before memory-list so "查看数据飞轮与长期记忆" shows both!)
+    if any(k in text for k in ("数据飞轮", "飞轮", "一致率", "学到什么")):
+        res = _call("get_flywheel_insights", {"jd_keyword": mentioned_jd_kw})
+        agr = f"{res['ai_hr_agreement_rate']}%" if res.get("ai_hr_agreement_rate") is not None else "待积累校准样本"
+        w_str = " / ".join(f"{k} {int(round(v * 100))}%" for k, v in (res.get("active_weights") or {}).items())
+        mem_lines = ""
+        if res.get("org_memories"):
+            mem_lines = "\n🧠 **已沉淀长期偏好记忆**：\n" + "\n".join(
+                f"• [{m['category']}] {m['content']}" for m in res["org_memories"][:5]
+            )
+        return (
+            f"🔄 **HirePilot 数据飞轮实时状态**（{res.get('jd_title')}）\n"
+            f"• 当前阶段：**{res.get('flywheel_stage')}**\n"
+            f"• 累计飞轮信号：**{res.get('total_signals', 0)}** 条（HR 校准 {res.get('total_calibrations', 0)} · 好题反馈 {res.get('total_question_ratings', 0)} · 长期偏好记忆 {res.get('total_memories', 0)}）\n"
+            f"• AI-HR 评分一致率：**{agr}**\n"
+            f"• 当前生效五维权重：{w_str}"
+            f"{mem_lines}",
+            tools_used,
+        )
+
+    # 0c. Persistent long-term memory: save / list / forget
+    if any(k in text for k in ("记住", "记一下", "以后按这个标准", "沉淀一条偏好", "偏好规则")):
+        mem_content = re.sub(r"^(?:请)?(?:帮我)?(?:记住|记一下|沉淀一条偏好)[：:，,\s]*", "", text).strip() or text
+        cat = (
+            "scheduling_preference"
+            if any(k in text for k in ("约面", "日程", "周", "上午", "下午", "时间"))
+            else ("interview_rule" if any(k in text for k in ("出题", "面试题", "追问")) else "hiring_preference")
+        )
+        res = _call("save_org_memory", {"content": mem_content, "category": cat, "jd_keyword": mentioned_jd_kw})
+        return (f"🧠 {res['message']}" if res.get("ok") else f"⚠️ {res.get('error')}"), tools_used
+
+    if any(k in text for k in ("你记住了", "记住哪些", "长期记忆", "偏好列表", "查看记忆")):
+        res = _call("list_org_memories", {"jd_keyword": mentioned_jd_kw})
+        mems = res.get("memories") or []
+        if not mems:
+            return "🧠 目前还没有沉淀长期记忆规则。你可以直接对我说「记住：核聚变岗位重点看确定性工程与物理仿真」。", tools_used
+        lines = [f"{i}. [{m['jd_title']}·{m['category']}] {m['content']}" for i, m in enumerate(mems[:10], start=1)]
+        return f"🧠 **当前已持久化的长期记忆（共 {len(mems)} 条）**：\n" + "\n".join(lines), tools_used
+
+    if any(k in text for k in ("忘掉", "遗忘", "删除记忆")) and any(k in text for k in ("记忆", "偏好", "规则")):
+        kw = re.sub(r".*(?:忘掉|遗忘|删除记忆)(?:关于)?", "", text).replace("的偏好", "").replace("的规则", "").replace("记忆", "").strip()
+        res = _call("delete_org_memory", {"keyword": kw})
+        return (f"🧠 {res['message']}" if res.get("ok") else f"⚠️ {res.get('message')}"), tools_used
+
+    if any(k in text for k in ("取消默认岗位", "解锁默认岗位", "关闭默认岗位", "以后先问我选")):
+        res = _call("clear_active_job", {})
+        return f"✅ {res['message']}", tools_used
+
+    # 0d. Candidate comparison
+    if any(k in text for k in ("对比", "比较", "PK", "pk")):
+        all_names = [c.name for c in db.query(Candidate).order_by(Candidate.overall_score.desc()).all() if c.name and c.name in text]
+        unique_names = list(dict.fromkeys(all_names))
+        if len(unique_names) >= 2:
+            res = _call("compare_candidates", {"candidate_names": unique_names[:4], "jd_keyword": mentioned_jd_kw})
+            if res.get("ok"):
+                lines = [
+                    f"• **{c['name']}**（{c['jd_title']}）— 综合 **{c['overall_score']:.1f}/10** | {c['years_experience']:g}年/{c['education_level']} | 状态：{c['pipeline_status_label']} | 命中：{'、'.join(c['matched_skills'][:4])}"
+                    for c in res["candidates"]
+                ]
+                return f"⚖️ **候选人横向对比（综合领跑：{res['leader']}）**\n" + "\n".join(lines), tools_used
+
+    # 0e. Cross-JD talent rediscovery ("捞人")
+    if any(k in text for k in ("捞人", "现有人才库", "历史候选人", "跨岗推荐")):
+        res = _call("recommend_candidates_for_jd", {"jd_keyword": mentioned_jd_kw, "top_k": 3})
+        if res.get("ok"):
+            recs = res.get("recommendations") or []
+            if not recs:
+                return f"🔍 {res['message']}", tools_used
+            lines = [
+                f"{i}. **{r['name']}**（原投「{r['source_jd_title']}」）— 跨岗预估 **{r['estimated_score']:.1f}/10（{r['match_pct']}%）** · 命中：{'、'.join(r['matched_skills'][:4])}"
+                for i, r in enumerate(recs, start=1)
+            ]
+            return f"🔍 **{res['message']}**\n" + "\n".join(lines), tools_used
+
+    # 0f. Draft candidate outreach copy
+    if any(k in text for k in ("邀请函", "邀约文案", "感谢信", "拒信", "关怀话术", "offer话术", "录用话术")):
+        otype = (
+            "rejection"
+            if any(k in text for k in ("感谢信", "拒信"))
+            else ("talent_pool" if "关怀" in text else ("offer" if any(k in text for k in ("offer", "录用")) else "interview_invite"))
+        )
+        res = _call("draft_candidate_outreach", {"name": mentioned_name, "outreach_type": otype, "jd_keyword": mentioned_jd_kw})
+        return (res["draft_text"] if res.get("ok") else f"⚠️ {res.get('error')}"), tools_used
+
+    # 1a. Auto-detect pasted JD text -> create new JobDescription!
+    if len(text) >= 40 and classify_uploaded_document("", text)["doc_type"] == "jd":
+        res = _call("create_job_description", {"raw_text": text, "set_as_active": False})
+        if res.get("ok"):
+            talent_lines = ""
+            if res.get("top_talent_rediscovery"):
+                talent_lines = "\n🔍 **现有人才库跨岗捞人推荐**：\n" + "\n".join(
+                    f"• **{t['name']}**（原投「{t['source_jd_title']}」）— 预估 **{t['estimated_score']:.1f}/10（{t['match_pct']}%）**"
+                    for t in res["top_talent_rediscovery"]
+                )
+            return (
+                f"📋 {res['message']}\n"
+                f"• 必备技能：{', '.join(res.get('must_have_skills') or []) or '已解析'}\n"
+                f"• 经验/学历：{res.get('min_years', 0)}年+ / {res.get('education_requirement') or '不限'}"
+                f"{talent_lines}",
+                tools_used,
+            )
+        return f"⚠️ 建岗失败：{res.get('error')}", tools_used
+
+    # 1b. Pasted resume analysis (auto-routes to multi-JD selection if no JD locked & >= 2 JDs!)
     if len(text) >= 60 and any(k in text for k in ("工作经历", "教育背景", "项目经历", "本科", "硕士", "博士")) and any(
         k in text for k in ("分析", "评估", "简历", "打分", "筛")
     ):
-        res = _call("analyze_resume_text", {"resume_text": text, "push_card": True})
+        res = _call("analyze_resume_text", {"resume_text": text, "jd_keyword": mentioned_jd_kw, "push_card": True})
+        if res.get("awaiting_jd_selection"):
+            opts = "\n".join(
+                f"{it['rank']}. **{it['jd_title']}** — 初估匹配度 **{it['match_score']:.1f}/10（{it['match_pct']}%）** · 命中：{'、'.join(it.get('matched_skills', [])[:4]) or '综合匹配'}"
+                for it in (res.get("ranked_jds") or [])
+            )
+            return (
+                f"🎯 已识别候选人简历「**{res['candidate_preview'].get('name', '新候选人')}**」，当前未锁定默认岗位，为您推荐最匹配的岗位选项：\n"
+                f"{opts}\n\n请直接点击卡片按钮或回复「选第1个 / 按XX岗位筛」开始深度评估与 12 道定制出题！",
+                tools_used,
+            )
         if res.get("ok"):
             return (
                 f"✅ 已完成简历智能分析并入库：\n"
@@ -1548,10 +2371,19 @@ def _build_agent_system_prompt(db: Session, chat_key: str, operator_open_id: str
     now = datetime.now(CN_TZ)
     weekday_cn = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"][now.weekday()]
     active_jd = resolve_feishu_active_jd(db)
+    locked_jd = bool(settings.feishu_active_jd_id.strip())
     bucket = _get_memory_bucket(chat_key)
+    persisted_memories = list_agent_memories(db, limit=10)
+    latest_pending = (
+        db.query(PendingResumeUpload)
+        .filter(PendingResumeUpload.status == "pending")
+        .order_by(PendingResumeUpload.created_at.desc())
+        .first()
+    )
+
     ctx_lines = [
         f"- 当前北京时间：{now.strftime('%Y-%m-%d %H:%M')}（{weekday_cn}，Asia/Shanghai）",
-        f"- 当前默认筛岗 JD：{active_jd.title if active_jd else '未设置'}（ID: {active_jd.id if active_jd else ''}）",
+        f"- 筛岗模式：{'已锁定默认岗位「' + active_jd.title + '」' if (locked_jd and active_jd) else '智能多岗匹配反问模式（未锁定默认岗位，收简历会反问选岗）'}",
         f"- 飞书实时多维表格：{'已绑定开启自动原地维护' if settings.is_feishu_bitable_configured else '未绑定'}",
         f"- 飞书企业应用状态：{'Live 在线' if settings.is_feishu_app_configured else '演示沙盒模式'}",
         f"- 当前对话用户 open_id：{operator_open_id or '未知'}",
@@ -1562,20 +2394,34 @@ def _build_agent_system_prompt(db: Session, chat_key: str, operator_open_id: str
         )
     if bucket.get("last_event_id"):
         ctx_lines.append(f"- 上文最近提及的日程 event_id：{bucket['last_event_id']}")
+    if latest_pending:
+        opts = json.loads(latest_pending.ranked_jds_json or "[]")
+        opts_str = "；".join(f"{o['rank']}.{o['jd_title']}({o['match_pct']}%)" for o in opts[:4])
+        ctx_lines.append(
+            f"- 待确认岗位的暂存简历：{latest_pending.candidate_preview_name}（pending_id: {latest_pending.id} · 推荐选项：{opts_str}）"
+        )
+
+    mem_block = ""
+    if persisted_memories:
+        mem_lines = [f"  * [{m['jd_title']}·{m['category']}] {m['content']}" for m in persisted_memories[:8]]
+        mem_block = "\n\n【团队长期持久化记忆（须持续遵守）】\n" + "\n".join(mem_lines)
 
     return (
-        "你是 **HirePilot AI 飞书智能招聘助手 Agent**，正在飞书私聊/群聊中直接为 HR 与面试官服务。\n"
-        "你可以调用提供的工具完成：简历分析、生成飞书云文档报告（题本/综合录用评审单/招聘汇总报告）、"
-        "查询/修改/批量更新/删除候选人并原地同步飞书多维表格、推送交互审批卡片、以及飞书日历忙闲查询/约面/改期/取消日程。\n\n"
+        "你是 **HirePilot AI 飞书自进化智能招聘 Agent**，正在飞书私聊/群聊中直接为 HR 与面试官服务。\n"
+        "你可以调用工具完成：自动识别岗位 JD 建岗并跨岗捞人、未定岗简历多岗预匹配反问、完整简历解析打分、"
+        "生成 3 类飞书云文档报告（题本/综合录用评审单/招聘汇总报告）、实时原地维护飞书多维表格、"
+        "飞书日历忙闲查询/约面/改期/取消、沉淀与检索长期组织记忆、驱动数据飞轮（校准/好题点赞踩/五维权重重算）、"
+        "候选人横向对比与起草面试邀约/拒信话术。\n\n"
         "【当前实时上下文】\n"
         + "\n".join(ctx_lines)
+        + mem_block
         + "\n\n【严格工作原则】\n"
-        "1. **绝不编造数据**：任何候选人分数、状态、云文档链接、视频会议链接、空闲时段都必须通过调用工具获取真实结果。\n"
-        "2. **多步自主编排**：如果用户一句话包含多个动作（例如「把赵博推进正式面试，打9.2分，再出个评审报告，顺便看我明天什么时候空」），请依次调用所有对应工具把事情一步办妥。\n"
-        "3. **时间精确换算**：预约/改期日程时，务必依据上面的「当前北京时间」把“明天下午3点”“后天上午10点”等相对时间准确换算成 `YYYY-MM-DD HH:MM` 格式再传入工具。\n"
-        "4. **约面策略**：若用户明确说了具体时间，直接调用 `schedule_interview`；若用户没说具体时间（如“帮他约一场一面”或“找个明天最早的空档”），先调用 `check_calendar_freebusy` 查看真实无冲突空档——如果用户说了“直接约最早空档”则立即接着调用 `schedule_interview`，否则列出 3 个推荐空档请用户确认。\n"
-        "5. **权限提示诚实透明**：如果日历工具返回 `permission_missing=true`，如实告知用户需在飞书开放平台勾选 `calendar:calendar` 权限并发布版本，不要伪造日程成功。\n"
-        "6. **回复风格**：简洁清晰、面向飞书聊天阅读，关键链接（飞书云文档/多维表格/视频会议）直接完整贴出方便点击，使用统一 0–10 分制。"
+        "1. **绝不编造数据**：任何候选人分数、状态、云文档链接、视频会议链接、空闲时段、飞轮数据都必须通过调用工具获取真实结果。\n"
+        "2. **自动识别 JD 与简历**：用户发来一段岗位职责/任职要求时调用 `create_job_description` 建岗并回报人才库跨岗捞人结果；用户发来简历且未指明岗位时，若当前处于未锁定默认岗位模式，调用 `analyze_resume_text` 或 `match_resume_to_jds` 列出 Top 匹配岗位及匹配度反问用户；若用户接着回复“选第1个/用XX岗”，立即调用 `confirm_pending_resume_jd` 完成深度评估。\n"
+        "3. **主动沉淀长期记忆与驱动飞轮**：当用户表达长期用人偏好（如“以后重点看…”）、面试习惯（如“周三下午不约面”）时，主动调用 `save_org_memory` 持久化保存；修改 HR 校准分/点赞踩题目/调整岗位权重后，告知用户数据飞轮已同步更新。\n"
+        "4. **多步自主编排**：如果用户一句话包含多个动作，请依次调用所有对应工具把事情一步办妥。\n"
+        "5. **时间精确换算与约面**：依据「当前北京时间」将相对时间准确换算为 `YYYY-MM-DD HH:MM`；若用户未定具体时间先查 `check_calendar_freebusy`；若日历工具返回 `permission_missing=true`，如实提示需在飞书后台开通 `calendar:calendar` 权限。\n"
+        "6. **回复风格**：简洁清晰、面向飞书聊天阅读，关键链接完整贴出，统一使用 0–10 分制。"
     )
 
 
@@ -1591,7 +2437,8 @@ def run_feishu_copilot_agent(
     """Run the natural-language Feishu Hiring Copilot Agent with native LLM Tool Calling + fallback."""
     clean_text = re.sub(r"<at\b[^>]*>.*?</at>", " ", text or "", flags=re.IGNORECASE)
     clean_text = re.sub(r"@_user_\d+", " ", clean_text).replace("@HirePilot", " ").replace("@招聘助手", " ")
-    clean_text = re.sub(r"\s+", " ", clean_text).strip()
+    # Preserve newlines so multi-line pasted JDs & resumes parse titles/sections cleanly!
+    clean_text = "\n".join(re.sub(r"[ \t]+", " ", ln).strip() for ln in clean_text.splitlines()).strip()
     if not clean_text:
         clean_text = "你好"
 

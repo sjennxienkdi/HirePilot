@@ -40,7 +40,7 @@ import httpx
 from sqlalchemy.orm import Session
 
 from backend.core.config import persist_env_values, settings
-from backend.models.orm import Candidate, FeishuEventLog, InterviewSession, JobDescription
+from backend.models.orm import Candidate, FeishuEventLog, InterviewSession, JobDescription, PendingResumeUpload
 
 
 CN_TZ = timezone(timedelta(hours=8))
@@ -383,6 +383,411 @@ def build_recruiting_summary_markdown(
 # ============================================================
 # 2. Feishu Card JSON 2.0 Builders (Real Callback + Inline Update)
 # ============================================================
+
+def build_jd_selection_card(
+    pending: PendingResumeUpload,
+    ranked_jds: list[dict[str, Any]],
+    candidate_preview: dict[str, Any] | None = None,
+    *,
+    operator_note: str = "",
+) -> dict[str, Any]:
+    """Build Feishu Card JSON 2.0 asking HR to choose the target JD with pre-computed match scores & %."""
+    preview = candidate_preview or {}
+    cand_name = pending.candidate_preview_name or str(preview.get("name") or "新简历候选人")
+    exp_yr = preview.get("years_experience")
+    edu = str(preview.get("education_level") or "")
+    skills = list(preview.get("skills") or [])[:6]
+    meta_parts = []
+    if edu:
+        meta_parts.append(edu)
+    if exp_yr:
+        meta_parts.append(f"{float(exp_yr):g} 年经验")
+    if skills:
+        meta_parts.append("技能：" + " / ".join(skills))
+    meta_line = " · ".join(meta_parts) or f"来源文件：{pending.filename}"
+
+    rank_lines: list[str] = []
+    for item in ranked_jds[:4]:
+        matched_s = "、".join((item.get("matched_skills") or [])[:4]) or "综合语义匹配"
+        rank_lines.append(
+            f"**{item['rank']}. {item['jd_title']}**（{item.get('department', '')}）\n"
+            f"   初估匹配度：**{float(item['match_score']):.1f} / 10（{int(item['match_pct'])}%）** · 命中：{matched_s}"
+        )
+
+    is_done = bool(operator_note)
+    btn_columns: list[dict[str, Any]] = []
+    for idx, item in enumerate(ranked_jds[:3]):
+        short_title = str(item["jd_title"])
+        if len(short_title) > 12:
+            short_title = short_title[:12] + "…"
+        btn_columns.append(
+            {
+                "tag": "column",
+                "width": "auto",
+                "elements": [
+                    _make_callback_button(
+                        f"🎯 {item['rank']}. {short_title} ({int(item['match_pct'])}%)",
+                        btn_type="primary" if idx == 0 else "default",
+                        disabled=is_done,
+                        value={
+                            "action": "select_pending_jd",
+                            "pending_id": pending.id,
+                            "jd_id": item["jd_id"],
+                            "jd_title": item["jd_title"],
+                        },
+                    )
+                ],
+            }
+        )
+
+    elements: list[dict[str, Any]] = [
+        {"tag": "markdown", "content": f"**候选人初探**：**{cand_name}**（{meta_line}）"},
+        {"tag": "hr"},
+        {
+            "tag": "markdown",
+            "content": "**当前未锁定默认投递岗位，AI 已快速为您匹配出最契合的候选岗位（0–10 分制）：**\n"
+            + ("\n".join(rank_lines) if rank_lines else "暂无匹配岗位"),
+        },
+        {"tag": "hr"},
+    ]
+
+    if operator_note:
+        elements.append({"tag": "markdown", "content": operator_note})
+
+    if btn_columns:
+        elements.append(
+            {
+                "tag": "column_set",
+                "flex_mode": "none",
+                "horizontal_spacing": "small",
+                "columns": btn_columns,
+            }
+        )
+
+    if len(ranked_jds) >= 4:
+        fourth = ranked_jds[3]
+        s4 = str(fourth["jd_title"])[:16]
+        elements.append(
+            {
+                "tag": "column_set",
+                "flex_mode": "none",
+                "horizontal_spacing": "small",
+                "columns": [
+                    {
+                        "tag": "column",
+                        "width": "auto",
+                        "elements": [
+                            _make_callback_button(
+                                f"🎯 4. {s4} ({int(fourth['match_pct'])}%)",
+                                btn_type="default",
+                                disabled=is_done,
+                                value={
+                                    "action": "select_pending_jd",
+                                    "pending_id": pending.id,
+                                    "jd_id": fourth["jd_id"],
+                                    "jd_title": fourth["jd_title"],
+                                },
+                            )
+                        ],
+                    }
+                ],
+            }
+        )
+
+    elements.append(
+        {
+            "tag": "markdown",
+            "content": (
+                f"<font color='grey'>💡 可直接点击上方按钮，或回复「选第1个 / 按XX岗位筛」启动完整深度评估与 12 道自反思出题；"
+                f"若要投递新岗位，直接发 JD 给我即可新建。· 暂存编号：{pending.id}</font>"
+            ),
+        }
+    )
+
+    return {
+        "msg_type": "interactive",
+        "card": {
+            "schema": "2.0",
+            "config": {"wide_screen_mode": True, "update_multi": True},
+            "header": {
+                "template": "green" if is_done else "blue",
+                "title": {"tag": "plain_text", "content": f"🎯 请确认简历投递岗位 · {cand_name}"},
+                "subtitle": {
+                    "tag": "plain_text",
+                    "content": f"来源文件：{pending.filename} | 已为您按匹配度排序 Top {min(4, len(ranked_jds))} 岗位",
+                },
+            },
+            "body": {"elements": elements},
+        },
+    }
+
+
+def build_jd_created_card(
+    jd: JobDescription,
+    parsed_jd: dict[str, Any],
+    top_talent: list[dict[str, Any]] | None = None,
+    *,
+    is_active: bool = False,
+    operator_note: str = "",
+) -> dict[str, Any]:
+    """Build Feishu Card JSON 2.0 confirming auto-created JD + cross-JD talent rediscovery suggestions."""
+    must_skills = " / ".join((parsed_jd.get("must_have_skills") or [])[:8]) or "已结构化解析"
+    nice_skills = " / ".join((parsed_jd.get("nice_to_have_skills") or [])[:5]) or "无"
+    min_yr = parsed_jd.get("min_years", parsed_jd.get("min_years_experience", 0))
+    edu = parsed_jd.get("education_requirement") or "不限"
+
+    elements: list[dict[str, Any]] = [
+        {
+            "tag": "markdown",
+            "content": (
+                f"**岗位名称**：{jd.title}\n"
+                f"**所属部门**：{jd.department} | **经验/学历要求**：{min_yr} 年+ · {edu}\n"
+                f"**必备技能**：{must_skills}\n"
+                f"**加分项**：{nice_skills}"
+            ),
+        },
+    ]
+
+    if top_talent:
+        t_lines = [
+            f"• **{t['name']}**（原投「{t['source_jd_title']}」）— 跨岗预估 **{t['estimated_score']:.1f}/10（{t['match_pct']}%）** · 命中：{'、'.join(t['matched_skills'][:4]) or '核心技能'}"
+            for t in top_talent[:3]
+        ]
+        elements.extend(
+            [
+                {"tag": "hr"},
+                {
+                    "tag": "markdown",
+                    "content": "**🔍 现有人才库主动捞人推荐（跨岗匹配 Top 3）**\n" + "\n".join(t_lines),
+                },
+            ]
+        )
+
+    elements.append({"tag": "hr"})
+    if operator_note:
+        elements.append({"tag": "markdown", "content": operator_note})
+
+    elements.append(
+        {
+            "tag": "column_set",
+            "flex_mode": "none",
+            "horizontal_spacing": "small",
+            "columns": [
+                {
+                    "tag": "column",
+                    "width": "auto",
+                    "elements": [
+                        _make_callback_button(
+                            "✅ 已设为默认筛岗 JD" if is_active else "📌 设为默认筛岗岗位",
+                            btn_type="primary" if not is_active else "default",
+                            disabled=is_active,
+                            value={"action": "set_active_jd", "jd_id": jd.id, "jd_title": jd.title},
+                        )
+                    ],
+                }
+            ],
+        }
+    )
+    elements.append(
+        {
+            "tag": "markdown",
+            "content": f"<font color='grey'>由 HirePilot AI 自动识别建岗 · JD ID: {jd.id}（直接回复「帮我把推荐的某某按新岗位重筛」即可捞人）</font>",
+        }
+    )
+
+    return {
+        "msg_type": "interactive",
+        "card": {
+            "schema": "2.0",
+            "config": {"wide_screen_mode": True, "update_multi": True},
+            "header": {
+                "template": "green",
+                "title": {"tag": "plain_text", "content": f"📋 已识别并建立新岗位 JD · {jd.title}"},
+                "subtitle": {
+                    "tag": "plain_text",
+                    "content": f"部门：{jd.department} | 现有人才库发现 {len(top_talent or [])} 位潜在匹配人选",
+                },
+            },
+            "body": {"elements": elements},
+        },
+    }
+
+
+def classify_uploaded_document(filename: str, text: str) -> dict[str, Any]:
+    """Classify an uploaded file or pasted document as either a Job Description (`jd`) or a Resume (`resume`)."""
+    fn_low = (filename or "").lower()
+    raw = (text or "").strip()
+    signals: list[str] = []
+    jd_score = 0
+    resume_score = 0
+
+    if any(k in fn_low for k in ("jd", "岗位", "职位", "招聘", "需求", "job_desc", "jobdescription")):
+        jd_score += 4
+        signals.append("filename:jd")
+    if any(k in fn_low for k in ("简历", "resume", "cv", "履历")):
+        resume_score += 4
+        signals.append("filename:resume")
+
+    jd_markers = ("岗位职责", "任职要求", "工作职责", "职位描述", "岗位描述", "招聘岗位", "岗位要求", "任职资格", "职位要求", "岗位名称")
+    resume_markers = ("个人简历", "教育背景", "教育经历", "工作经历", "实习经历", "项目经历", "求职意向", "自我评价", "在校经历", "获奖经历")
+
+    for m in jd_markers:
+        if m in raw:
+            jd_score += 2
+            signals.append(f"jd:{m}")
+    for m in resume_markers:
+        if m in raw:
+            resume_score += 2
+            signals.append(f"resume:{m}")
+
+    if "加分项" in raw and ("岗位" in raw or "负责" in raw or "熟悉" in raw):
+        jd_score += 1
+    if re.search(r"(?<!\d)1[3-9]\d{9}(?!\d)", raw):
+        resume_score += 2
+        signals.append("resume:phone")
+    if re.search(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", raw):
+        resume_score += 1
+        signals.append("resume:email")
+    if re.search(r"20\d{2}[./-]\d{1,2}\s*[-~至—]\s*(?:20\d{2}|至今)", raw):
+        resume_score += 2
+        signals.append("resume:timeline")
+
+    doc_type = "jd" if jd_score > resume_score and jd_score >= 3 else "resume"
+    total = max(1, jd_score + resume_score)
+    confidence = round(max(jd_score, resume_score) / total, 2)
+    return {
+        "doc_type": doc_type,
+        "confidence": confidence,
+        "jd_score": jd_score,
+        "resume_score": resume_score,
+        "signals": signals[:8],
+    }
+
+
+def rank_jds_for_resume(
+    db: Session,
+    resume_text: str,
+    filename: str = "",
+    *,
+    top_k: int = 4,
+) -> dict[str, Any]:
+    """Fast (<100ms) deterministic multi-JD pre-matching engine returning Top-K JDs with 0–10 score & %."""
+    from backend.agents.local_intelligence import demo_match_and_score, demo_parse_resume
+    from backend.harness.grounding import calibrate_evaluation
+    from backend.models.schemas import ParsedJD
+    from backend.services.flywheel import get_jd_active_weights
+
+    parsed_resume = demo_parse_resume(resume_text, filename)
+    jds = db.query(JobDescription).order_by(JobDescription.created_at.desc()).all()
+    ranked: list[dict[str, Any]] = []
+    for jd in jds:
+        try:
+            p_jd = ParsedJD.model_validate(json.loads(jd.parsed_json or "{}"))
+        except Exception:
+            p_jd = ParsedJD(title=jd.title, department=jd.department)
+        raw_ev = demo_match_and_score(
+            p_jd,
+            parsed_resume,
+            resume_text,
+            rag_chunks=[],
+            raw_jd_text=jd.raw_text,
+        )
+        active_w, has_custom = get_jd_active_weights(jd)
+        cal, _cal_meta = calibrate_evaluation(
+            raw_ev,
+            resume_text,
+            semantic_similarity=0.75,
+            custom_weights=active_w if has_custom else None,
+        )
+        score = round(float(cal.overall_score), 1)
+        ranked.append(
+            {
+                "jd_id": jd.id,
+                "jd_title": jd.title,
+                "department": jd.department,
+                "match_score": score,
+                "match_pct": int(round(max(0.0, min(100.0, score * 10.0)))),
+                "recommendation": cal.recommendation,
+                "matched_skills": list(cal.matched_skills or [])[:6],
+                "missing_skills": list(cal.missing_skills or [])[:4],
+            }
+        )
+
+    ranked.sort(key=lambda x: x["match_score"], reverse=True)
+    for idx, item in enumerate(ranked, start=1):
+        item["rank"] = idx
+
+    return {
+        "candidate_preview": {
+            "name": parsed_resume.name,
+            "years_experience": parsed_resume.years_experience,
+            "education_level": parsed_resume.education_level,
+            "skills": list(parsed_resume.skills or [])[:8],
+        },
+        "ranked_jds": ranked[: max(1, top_k)],
+        "total_jds_evaluated": len(ranked),
+    }
+
+
+def recommend_existing_candidates_for_jd(
+    db: Session,
+    jd: JobDescription,
+    *,
+    top_k: int = 3,
+    min_score: float = 6.0,
+) -> list[dict[str, Any]]:
+    """Cross-JD talent rediscovery: score unique historical candidates from other JDs against a target JD."""
+    from backend.agents.local_intelligence import demo_match_and_score, demo_parse_resume
+    from backend.harness.grounding import calibrate_evaluation
+    from backend.models.schemas import ParsedJD, ParsedResume
+    from backend.services.flywheel import get_jd_active_weights
+
+    try:
+        p_jd = ParsedJD.model_validate(json.loads(jd.parsed_json or "{}"))
+    except Exception:
+        p_jd = ParsedJD(title=jd.title, department=jd.department)
+    active_w, has_custom = get_jd_active_weights(jd)
+    jds_map = {j.id: j.title for j in db.query(JobDescription).all()}
+
+    existing_in_target = {
+        c.name.strip() for c in db.query(Candidate).filter(Candidate.jd_id == jd.id).all() if c.name
+    }
+    seen_people: set[str] = set()
+    recs: list[dict[str, Any]] = []
+
+    for cand in db.query(Candidate).filter(Candidate.jd_id != jd.id).order_by(Candidate.overall_score.desc()).all():
+        person_key = (cand.email or cand.phone or cand.name or cand.id).strip().lower()
+        if cand.name.strip() in existing_in_target or person_key in seen_people:
+            continue
+        seen_people.add(person_key)
+        try:
+            p_res = ParsedResume.model_validate(json.loads(cand.parsed_json or "{}"))
+        except Exception:
+            p_res = demo_parse_resume(cand.raw_text, cand.source_filename)
+        raw_ev = demo_match_and_score(p_jd, p_res, cand.raw_text, rag_chunks=[], raw_jd_text=jd.raw_text)
+        cal, _cal_meta = calibrate_evaluation(
+            raw_ev,
+            cand.raw_text,
+            semantic_similarity=0.75,
+            custom_weights=active_w if has_custom else None,
+        )
+        est = round(float(cal.overall_score), 1)
+        if est >= min_score:
+            recs.append(
+                {
+                    "candidate_id": cand.id,
+                    "name": cand.name,
+                    "source_jd_title": jds_map.get(cand.jd_id, ""),
+                    "current_status_label": PIPELINE_STATUS_LABELS.get(cand.pipeline_status, cand.pipeline_status),
+                    "estimated_score": est,
+                    "match_pct": int(round(max(0.0, min(100.0, est * 10.0)))),
+                    "matched_skills": list(cal.matched_skills or [])[:6],
+                }
+            )
+
+    recs.sort(key=lambda x: x["estimated_score"], reverse=True)
+    return recs[: max(1, top_k)]
+
 
 def _make_callback_button(
     text: str,
@@ -2562,6 +2967,99 @@ def handle_card_callback(
     open_message_id = str(context_obj.get("open_message_id") or body.get("open_message_id") or "")
     open_chat_id = str(context_obj.get("open_chat_id") or body.get("open_chat_id") or settings.feishu_default_chat_id or "")
 
+    # Special card action 1: User clicked a JD option button on the Multi-JD Disambiguation Card!
+    if action == "select_pending_jd":
+        pending_id = str(action_value.get("pending_id") or "").strip()
+        target_jd_id = str(action_value.get("jd_id") or "").strip()
+        pend = db.query(PendingResumeUpload).filter(PendingResumeUpload.id == pending_id).first()
+        if not pend:
+            return {"toast": {"type": "error", "content": "未找到该待筛选简历记录，请重新发送简历文件。"}}
+        if pend.status == "completed":
+            return {"toast": {"type": "info", "content": "该份简历已完成岗位确认与筛选，无需重复点击。"}}
+        target_jd = db.query(JobDescription).filter(JobDescription.id == target_jd_id).first()
+        if not target_jd:
+            return {"toast": {"type": "error", "content": "所选岗位 JD 不存在，请刷新后再试。"}}
+
+        ranked = json.loads(pend.ranked_jds_json or "[]")
+        done_note = (
+            f"✅ **已由 {operator} 确认投递岗位为「{target_jd.title}」**（{_now_cn_str()}）\n"
+            f"正在执行 LangGraph 深度评估、原文证据核验、12 道自反思出题与多维表格同步，结果卡片即将送达..."
+        )
+        updated_card = build_jd_selection_card(pend, ranked, operator_note=done_note)["card"]
+
+        if effective_mode == "live" and run_background_post_actions:
+            def _bg_finalize():
+                from backend.core import database as db_module
+                from backend.services.feishu_ws import finalize_pending_resume_screening
+
+                with db_module.SessionLocal() as bg_db:
+                    finalize_pending_resume_screening(
+                        bg_db,
+                        pending_id=pending_id,
+                        jd_id=target_jd_id,
+                        operator=operator,
+                        chat_id=open_chat_id or pend.chat_id,
+                        reply_message_id=pend.reply_message_id or open_message_id,
+                        mode="live",
+                    )
+
+            threading.Thread(target=_bg_finalize, daemon=True).start()
+            return {
+                "ok": True,
+                "pending_id": pending_id,
+                "selected_jd_id": target_jd.id,
+                "toast": {"type": "success", "content": f"已选定「{target_jd.title}」，正在深度分析简历！"},
+                "card": {"type": "raw", "data": updated_card},
+            }
+
+        from backend.services.feishu_ws import finalize_pending_resume_screening
+
+        fin_res = finalize_pending_resume_screening(
+            db,
+            pending_id=pending_id,
+            jd_id=target_jd_id,
+            operator=operator,
+            chat_id=open_chat_id or pend.chat_id,
+            reply_message_id=pend.reply_message_id or open_message_id,
+            mode=effective_mode,
+        )
+        return {
+            "ok": fin_res.get("ok", True),
+            "pending_id": pending_id,
+            "selected_jd_id": target_jd.id,
+            "candidate_id": fin_res.get("candidate_id", ""),
+            "screening_result": fin_res,
+            "toast": {
+                "type": "success",
+                "content": f"已按「{target_jd.title}」完成简历筛选（{fin_res.get('overall_score', 0):.1f}/10）！",
+            },
+            "card": {"type": "raw", "data": updated_card},
+        }
+
+    # Special card action 2: User clicked "设为默认筛岗岗位" on an auto-created JD card!
+    if action == "set_active_jd":
+        target_jd_id = str(action_value.get("jd_id") or "").strip()
+        target_jd = db.query(JobDescription).filter(JobDescription.id == target_jd_id).first()
+        if not target_jd:
+            return {"toast": {"type": "error", "content": "未找到目标岗位 JD"}}
+        settings.feishu_active_jd_id = target_jd.id
+        try:
+            persist_env_values({"FEISHU_ACTIVE_JD_ID": target_jd.id})
+        except Exception:
+            pass
+        parsed_jd_dict = json.loads(target_jd.parsed_json or "{}")
+        top_talent = recommend_existing_candidates_for_jd(db, target_jd, top_k=3)
+        note = f"✅ **已由 {operator} 设为当前默认筛岗岗位**（{_now_cn_str()}）· 后续拖入简历将自动按此岗位直筛"
+        updated_card = build_jd_created_card(
+            target_jd, parsed_jd_dict, top_talent, is_active=True, operator_note=note
+        )["card"]
+        return {
+            "ok": True,
+            "active_jd_id": target_jd.id,
+            "toast": {"type": "success", "content": f"已将「{target_jd.title}」设为默认筛岗岗位！"},
+            "card": {"type": "raw", "data": updated_card},
+        }
+
     if not candidate_id or (action not in PIPELINE_STATUS_LABELS and action != "generate_doc"):
         return {"toast": {"type": "warning", "content": "无效的审批指令或候选人 ID"}}
 
@@ -2783,15 +3281,19 @@ def handle_chatops_command(
     active_jd = resolve_feishu_active_jd(db)
 
     if cmd.lower() in ("", "/帮助", "帮助", "help", "/help", "你好", "您好", "hi", "hello", "在吗", "开始", "菜单"):
-        active_jd_line = f"\n📌 当前默认筛岗 JD：**{active_jd.title}**" if active_jd else ""
+        mode_line = (
+            f"\n📌 当前模式：已锁定默认岗位「**{active_jd.title}**」（说「取消默认岗位」可切回多岗智能反问模式）"
+            if (settings.feishu_active_jd_id.strip() and active_jd)
+            else "\n📌 当前模式：**智能多岗匹配反问模式**（发简历会自动计算与各 JD 的匹配度并弹选项卡片请你确认）"
+        )
         reply = (
-            "🤖 **你好！我是 HirePilot 飞书自然语言招聘 Agent**（私聊直接说大白话即可，也兼容 `/命令`）\n"
-            "• **简历分析**：直接拖 PDF / Word 文件进来，或贴一段简历文字让我按岗位打分\n"
-            "• **生成报告**：如「给赵博出一份综合录用评审单云文档」「出核聚变岗位招聘汇总报告」\n"
-            "• **维护表格**：如「把赵博推进正式面试，HR校准打9.2分，备注工程扎实」「把7分以下批量移入人才库」「清理空行并同步表格」\n"
-            "• **约面与日程**：如「看下我明天下午什么时候空」「帮赵博约明天下午3点60分钟一面」「查下近期面试日程」「取消明天和张三的面试」\n"
-            "• **快捷命令**：也支持 `/统计`、`/高分候选人`、`/岗位列表`、`/切换岗位`、`/搜人`、`/题本`、`/推进`、`/淘汰`"
-            + active_jd_line
+            "🤖 **你好！我是 HirePilot 飞书自进化招聘 Agent**（私聊直接说大白话即可，无需背命令）\n"
+            "• **发 JD 自动建岗**：直接发岗位 JD 文件（PDF/Word/TXT）或贴文字，自动解析建岗并从现有人才库捞人\n"
+            "• **发简历智能选岗**：未锁定默认岗位时发简历，自动算出最匹配 Top 岗位与匹配度（0–10/百分比）并用选项卡片反问你\n"
+            "• **出报告 & 改表格**：「给赵博出综合录用评审单云文档」「把赵博推进正式面试、HR校准打9.3分并同步表格」\n"
+            "• **约面 & 管日程**：「看下我明天下午什么时候空」「帮赵博约明天下午3点60分钟一面」「查下近期日程/改期/取消」\n"
+            "• **长期记忆 & 数据飞轮**：「记住：核聚变岗位重点看确定性校验」「查看数据飞轮」「把核心技能权重调到35%重算」「对比赵博和黄骥峥」「给赵博写一份面试邀请函」"
+            + mode_line
         )
     elif cmd.startswith(("/统计", "统计", "漏斗", "概况")):
         total = len(candidates)

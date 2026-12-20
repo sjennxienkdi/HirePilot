@@ -116,7 +116,9 @@ from backend.services.feishu_ws import (
 from backend.services.flywheel import (
     build_calibration_memory_xml,
     compute_flywheel_insights,
+    delete_agent_memory,
     get_jd_active_weights,
+    list_agent_memories,
     normalize_weights,
     record_candidate_calibration,
     record_question_feedback,
@@ -1808,12 +1810,14 @@ def feishu_status(db: Session = Depends(get_db)):
         "app_bot_live": settings.is_feishu_app_bot_ready,
         "default_chat_id": settings.feishu_default_chat_id.strip(),
         "ws_status": feishu_ws_manager.get_status(),
-        "active_jd_id": active_jd.id if active_jd else "",
-        "active_jd_title": active_jd.title if active_jd else "",
+        "active_jd_id": settings.feishu_active_jd_id.strip(),
+        "active_jd_locked": bool(settings.feishu_active_jd_id.strip()),
+        "active_jd_title": active_jd.title if (settings.feishu_active_jd_id.strip() and active_jd) else "自动匹配多岗并反问确认",
         "auto_doc_on_advance": settings.feishu_auto_doc_on_advance,
         "auto_sync_bitable": settings.feishu_auto_sync_bitable,
         "bitable_url": bitable_url,
         "calendar_id": settings.feishu_calendar_id.strip(),
+        "memories": list_agent_memories(db, limit=15),
         "webhook_live": settings.is_feishu_webhook_configured,
         "bitable_live": settings.is_feishu_bitable_configured,
         "verification_configured": settings.is_feishu_verification_configured,
@@ -2046,7 +2050,16 @@ def feishu_sandbox_card_action(req: FeishuSandboxActionRequest, db: Session = De
         db,
         {
             "operator": req.operator,
-            "action": {"value": {"action": req.action, "candidate_id": req.candidate_id, "session_id": req.session_id, "decision_stage": req.decision_stage}},
+            "action": {
+                "value": {
+                    "action": req.action,
+                    "candidate_id": req.candidate_id,
+                    "session_id": req.session_id,
+                    "pending_id": req.pending_id,
+                    "jd_id": req.jd_id,
+                    "decision_stage": req.decision_stage,
+                }
+            },
         },
     )
 
@@ -2117,6 +2130,19 @@ def feishu_agent_chat(req: FeishuAgentChatRequest, db: Session = Depends(get_db)
 def feishu_calendar_events(days_ahead: int = 7, db: Session = Depends(get_db)):
     """List upcoming HirePilot interview events via Feishu Calendar v4 Open API."""
     return list_feishu_calendar_events(db, days_ahead=days_ahead)
+
+
+@app.get("/api/feishu/memories", dependencies=[Depends(require_api_auth)])
+def feishu_list_memories(jd_id: str = "", category: str = "", db: Session = Depends(get_db)):
+    """List persistent long-term HR/organization preference memories stored for Feishu Copilot & Flywheel."""
+    return {"ok": True, "items": list_agent_memories(db, jd_id=jd_id, category=category, limit=30)}
+
+
+@app.delete("/api/feishu/memories/{memory_id}", dependencies=[Depends(require_api_auth)])
+def feishu_delete_memory(memory_id: str, db: Session = Depends(get_db)):
+    """Delete a persisted Agent memory entry."""
+    deleted = delete_agent_memory(db, memory_id=memory_id)
+    return {"ok": deleted > 0, "deleted_count": deleted}
 
 
 @app.get("/api/feishu/logs", dependencies=[Depends(require_api_auth)])

@@ -482,10 +482,13 @@ export const api = {
       default_chat_id: string;
       ws_status: FeishuWsStatus;
       active_jd_id: string;
+      active_jd_locked?: boolean;
       active_jd_title: string;
       auto_doc_on_advance: boolean;
       auto_sync_bitable: boolean;
       bitable_url: string;
+      calendar_id?: string;
+      memories?: any[];
       webhook_live: boolean;
       bitable_live: boolean;
       verification_configured?: boolean;
@@ -563,6 +566,10 @@ export const api = {
   simulateFeishuResumeDrop: (payload: { jd_id?: string; sample_filename?: string; operator?: string } = {}) =>
     request<{
       ok: boolean;
+      awaiting_jd_selection?: boolean;
+      pending_id?: string;
+      candidate_preview?: { name?: string };
+      ranked_jds?: { rank: number; jd_id: string; jd_title: string; match_score: number; match_pct: number }[];
       candidate_id?: string;
       candidate_name?: string;
       jd_id?: string;
@@ -619,18 +626,27 @@ export const api = {
     session_id = '',
     decision_stage: 'screening' | 'interview' = 'screening',
     operator = '技术负责人(飞书卡片沙盒点击)',
+    extra: { pending_id?: string; jd_id?: string } = {},
   ) =>
     request<{
       ok: boolean;
       toast: { type: string; content: string };
-      new_status: string;
-      status_label: string;
+      new_status?: string;
+      status_label?: string;
       card?: { type: string; data: any };
       doc_result?: any;
     }>('/api/feishu/sandbox/card-action', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ action, candidate_id, session_id, decision_stage, operator }),
+      body: JSON.stringify({
+        action,
+        candidate_id,
+        session_id,
+        decision_stage,
+        operator,
+        pending_id: extra.pending_id || '',
+        jd_id: extra.jd_id || '',
+      }),
     }),
 
   simulateChatOps: (text: string, operator = 'HRBP 负责人', reset_memory = false) =>

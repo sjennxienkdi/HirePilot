@@ -333,9 +333,19 @@ class FeishuAgentChatRequest(BaseModel):
 
 
 class FeishuSandboxActionRequest(BaseModel):
-    action: Literal["advance_interview", "talent_pool", "rejected", "offer", "generate_doc"]
-    candidate_id: str
+    action: Literal[
+        "advance_interview",
+        "talent_pool",
+        "rejected",
+        "offer",
+        "generate_doc",
+        "select_pending_jd",
+        "set_active_jd",
+    ]
+    candidate_id: str = ""
     session_id: str = ""
+    pending_id: str = ""
+    jd_id: str = ""
     decision_stage: Literal["screening", "interview"] = "screening"
     operator: str = "技术负责人(飞书卡片沙盒点击)"
 

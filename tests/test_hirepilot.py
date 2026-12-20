@@ -2411,3 +2411,164 @@ def test_feishu_natural_language_agent_reports_bitable_calendar_and_react_loop(
     assert any(t["tool"] == "generate_report" for t in dm_data["tools_used"])
     assert "⚡ Agent 执行链：generate_report" in dm_data["reply"]
     assert any("generate_report" in str(rep["json"]) for rep in im_replies)
+
+
+def test_feishu_agent_jd_auto_create_multi_jd_disambiguation_memory_and_flywheel(
+    client: TestClient, monkeypatch
+):
+    """Verify the self-evolving Feishu Recruiting Agent superpowers:
+    1. Document classifier separates JD vs Resume accurately.
+    2. Sending a JD (text or file) auto-creates a new JobDescription + runs cross-JD talent rediscovery + pushes Card 2.0.
+    3. Sending a Resume when no default JD is locked ranks all JDs with 0-10 match score & % and asks HR via
+       interactive Card 2.0 (confirmable via BOTH natural-language reply '选第1个' AND card button click).
+    4. Long-term persistent `AgentMemory` saves in SQLite and automatically injects into LangGraph `<org_calibration_memory>`.
+    5. Conversational Data Flywheel (insights, weight update + instant recalc), candidate comparison & outreach drafting.
+    """
+    from backend.agents import feishu_agent as agent_mod
+
+    agent_mod.clear_chat_memory()
+    ensure_sample_files_generated()
+    jds_before = client.get("/api/jds").json()["items"]
+    if len(jds_before) < 2:
+        client.post("/api/demo/load-samples")
+        jds_before = client.get("/api/jds").json()["items"]
+    assert len(jds_before) >= 2
+
+    # 1. Classifier sanity check
+    jd_sample_text = (
+        "岗位名称：托卡马克实时控制系统与数字孪生工程师\n"
+        "所属部门：聚变能源装置研发部\n"
+        "岗位职责：\n1. 负责磁约束聚变装置等离子体实时控制算法与数字孪生仿真平台开发。\n"
+        "2. 搭建 Python / C++ 高并发数据采集与确定性校验管线。\n"
+        "任职要求：\n1. 硕士及以上学历，3年以上 C++ / Python / 数值模拟 / 控制系统研发经验。\n"
+        "2. 熟悉 LangGraph / AI Agent 工程化或飞书自动化协同者优先（加分项）。"
+    )
+    assert feishu_service.classify_uploaded_document("新岗位JD.txt", jd_sample_text)["doc_type"] == "jd"
+    resume_sample_path = Path(feishu_ws_service.settings.upload_dir).parent.parent / "sample_data" / "resumes" / SAMPLE_RESUMES[-1]["filename"]
+    assert feishu_service.classify_uploaded_document(resume_sample_path.name, "赵博 个人简历 教育背景 清华大学 工作经历 13800138000")["doc_type"] == "resume"
+
+    # 2. Pasting a JD directly in Feishu DM auto-creates a new JD + discovers matching existing talent!
+    r_jd = client.post(
+        "/api/feishu/agent/chat",
+        json={"text": jd_sample_text, "operator": "ou_hr_lead", "chat_id": "oc_dm_evolve_1"},
+    )
+    assert r_jd.status_code == 200
+    d_jd = r_jd.json()
+    assert d_jd["ok"] is True
+    assert any(t["tool"] == "create_job_description" and t["ok"] for t in d_jd["tools_used"])
+    jds_after = client.get("/api/jds").json()["items"]
+    assert len(jds_after) == len(jds_before) + 1
+    new_jd = next(j for j in jds_after if "托卡马克" in j["title"])
+
+    # 3. Unlock default active JD -> dropping a resume MUST NOT blindly screen, MUST ask with ranked JD options & match %!
+    r_unlock = client.post(
+        "/api/feishu/agent/chat",
+        json={"text": "取消默认岗位，以后发简历先问我选哪个岗", "operator": "ou_hr_lead", "chat_id": "oc_dm_evolve_1"},
+    )
+    assert r_unlock.status_code == 200
+    assert settings.feishu_active_jd_id == ""
+
+    r_drop1 = client.post(
+        "/api/feishu/sandbox/receive-resume",
+        json={"jd_id": "", "sample_filename": SAMPLE_RESUMES[-1]["filename"]},
+    )
+    assert r_drop1.status_code == 200
+    drop1_data = r_drop1.json()
+    assert drop1_data["ok"] is True
+    assert drop1_data["awaiting_jd_selection"] is True
+    assert drop1_data["pending_id"].startswith("pend_")
+    assert len(drop1_data["ranked_jds"]) >= 2
+    # Each JD option carries 0-10 match score & 0-100 match percentage sorted descending!
+    scores = [item["match_score"] for item in drop1_data["ranked_jds"]]
+    assert scores == sorted(scores, reverse=True)
+    assert all(0 <= item["match_pct"] <= 100 for item in drop1_data["ranked_jds"])
+
+    # 3a. Confirm via natural-language reply "选第1个" -> runs full LangGraph screening!
+    r_pick_nl = client.post(
+        "/api/feishu/agent/chat",
+        json={"text": "选第1个岗位帮我深度分析", "operator": "ou_hr_lead", "chat_id": "oc_dm_evolve_1"},
+    )
+    assert r_pick_nl.status_code == 200
+    d_pick = r_pick_nl.json()
+    assert any(t["tool"] == "confirm_pending_resume_jd" and t["ok"] for t in d_pick["tools_used"])
+    assert "定制面试题" in d_pick["reply"]
+
+    # 3b. Drop a second resume without locked JD -> confirm via interactive Card JSON 2.0 button callback!
+    r_drop2 = client.post(
+        "/api/feishu/sandbox/receive-resume",
+        json={"jd_id": "", "sample_filename": SAMPLE_RESUMES[0]["filename"]},
+    )
+    assert r_drop2.status_code == 200
+    drop2_data = r_drop2.json()
+    assert drop2_data["awaiting_jd_selection"] is True
+    top_option = drop2_data["ranked_jds"][0]
+
+    r_card_pick = client.post(
+        "/api/feishu/sandbox/card-action",
+        json={
+            "action": "select_pending_jd",
+            "pending_id": drop2_data["pending_id"],
+            "jd_id": top_option["jd_id"],
+            "operator": "招聘负责人",
+        },
+    )
+    assert r_card_pick.status_code == 200
+    cp_data = r_card_pick.json()
+    assert cp_data["ok"] is True
+    assert cp_data["candidate_id"].startswith("cand_")
+    assert cp_data["card"]["data"]["schema"] == "2.0"
+
+    # 4. Persistent Long-Term Memory -> saved to SQLite AND automatically injected into LangGraph `<org_calibration_memory>`!
+    r_mem = client.post(
+        "/api/feishu/agent/chat",
+        json={
+            "text": "记住：核聚变岗位重点看确定性数值校验与科研工程落地，不强制要求有飞书经验",
+            "operator": "ou_hr_lead",
+            "chat_id": "oc_dm_evolve_1",
+        },
+    )
+    assert r_mem.status_code == 200
+    assert any(t["tool"] == "save_org_memory" and t["ok"] for t in r_mem.json()["tools_used"])
+
+    mems_api = client.get("/api/feishu/memories").json()
+    assert mems_api["ok"] is True
+    saved_mem = next((m for m in mems_api["items"] if "确定性数值校验" in m["content"]), None)
+    assert saved_mem is not None
+    assert saved_mem["jd_id"]
+
+    # Verify Flywheel XML injection picks up the persisted memory for that exact JD!
+    with db_module.SessionLocal() as db:
+        xml_mem, _, meta = build_calibration_memory_xml(db, saved_mem["jd_id"])
+        assert meta["active"] is True
+        assert meta.get("memory_count", 0) >= 1
+        assert "确定性数值校验" in xml_mem
+
+    # 5. Conversational Data Flywheel insights + Candidate Comparison + Cross-JD Talent Rediscovery + Outreach Draft
+    r_fw = client.post(
+        "/api/feishu/agent/chat",
+        json={"text": "查看当前数据飞轮状态和长期记忆", "operator": "ou_hr_lead", "chat_id": "oc_dm_evolve_1"},
+    )
+    assert r_fw.status_code == 200
+    assert any(t["tool"] == "get_flywheel_insights" for t in r_fw.json()["tools_used"])
+
+    r_cmp = client.post(
+        "/api/feishu/agent/chat",
+        json={"text": "对比一下赵博和黄骥峥谁更合适", "operator": "ou_hr_lead", "chat_id": "oc_dm_evolve_1"},
+    )
+    assert r_cmp.status_code == 200
+    assert any(t["tool"] == "compare_candidates" and t["ok"] for t in r_cmp.json()["tools_used"])
+
+    r_redisc = client.post(
+        "/api/feishu/agent/chat",
+        json={"text": f"从现有人才库里为{new_jd['title']}捞人推荐一下", "operator": "ou_hr_lead", "chat_id": "oc_dm_evolve_1"},
+    )
+    assert r_redisc.status_code == 200
+    assert any(t["tool"] == "recommend_candidates_for_jd" and t["ok"] for t in r_redisc.json()["tools_used"])
+
+    r_out = client.post(
+        "/api/feishu/agent/chat",
+        json={"text": "帮我给黄骥峥写一份正式面试邀请函", "operator": "ou_hr_lead", "chat_id": "oc_dm_evolve_1"},
+    )
+    assert r_out.status_code == 200
+    assert any(t["tool"] == "draft_candidate_outreach" and t["ok"] for t in r_out.json()["tools_used"])
+    assert "面试邀请函" in r_out.json()["reply"]

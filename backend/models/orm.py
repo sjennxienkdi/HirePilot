@@ -139,3 +139,41 @@ class HiringFeedback(Base):
     note: Mapped[str] = mapped_column(Text, default="")
     dimension_snapshot_json: Mapped[str] = mapped_column(Text, default="[]")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class AgentMemory(Base):
+    """Persistent long-term organization, JD, and HR preference memory for Feishu Copilot & Flywheel."""
+
+    __tablename__ = "agent_memories"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=lambda: new_id("mem"))
+    # org | jd | user
+    scope: Mapped[str] = mapped_column(String(24), default="org", index=True)
+    jd_id: Mapped[str] = mapped_column(String(32), default="", index=True)
+    chat_id: Mapped[str] = mapped_column(String(128), default="", index=True)
+    # hiring_preference | interview_rule | scheduling_preference | workflow_preference
+    category: Mapped[str] = mapped_column(String(40), default="hiring_preference", index=True)
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    created_by: Mapped[str] = mapped_column(String(120), default="HR")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class PendingResumeUpload(Base):
+    """Staged resume awaiting HR JD confirmation when multiple JDs exist and no default JD is locked."""
+
+    __tablename__ = "pending_resume_uploads"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=lambda: new_id("pend"))
+    chat_id: Mapped[str] = mapped_column(String(128), default="", index=True)
+    reply_message_id: Mapped[str] = mapped_column(String(128), default="")
+    operator: Mapped[str] = mapped_column(String(120), default="")
+    filename: Mapped[str] = mapped_column(String(255), default="")
+    file_path: Mapped[str] = mapped_column(String(512), default="")
+    raw_text: Mapped[str] = mapped_column(Text, nullable=False)
+    candidate_preview_name: Mapped[str] = mapped_column(String(120), default="")
+    ranked_jds_json: Mapped[str] = mapped_column(Text, default="[]")
+    # pending | completed | cancelled
+    status: Mapped[str] = mapped_column(String(24), default="pending", index=True)
+    selected_jd_id: Mapped[str] = mapped_column(String(32), default="")
+    created_candidate_id: Mapped[str] = mapped_column(String(32), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)

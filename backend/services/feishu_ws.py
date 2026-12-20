@@ -33,18 +33,23 @@ from typing import Any
 from sqlalchemy.orm import Session
 
 from backend.agents.feishu_agent import remember_chat_context, run_feishu_copilot_agent
-from backend.agents.screening_graph import run_screening_pipeline
+from backend.agents.screening_graph import parse_job_description, run_screening_pipeline
 from backend.core import database as db_module
 from backend.core.config import persist_env_values, settings
 from backend.core.document_parser import DocumentParseError, extract_document
-from backend.models.orm import Candidate, FeishuEventLog, JobDescription
+from backend.models.orm import Candidate, FeishuEventLog, JobDescription, PendingResumeUpload
 from backend.services.feishu import (
+    build_jd_created_card,
+    build_jd_selection_card,
     build_screening_card,
+    classify_uploaded_document,
     download_im_file,
     handle_card_callback,
     handle_chatops_command,
     is_duplicate_feishu_event,
     push_interactive_card,
+    rank_jds_for_resume,
+    recommend_existing_candidates_for_jd,
     reply_im_message,
     resolve_feishu_active_jd,
     send_im_message,
@@ -94,6 +99,266 @@ def _save_resume_bytes(candidate_id: str, filename: str, raw_bytes: bytes) -> No
         pass
 
 
+def _save_pending_resume_bytes(pending_id: str, filename: str, raw_bytes: bytes) -> str:
+    if not raw_bytes:
+        return ""
+    base = Path(filename or "resume.pdf").name
+    cleaned = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', "_", base).strip()[:160] or "resume.pdf"
+    upload_root = Path(settings.upload_dir)
+    upload_root.mkdir(parents=True, exist_ok=True)
+    target = upload_root / f"pending_{pending_id}__{cleaned}"
+    try:
+        target.write_bytes(raw_bytes)
+        return str(target)
+    except Exception:
+        return ""
+
+
+def process_incoming_feishu_jd_file(
+    db: Session,
+    *,
+    filename: str,
+    doc_text: str,
+    chat_id: str = "",
+    reply_message_id: str = "",
+    operator: str = "飞书用户",
+    mode: str = "live",
+    event_id: str = "",
+    set_as_active: bool = False,
+) -> dict[str, Any]:
+    """Parse an uploaded JD file/text in Feishu, persist a new JobDescription, rediscover talent, and reply Card 2.0."""
+    parsed, _trace = parse_job_description(doc_text)
+    jd = JobDescription(
+        title=parsed.title,
+        department=parsed.department,
+        raw_text=doc_text.strip(),
+        parsed_json=json.dumps(parsed.model_dump(), ensure_ascii=False),
+        source_filename=filename or "飞书发送JD",
+    )
+    db.add(jd)
+    db.commit()
+    db.refresh(jd)
+
+    if set_as_active:
+        settings.feishu_active_jd_id = jd.id
+        try:
+            persist_env_values({"FEISHU_ACTIVE_JD_ID": jd.id})
+        except Exception:
+            pass
+
+    top_talent = recommend_existing_candidates_for_jd(db, jd, top_k=3)
+    card_payload = build_jd_created_card(
+        jd, parsed.model_dump(), top_talent, is_active=(settings.feishu_active_jd_id == jd.id)
+    )
+
+    if mode == "live" and settings.is_feishu_app_configured:
+        if reply_message_id:
+            send_res = reply_im_message(reply_message_id, card=card_payload)
+        elif chat_id or settings.feishu_default_chat_id:
+            send_res = send_im_message(chat_id or settings.feishu_default_chat_id, card=card_payload)
+        else:
+            send_res = {"ok": False, "message_id": "", "response": {}}
+        card_log = FeishuEventLog(
+            event_type="jd_created_card",
+            direction="outbound",
+            mode="live",
+            idempotency_key=f"evt:{event_id}" if event_id else "",
+            external_id=str(send_res.get("message_id") or ""),
+            title=f"飞书自动识别建岗 · {jd.title}",
+            status="success" if send_res.get("ok") else "failed",
+            payload_json=json.dumps(card_payload, ensure_ascii=False),
+            response_json=json.dumps(send_res.get("response") or {}, ensure_ascii=False),
+        )
+        db.add(card_log)
+        db.commit()
+    else:
+        card_log = push_interactive_card(
+            db,
+            event_type="jd_created_card",
+            title=f"飞书自动识别建岗 · {jd.title}",
+            candidate_id="",
+            payload=card_payload,
+            chat_id=chat_id,
+        )
+
+    if chat_id or operator:
+        talent_summary = (
+            "；现有人才库匹配 Top 候选人：" + "、".join(f"{t['name']}({t['estimated_score']:.1f}/10)" for t in top_talent)
+            if top_talent
+            else ""
+        )
+        remember_chat_context(
+            chat_id or f"op:{operator}",
+            jd_id=jd.id,
+            system_note=f"已自动识别并新建岗位 JD「{jd.title}」（ID: {jd.id}，部门：{jd.department}）{talent_summary}。",
+        )
+
+    return {
+        "ok": True,
+        "doc_type": "jd",
+        "jd_id": jd.id,
+        "jd_title": jd.title,
+        "department": jd.department,
+        "top_talent_matches": top_talent,
+        "card_log_id": card_log.id,
+    }
+
+
+def stage_pending_resume_for_jd_selection(
+    db: Session,
+    *,
+    filename: str,
+    raw_text: str,
+    raw_bytes: bytes = b"",
+    chat_id: str = "",
+    reply_message_id: str = "",
+    operator: str = "飞书用户",
+    mode: str = "live",
+    event_id: str = "",
+) -> dict[str, Any]:
+    """Pre-match a resume against all JDs, stage it in SQLite, and ask HR to pick a JD via Card JSON 2.0."""
+    rank_res = rank_jds_for_resume(db, raw_text, filename, top_k=4)
+    preview = rank_res["candidate_preview"]
+    ranked_jds = rank_res["ranked_jds"]
+
+    pend = PendingResumeUpload(
+        chat_id=chat_id,
+        reply_message_id=reply_message_id,
+        operator=operator,
+        filename=filename or "resume.pdf",
+        raw_text=raw_text,
+        candidate_preview_name=str(preview.get("name") or "新候选人"),
+        ranked_jds_json=json.dumps(ranked_jds, ensure_ascii=False),
+        status="pending",
+    )
+    db.add(pend)
+    db.commit()
+    db.refresh(pend)
+
+    if raw_bytes:
+        saved_path = _save_pending_resume_bytes(pend.id, filename, raw_bytes)
+        if saved_path:
+            pend.file_path = saved_path
+            db.commit()
+
+    card_payload = build_jd_selection_card(pend, ranked_jds, preview)
+    if mode == "live" and settings.is_feishu_app_configured:
+        if reply_message_id:
+            send_res = reply_im_message(reply_message_id, card=card_payload)
+        elif chat_id or settings.feishu_default_chat_id:
+            send_res = send_im_message(chat_id or settings.feishu_default_chat_id, card=card_payload)
+        else:
+            send_res = {"ok": False, "message_id": "", "response": {}}
+        card_log = FeishuEventLog(
+            event_type="jd_selection_card",
+            direction="outbound",
+            mode="live",
+            idempotency_key=f"evt:{event_id}" if event_id else "",
+            external_id=str(send_res.get("message_id") or ""),
+            title=f"反问确认简历投递岗位 · {pend.candidate_preview_name}",
+            status="success" if send_res.get("ok") else "failed",
+            payload_json=json.dumps(card_payload, ensure_ascii=False),
+            response_json=json.dumps(send_res.get("response") or {}, ensure_ascii=False),
+        )
+        db.add(card_log)
+        db.commit()
+    else:
+        card_log = push_interactive_card(
+            db,
+            event_type="jd_selection_card",
+            title=f"反问确认简历投递岗位 · {pend.candidate_preview_name}",
+            candidate_id="",
+            payload=card_payload,
+            chat_id=chat_id,
+        )
+
+    if chat_id or operator:
+        opts_txt = "；".join(
+            f"{it['rank']}. {it['jd_title']}({it['match_score']:.1f}/10·{it['match_pct']}%)" for it in ranked_jds
+        )
+        remember_chat_context(
+            chat_id or f"op:{operator}",
+            pending_id=pend.id,
+            candidate_name=pend.candidate_preview_name,
+            system_note=(
+                f"已收到候选人 {pend.candidate_preview_name} 的简历「{pend.filename}」（暂存 ID: {pend.id}），"
+                f"当前未锁定默认岗位，已推送反问选岗卡片，候选岗位选项：{opts_txt}。"
+                f"用户可直接回复「选第1个/选核聚变」确认后调用 confirm_pending_resume_jd 完成深度分析。"
+            ),
+        )
+
+    return {
+        "ok": True,
+        "doc_type": "resume",
+        "awaiting_jd_selection": True,
+        "pending_id": pend.id,
+        "candidate_preview": preview,
+        "ranked_jds": ranked_jds,
+        "card_log_id": card_log.id,
+    }
+
+
+def finalize_pending_resume_screening(
+    db: Session,
+    *,
+    pending_id: str,
+    jd_id: str,
+    operator: str = "飞书用户",
+    chat_id: str = "",
+    reply_message_id: str = "",
+    mode: str = "live",
+) -> dict[str, Any]:
+    """Run full Scenario-1 LangGraph screening on a previously staged resume once HR chooses a JD."""
+    pend = db.query(PendingResumeUpload).filter(PendingResumeUpload.id == pending_id).first()
+    if not pend:
+        return {"ok": False, "error": f"未找到待确认简历记录 {pending_id}"}
+    if pend.status == "completed" and pend.created_candidate_id:
+        return {
+            "ok": True,
+            "already_completed": True,
+            "candidate_id": pend.created_candidate_id,
+            "jd_id": pend.selected_jd_id,
+            "message": "该简历已完成评估。",
+        }
+
+    raw_bytes = b""
+    if pend.file_path and Path(pend.file_path).is_file():
+        try:
+            raw_bytes = Path(pend.file_path).read_bytes()
+        except Exception:
+            raw_bytes = b""
+    if not raw_bytes:
+        raw_bytes = pend.raw_text.encode("utf-8")
+
+    # Mark completed before screening to guarantee idempotency on rapid double-clicks
+    pend.status = "completed"
+    pend.selected_jd_id = jd_id
+    db.commit()
+
+    eff_filename = pend.filename if Path(pend.filename).suffix.lower() in RESUME_EXTS and raw_bytes else "resume.txt"
+    if pend.file_path and Path(pend.file_path).is_file():
+        eff_filename = pend.filename
+
+    res = process_incoming_feishu_resume_file(
+        db,
+        filename=eff_filename,
+        raw_bytes=raw_bytes,
+        jd_id=jd_id,
+        chat_id=chat_id or pend.chat_id,
+        reply_message_id=reply_message_id or pend.reply_message_id,
+        operator=operator or pend.operator,
+        mode=mode,
+        force_direct_screen=True,
+    )
+    if res.get("ok") and res.get("candidate_id"):
+        pend.created_candidate_id = str(res["candidate_id"])
+        db.commit()
+    else:
+        pend.status = "pending"
+        db.commit()
+    return res
+
+
 def process_incoming_feishu_resume_file(
     db: Session,
     *,
@@ -105,22 +370,61 @@ def process_incoming_feishu_resume_file(
     operator: str = "飞书群成员",
     mode: str = "live",
     event_id: str = "",
+    force_direct_screen: bool = False,
 ) -> dict[str, Any]:
-    """Run full Scenario-1 LangGraph screening on a resume dropped into Feishu, then push Card 2.0."""
-    jd = resolve_feishu_active_jd(db, jd_id_override=jd_id)
-    if not jd:
-        err = "当前系统尚未创建任何岗位 JD，请先在 HirePilot Web 端创建或一键加载示范岗位后再发简历。"
+    """Process an uploaded file dropped into Feishu:
+    1. Automatically classifies JD vs Resume (auto-creates JD + talent rediscovery if JD!).
+    2. For Resumes: if no default JD is locked and >= 2 JDs exist (and not forced), ranks all JDs
+       and replies with an interactive Card JSON 2.0 asking HR which JD to target (with match scores & %)!
+    3. Otherwise runs full Scenario-1 LangGraph screening, syncs Bitable, and pushes Screening Card 2.0.
+    """
+    try:
+        doc = extract_document(filename, raw_bytes)
+    except DocumentParseError as exc:
+        err = f"文档「{filename}」解析失败：{exc}"
         if mode == "live" and reply_message_id:
             reply_im_message(reply_message_id, text=f"⚠️ {err}")
         return {"ok": False, "error": err}
 
-    try:
-        doc = extract_document(filename, raw_bytes)
-    except DocumentParseError as exc:
-        err = f"简历「{filename}」解析失败：{exc}"
+    # Step 1: Auto-classify JD vs Resume unless caller explicitly forced direct resume screening
+    if not force_direct_screen and not jd_id.strip():
+        cls_res = classify_uploaded_document(doc.filename, doc.text)
+        if cls_res["doc_type"] == "jd":
+            return process_incoming_feishu_jd_file(
+                db,
+                filename=doc.filename,
+                doc_text=doc.text,
+                chat_id=chat_id,
+                reply_message_id=reply_message_id,
+                operator=operator,
+                mode=mode,
+                event_id=event_id,
+            )
+
+    all_jds = db.query(JobDescription).order_by(JobDescription.created_at.desc()).all()
+    if not all_jds:
+        err = "当前系统尚未创建任何岗位 JD，你可以直接把岗位 JD 文件或文字发给我，我建好岗立刻帮你筛这份简历！"
         if mode == "live" and reply_message_id:
             reply_im_message(reply_message_id, text=f"⚠️ {err}")
         return {"ok": False, "error": err}
+
+    # Step 2: If no default JD is explicitly locked AND >= 2 JDs exist -> pre-match & ask HR with options!
+    if not force_direct_screen and not jd_id.strip() and not settings.feishu_active_jd_id.strip() and len(all_jds) >= 2:
+        return stage_pending_resume_for_jd_selection(
+            db,
+            filename=doc.filename,
+            raw_text=doc.text,
+            raw_bytes=raw_bytes,
+            chat_id=chat_id,
+            reply_message_id=reply_message_id,
+            operator=operator,
+            mode=mode,
+            event_id=event_id,
+        )
+
+    jd = resolve_feishu_active_jd(db, jd_id_override=jd_id)
+    if not jd:
+        jd = all_jds[0]
 
     candidate_id = f"cand_{uuid.uuid4().hex[:10]}"
     _save_resume_bytes(candidate_id, doc.filename, raw_bytes)
@@ -315,7 +619,7 @@ def dispatch_feishu_im_message_payload(
         if event_id and is_duplicate_feishu_event(db, event_id):
             return {"ok": True, "duplicate": True}
 
-        # Case 1: Resume File Dropped Directly into Feishu Group / Bot DM!
+        # Case 1: File Dropped Directly into Feishu Group / Bot DM (Auto-routes JD vs Resume!)
         if msg_type == "file":
             file_key = str(parsed_content.get("file_key") or "")
             file_name = str(parsed_content.get("file_name") or "resume.pdf")
@@ -324,27 +628,41 @@ def dispatch_feishu_im_message_payload(
                 if chat_type == "p2p" and mode == "live" and message_id:
                     reply_im_message(
                         message_id,
-                        text=f"收到文件「{file_name}」，目前仅支持自动筛选 PDF / DOCX / TXT 简历文件。",
+                        text=f"收到文件「{file_name}」，目前支持自动识别 PDF / DOCX / TXT 岗位 JD 或候选人简历文件。",
                     )
                 return {"ok": True, "ignored": f"unsupported_ext:{ext}"}
             if not file_key or not message_id:
                 return {"ok": False, "error": "缺少 file_key 或 message_id"}
 
-            active_jd = resolve_feishu_active_jd(db)
-            jd_hint = f"「{active_jd.title}」" if active_jd else "当前岗位"
             if mode == "live" and settings.is_feishu_app_configured:
-                reply_im_message(
-                    message_id,
-                    text=(
-                        f"📄 已收到简历「{file_name}」，正在对照岗位 {jd_hint} 执行 "
-                        f"LangGraph 结构化解析、原文证据链打分与 12 道自反思定制出题，请稍候..."
-                    ),
-                )
                 try:
                     raw_bytes = download_im_file(message_id, file_key)
                 except Exception as exc:
-                    reply_im_message(message_id, text=f"❌ 下载简历文件失败：{exc}")
+                    reply_im_message(message_id, text=f"❌ 下载文件失败：{exc}")
                     return {"ok": False, "error": str(exc)}
+                # Peek classification so the instant progress ack matches JD vs Resume vs JD-Selection accurately!
+                try:
+                    peek_doc = extract_document(file_name, raw_bytes)
+                    peek_cls = classify_uploaded_document(peek_doc.filename, peek_doc.text)
+                    jd_count = db.query(JobDescription).count()
+                    if peek_cls["doc_type"] == "jd":
+                        reply_im_message(
+                            message_id,
+                            text=f"📋 识别到你发送的是**岗位 JD 文件**「{file_name}」，正在结构化建岗并扫描现有人才库匹配人选...",
+                        )
+                    elif settings.feishu_active_jd_id.strip() or jd_count <= 1:
+                        active_jd = resolve_feishu_active_jd(db)
+                        jd_hint = f"「{active_jd.title}」" if active_jd else "当前岗位"
+                        reply_im_message(
+                            message_id,
+                            text=(
+                                f"📄 已收到简历「{file_name}」，正在对照岗位 {jd_hint} 执行 "
+                                f"LangGraph 结构化解析、原文证据链打分与 12 道自反思定制出题，请稍候..."
+                            ),
+                        )
+                    # Note: when no JD is locked & >=2 JDs exist, fast multi-JD matching takes <100ms and replies directly with the JD Selection Card!
+                except Exception:
+                    pass
             else:
                 return {"ok": False, "error": "非 Live 模式下无法从飞书服务器拉取 file_key"}
 

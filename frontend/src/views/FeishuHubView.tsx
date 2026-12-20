@@ -137,8 +137,8 @@ export function FeishuHubView({ jds = [], onRefreshGlobal, onToast }: Props) {
           })
           .catch(() => {});
       }
-      const cardLogs = res.logs.filter(
-        (l) => l.event_type === 'screening_card' || l.event_type === 'interview_card',
+      const cardLogs = res.logs.filter((l) =>
+        ['screening_card', 'interview_card', 'jd_selection_card', 'jd_created_card'].includes(l.event_type),
       );
       if (cardLogs.length > 0 && !selectedCardLogId) {
         setSelectedCardLogId(cardLogs[0].id);
@@ -155,8 +155,8 @@ export function FeishuHubView({ jds = [], onRefreshGlobal, onToast }: Props) {
     loadFeishu();
   }, []);
 
-  const cardLogs = (statusData?.logs || []).filter(
-    (l) => l.event_type === 'screening_card' || l.event_type === 'interview_card',
+  const cardLogs = (statusData?.logs || []).filter((l) =>
+    ['screening_card', 'interview_card', 'jd_selection_card', 'jd_created_card'].includes(l.event_type),
   );
   const activeCardLog = cardLogs.find((l) => l.id === selectedCardLogId) || cardLogs[0] || null;
   const activeCard = inlineUpdatedCard || activeCardLog?.payload?.card || null;
@@ -282,7 +282,12 @@ export function FeishuHubView({ jds = [], onRefreshGlobal, onToast }: Props) {
     try {
       const res = await api.setFeishuActiveJD(jdId);
       await loadFeishu();
-      onToast(`已将飞书群默认初筛岗位切换为「${res.active_jd_title}」`, 'success');
+      onToast(
+        jdId
+          ? `已锁定默认筛岗岗位为「${res.active_jd_title}」，后续发简历将直接按此岗位筛选`
+          : '已切换为「智能多岗反问模式」：后续发简历将自动计算各岗匹配度并弹出选项卡片请你确认！',
+        'success',
+      );
     } catch (err: any) {
       onToast(err.message || '切换岗位失败', 'error');
     }
@@ -335,9 +340,11 @@ export function FeishuHubView({ jds = [], onRefreshGlobal, onToast }: Props) {
         setCliCandidateId(res.candidate_id);
       }
       onToast(
-        res.ok
-          ? `群内丢简历演练完成！「${res.candidate_name}」匹配「${res.jd_title}」得分 ${Number(res.overall_score).toFixed(1)}/10，已生成 Card 2.0 审批卡片与 ${res.question_count} 道题`
-          : res.error || '演练失败',
+        !res.ok
+          ? res.error || '演练失败'
+          : res.awaiting_jd_selection
+          ? `智能多岗反问卡片已生成！AI 为「${res.candidate_preview?.name || '候选人'}」匹配出 Top ${res.ranked_jds?.length || 0} 岗位，请在下方卡片点选岗位启动深度评估！`
+          : `群内丢简历演练完成！「${res.candidate_name}」匹配「${res.jd_title}」得分 ${Number(res.overall_score).toFixed(1)}/10，已生成 Card 2.0 审批卡片与 ${res.question_count} 道题`,
         res.ok ? 'success' : 'error',
       );
     } catch (err: any) {
@@ -349,18 +356,23 @@ export function FeishuHubView({ jds = [], onRefreshGlobal, onToast }: Props) {
 
   const handleCardButtonClick = async (value: {
     action: string;
-    candidate_id: string;
+    candidate_id?: string;
     session_id?: string;
+    pending_id?: string;
+    jd_id?: string;
     decision_stage?: 'screening' | 'interview';
   }) => {
-    if (!value?.action || !value?.candidate_id) return;
+    if (!value?.action) return;
+    if (!value.candidate_id && !value.pending_id && !value.jd_id) return;
     setClickingAction(value.action);
     try {
       const res = await api.triggerFeishuCardCallback(
         value.action,
-        value.candidate_id,
+        value.candidate_id || '',
         value.session_id || '',
         value.decision_stage || 'screening',
+        '技术负责人(飞书卡片沙盒点击)',
+        { pending_id: value.pending_id || '', jd_id: value.jd_id || '' },
       );
       if (res.card?.data) {
         setInlineUpdatedCard(res.card.data);
@@ -951,19 +963,17 @@ export function FeishuHubView({ jds = [], onRefreshGlobal, onToast }: Props) {
           {/* Active JD for Feishu Group Resume Drops */}
           <div className="rounded-xl border border-slate-200/80 bg-slate-50/70 p-3">
             <label className="block text-[11px] font-semibold text-slate-600">
-              飞书群丢简历默认匹配岗位（也支持群内发 <code className="font-mono">/切换岗位</code>）
+              飞书收简历投递模式（留空 = 自动匹配多岗反问确认）
             </label>
             <select
               value={statusData?.active_jd_id || ''}
               onChange={(e) => handleChangeActiveJd(e.target.value)}
               className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-800 outline-none focus:border-indigo-400"
             >
-              {jds.length === 0 && (
-                <option value="">{statusData?.active_jd_title || '请先创建或加载岗位 JD'}</option>
-              )}
+              <option value="">✨ 智能反问模式（自动计算各岗匹配度并给出选项卡片）</option>
               {jds.map((j) => (
                 <option key={j.id} value={j.id}>
-                  {j.title}（{j.department} · {j.candidate_count}人）
+                  锁定：{j.title}（{j.department} · {j.candidate_count}人）
                 </option>
               ))}
             </select>
@@ -1136,21 +1146,21 @@ export function FeishuHubView({ jds = [], onRefreshGlobal, onToast }: Props) {
           <div className="flex items-center justify-between gap-2 border-b border-slate-100 pb-3">
             <div className="flex min-w-0 items-center gap-2">
               <Bot className="h-4 w-4 shrink-0 text-indigo-600" />
-              <h3 className="truncate text-sm font-bold text-slate-900">飞书自然语言招聘 Agent（17 工具）</h3>
+              <h3 className="truncate text-sm font-bold text-slate-900">飞书自进化招聘 Agent（30 工具 · 记忆与飞轮）</h3>
             </div>
             <span className="shrink-0 rounded bg-indigo-50 px-2 py-0.5 font-mono text-[10px] text-indigo-700">
-              ReAct + Calendar v4
+              ReAct + Flywheel
             </span>
           </div>
 
           <div className="mt-3 flex flex-wrap gap-1.5">
             {[
-              '总结当前招聘进展并推荐 Top 3',
+              '记住：核聚变岗位重点看确定性校验与物理仿真',
+              '查看当前数据飞轮与长期记忆状态',
+              '对比一下赵博和黄骥峥谁更合适',
               '给赵博生成一份综合录用评审单云文档',
-              '把赵博推进正式面试，HR校准打9.2分并同步表格',
+              '现有人才库里有没有适合新岗位的候选人捞一下',
               '查下我明后天哪段时间有空约一面',
-              '查看最近已预约的面试日程',
-              '@HirePilot /统计',
             ].map((preset) => (
               <button
                 key={preset}
