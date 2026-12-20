@@ -1011,12 +1011,154 @@ def demo_critique_questions(
 # Scenario 2: Context-Aware Dynamic Mock Interviewer Simulator
 # ============================================================
 
+PROJECT_PROBE_FACETS: list[tuple[str, str]] = [
+    (
+        "业务细节与职责",
+        "围绕候选人刚介绍的最近项目，温和追问具体的业务场景、要解决什么业务痛点、以及候选人本人在其中承担的核心分工",
+    ),
+    (
+        "技术方案与架构",
+        "紧接候选人刚说的内容，请对方展开聊聊这个项目的整体技术方案/架构是怎么设计的、核心模块或技术栈选型的考量",
+    ),
+    (
+        "核心技术实现",
+        "围绕候选人刚提到的项目技术链条，挑 1 个关键环节轻松追问具体技术实现方式（如数据流、模型/工具调用、检索或状态编排怎么落地）",
+    ),
+    (
+        "难点与优化复盘",
+        "聊聊这个项目推进或上线过程中遇到的主要技术/业务难点或踩过的坑，当时怎么解决优化的，回头看还有哪些可改进之处",
+    ),
+    (
+        "效果验收与复盘",
+        "了解一下这个项目最终的落地反馈或业务同事的使用评价，以及这段经历带给自己最大的收获",
+    ),
+]
+
+
+def compute_interview_blueprint(max_turns: int) -> dict[str, int]:
+    """Compute exact 5-stage turn counts for the first-round screening interview.
+
+    Default (11 turns):
+      1 自我介绍 -> 1 最近项目概述 -> 4 项目追问 -> 4 JD必备技能问答 -> 1 协作习惯/求职意向
+    Total questions answered by candidate = max_turns; wrap_up triggers after Turn max_turns.
+    """
+    n = max(3, int(max_turns))
+    if n == 11:
+        return {"intro": 1, "project_intro": 1, "project_probes": 4, "jd_skills": 4, "closing_fit": 1}
+    if n == 10:
+        return {"intro": 1, "project_intro": 1, "project_probes": 3, "jd_skills": 4, "closing_fit": 1}
+    if n == 12:
+        return {"intro": 1, "project_intro": 1, "project_probes": 4, "jd_skills": 5, "closing_fit": 1}
+    if n >= 13:
+        extra = n - 12
+        return {
+            "intro": 1,
+            "project_intro": 1,
+            "project_probes": 4 + (extra // 2),
+            "jd_skills": 5 + (extra - extra // 2),
+            "closing_fit": 1,
+        }
+    if n == 9:
+        return {"intro": 1, "project_intro": 1, "project_probes": 3, "jd_skills": 3, "closing_fit": 1}
+    if n == 8:
+        return {"intro": 1, "project_intro": 1, "project_probes": 2, "jd_skills": 3, "closing_fit": 1}
+    if n == 7:
+        return {"intro": 1, "project_intro": 1, "project_probes": 2, "jd_skills": 2, "closing_fit": 1}
+    if n == 6:
+        return {"intro": 1, "project_intro": 1, "project_probes": 2, "jd_skills": 1, "closing_fit": 1}
+    if n == 5:
+        return {"intro": 1, "project_intro": 1, "project_probes": 1, "jd_skills": 1, "closing_fit": 1}
+    if n == 4:
+        return {"intro": 1, "project_intro": 1, "project_probes": 1, "jd_skills": 1, "closing_fit": 0}
+    return {"intro": 1, "project_intro": 1, "project_probes": 0, "jd_skills": 1, "closing_fit": 0}
+
+
+def plan_next_question_stage(turn_index: int, max_turns: int) -> dict[str, Any]:
+    """Determine the exact next question stage after candidate submits Answer `turn_index` (1-based)."""
+    bp = compute_interview_blueprint(max_turns)
+    n = max(3, int(max_turns))
+    if turn_index >= n:
+        return {
+            "stage": "wrap_up",
+            "question_num": n,
+            "stage_idx": 1,
+            "stage_total": 1,
+            "facet_name": "初面收尾",
+            "facet_guidance": "感谢候选人参加本次初面交流，语气真诚友好，告知接下来会整理初面评估反馈给招聘团队。",
+            "strategy_label": "✅ 初面收尾 · 即将生成初筛报告",
+            "default_action": "wrap_up",
+            "blueprint": bp,
+        }
+
+    next_q = turn_index + 1
+    c_intro = bp["intro"]  # 1
+    c_proj_intro = c_intro + bp["project_intro"]  # 2
+    c_proj_probe = c_proj_intro + bp["project_probes"]  # 6 (for 11 turns)
+    c_jd_skills = c_proj_probe + bp["jd_skills"]  # 10 (for 11 turns)
+
+    if next_q <= c_proj_intro:
+        return {
+            "stage": "project_intro",
+            "question_num": next_q,
+            "stage_idx": 1,
+            "stage_total": bp["project_intro"],
+            "facet_name": "最近项目概述",
+            "facet_guidance": "自然承接候选人的自我介绍，请对方挑最近做过的一个代表性项目大概介绍一下（背景、目标以及自己在里面的角色）。",
+            "strategy_label": "📂 第2题 · 最近项目概述",
+            "default_action": "next_topic",
+            "blueprint": bp,
+        }
+
+    if next_q <= c_proj_probe:
+        probe_idx = next_q - c_proj_intro  # 1..project_probes
+        probe_total = max(1, bp["project_probes"])
+        facet_name, facet_guidance = PROJECT_PROBE_FACETS[(probe_idx - 1) % len(PROJECT_PROBE_FACETS)]
+        return {
+            "stage": "project_probe",
+            "question_num": next_q,
+            "stage_idx": probe_idx,
+            "stage_total": probe_total,
+            "facet_name": facet_name,
+            "facet_guidance": facet_guidance,
+            "strategy_label": f"🔍 项目追问 ({probe_idx}/{probe_total}) · {facet_name}",
+            "default_action": "follow_up_probe",
+            "blueprint": bp,
+        }
+
+    if next_q <= c_jd_skills:
+        skill_idx = next_q - c_proj_probe  # 1..jd_skills
+        skill_total = max(1, bp["jd_skills"])
+        return {
+            "stage": "jd_skill",
+            "question_num": next_q,
+            "stage_idx": skill_idx,
+            "stage_total": skill_total,
+            "facet_name": f"JD必备技能 ({skill_idx}/{skill_total})",
+            "facet_guidance": "围绕岗位 JD 明确列出的必备专业技能温和提问，试探是否了解原理和基本用法，对方不熟礼貌接住即可、绝不施压。",
+            "strategy_label": f"💡 JD必备技能 ({skill_idx}/{skill_total})",
+            "default_action": "tech_basics",
+            "blueprint": bp,
+        }
+
+    return {
+        "stage": "closing_fit",
+        "question_num": next_q,
+        "stage_idx": 1,
+        "stage_total": max(1, bp["closing_fit"]),
+        "facet_name": "协作习惯与求职意向",
+        "facet_guidance": "轻松聊聊平时团队沟通与协作风格，以及为什么关注这个岗位、对下一份机会最看重什么。",
+        "strategy_label": "🤝 收尾沟通 · 协作习惯与求职意向",
+        "default_action": "next_topic",
+        "blueprint": bp,
+    }
+
+
 STRATEGY_LABELS = {
-    "opening": "🎯 初面开场 · 项目与背景",
-    "follow_up_probe": "🔍 初面交流 · 温和补充了解",
+    "opening": "👋 第1题 · 自我介绍",
+    "follow_up_probe": "🔍 项目追问 · 业务与技术细节",
     "pressure_verify": "📌 初面交流 · 深入沟通",
-    "next_topic": "📌 初面摸底 · 推进话题",
-    "tech_basics": "💡 JD核心试探 · 基础技术了解度",
+    "next_topic": "📌 初面推进 · 下一阶段",
+    "tech_basics": "💡 JD必备技能 · 专业技能问答",
     "wrap_up": "✅ 初面收尾 · 即将生成初筛报告",
 }
 
@@ -1027,40 +1169,41 @@ def demo_opening_turn(
     persona_id: str,
 ) -> InterviewTurnResponse:
     persona = INTERVIEWER_PERSONAS[persona_id]
-    proj_name = resume.projects[0].name if resume.projects else "你最近主导过的一段项目"
+    proj_name = resume.projects[0].name if resume.projects else "近期核心项目"
+    core_skills = "、".join((resume.skills or [])[:3]) or "AI 应用与后端工程"
 
     openings = {
         "strict_cto": (
-            f"{resume.name}你好，我是技术总监陈锋，很高兴今天和你交流「{jd.title}」这个岗位。"
-            f"看你简历里做过「{proj_name}」，我们先从全局聊起——你能简单介绍一下这个项目的背景，以及你自己在里面主要负责哪一块吗？"
+            f"{resume.name}你好，我是技术总监陈锋，很高兴和你交流「{jd.title}」这个岗位。"
+            f"我们先轻松开个场——方便先用一两分钟做个简单的自我介绍，说说你过往的工作背景和最擅长的方向吗？"
         ),
         "warm_hr": (
-            f"{resume.name}你好呀，欢迎来聊「{jd.title}」，我是 HRBP 林婉，今天就像平时聊天一样轻松就好。"
-            f"看到你在「{proj_name}」投入了不少精力，能先聊聊当初是怎么接手这个项目的，以及你在团队里扮演什么角色吗？"
+            f"{resume.name}你好呀，欢迎来聊「{jd.title}」，我是 HRBP 林婉，今天就像平时聊天一样轻松就好～"
+            f"开始前，先请你简单做个自我介绍吧，比如过往经历、最近主要在做什么方向？"
         ),
         "sharp_architect": (
-            f"{resume.name}你好，我是 AI 架构师周明远，今天主要想了解一下你的项目实战思路。"
-            f"看你简历里提到了「{proj_name}」，方便先大概讲讲当时要解决的核心问题，以及你整体是怎么搭起来的吗？"
+            f"{resume.name}你好，我是 AI 架构师周明远，今天主要想轻松了解一下你的经历和技术思路。"
+            f"先麻烦你做个简短的自我介绍，聊聊你这几年的工作背景和核心技术方向吧？"
         ),
         "product_vp": (
-            f"{resume.name}你好，我是产品与解决方案负责人沈知行。"
-            f"结合你简历里做过的「{proj_name}」，我们先聊个轻松的：当时业务方最头疼的问题是什么，你觉得这个项目最核心的价值点在哪？"
+            f"{resume.name}你好，我是产品与解决方案负责人沈知行，很高兴认识你。"
+            f"我们按轻松聊天的节奏来，先请你简单介绍一下自己和过往最熟悉的工作领域吧？"
         ),
         "fusion_lead": (
-            f"{resume.name}你好，我是可控核聚变研发线负责人周承宇，很高兴认识你。"
-            f"看到你做过「{proj_name}」，能先大概聊聊这个项目的业务背景，以及你在里面最有成就感的一块工作吗？"
+            f"{resume.name}你好，我是可控核聚变研发线负责人周承宇，欢迎参加「{jd.title}」初面。"
+            f"先请你简单做个自我介绍，聊聊你的教育/工作背景和平时最擅长解决哪类问题？"
         ),
     }
 
     return InterviewTurnResponse(
-        reply_text=openings.get(persona_id, openings["strict_cto"]),
+        reply_text=openings.get(persona_id, openings["warm_hr"]),
         strategy_used="opening",
         strategy_label=STRATEGY_LABELS["opening"],
-        strategy_reason=f"已载入「{persona.name}」人设，先以全局视角轻松破冰了解「{proj_name}」",
-        topic_covered=f"项目全局与职责：{proj_name}",
+        strategy_reason=f"已载入「{persona.name}」人设，第 1 题先以自我介绍轻松破冰",
+        topic_covered="第1题：自我介绍与背景破冰",
         suggested_candidate_hints=[
-            f"「{proj_name}」主要是为了解决团队人工处理周期长、容易出错的痛点。我在里面负责整体方案设计和核心模块落地，把大模型理解和规则校验做了分层，上线后效率提升挺明显的。",
-            f"这个项目是我和业务同事一起从 0 到 1 推起来的，前期先跑通了一个最小可用版本收集一线反馈，后面再逐步补齐稳定性和办公流集成。",
+            f"你好！我叫{resume.name}，有{resume.years_experience or 3}年相关经验，主要深耕 {core_skills} 方向。最近重点负责过「{proj_name}」的方案设计与落地，比较擅长把复杂业务需求拆成稳定可运行的系统。",
+            f"你好，我是{resume.name}，平时主要做 {core_skills} 相关开发和工程落地。对咱们「{jd.title}」的方向特别感兴趣，期待今天能和您多交流。",
         ],
     )
 
@@ -1101,24 +1244,31 @@ def demo_analyze_answer(
     elif not has_tech and not has_substance:
         gaps.append("可以再补充一点具体的做法或想法")
 
-    tech_start = max_turns if max_turns <= 3 else (max_turns - 1 if max_turns <= 5 else max_turns // 2)
-    if turn_index >= max_turns:
+    plan = plan_next_question_stage(turn_index, max_turns)
+    stage = plan["stage"]
+    if stage == "wrap_up":
         action = "wrap_up"
-        reason = f"已完成 {turn_index} 轮初面交流，信息量已足够生成初筛评估报告，礼貌收尾。"
-    elif turn_index >= tech_start:
-        q_num = turn_index - tech_start + 1
-        q_tot = max(1, max_turns - tech_start)
+        reason = f"已完成全部 {turn_index} 轮五段式初面交流，信息量已足够生成初筛评估报告，礼貌收尾。"
+    elif stage == "project_intro":
+        if length < 30:
+            action = "follow_up_probe"
+            reason = "自我介绍偏简短，结合最近一个核心项目自然展开了解更多实战背景。"
+        else:
+            action = "next_topic"
+            reason = "自我介绍清晰自然，切入第 2 题了解候选人最近的一个核心项目。"
+    elif stage == "project_probe":
+        if max_turns <= 5 and consecutive_probes >= 1 and length >= 35:
+            action = "next_topic"
+            reason = f"回应扎实详尽，顺势推进项目追问（{plan['facet_name']}）。"
+        else:
+            action = "follow_up_probe"
+            reason = f"围绕最近项目开展第 {plan['stage_idx']}/{plan['stage_total']} 轮递进追问：{plan['facet_name']}。"
+    elif stage == "jd_skill":
         action = "tech_basics"
-        reason = f"项目与基本面交流完成，进入岗位 JD 核心技术试探（第 {q_num}/{q_tot} 题）。"
-    elif consecutive_probes >= 1:
-        action = "next_topic"
-        reason = "当前话题已基本了解，保持轻松初面节奏切入下一话题。"
-    elif length < 45:
-        action = "follow_up_probe"
-        reason = f"回答比较简短（{gaps[0] if gaps else '请对方再多聊一句'}），温和补问一次。"
+        reason = f"项目了解已较完善，进入岗位 JD 必备专业技能问答（第 {plan['stage_idx']}/{plan['stage_total']} 题）。"
     else:
         action = "next_topic"
-        reason = "回应自然切题，顺畅推进到下一个初面摸底话题。"
+        reason = "JD 核心技能试探完成，进入最后 1 题了解团队协作习惯与求职意向。"
 
     snippet = msg[:36].replace("\n", " ")
     return AnswerAnalysis(
@@ -1133,6 +1283,136 @@ def demo_analyze_answer(
     )
 
 
+def _build_jd_skill_questions(jd: ParsedJD, resume: ParsedResume) -> list[tuple[str, str, list[str]]]:
+    """Build ordered JD-must-have skill Q&As so every JD gets tailored skill probing."""
+    curated_rules: list[tuple[tuple[str, ...], str, str, list[str]]] = [
+        (
+            ("langgraph", "langchain", "agent", "工作流", "编排", "multi-agent"),
+            "JD必备技能：LangGraph 与 Agent 编排",
+            "我看岗位 JD 里有提到 Agent 编排（比如 LangGraph / 工作流），你平时有了解过吗？能简单说说它和普通线性调用相比主要解决什么问题吗？",
+            [
+                "LangGraph 核心是把 Agent 执行建模成带共享 State 的有向状态图（节点 + 条件边），支持循环反思、人工介入和断点续跑，比普通线性 Chain 更适合复杂分支和容错。",
+                "它把控制流交给确定性图结构，大模型只在单个节点里做推理和决策，这样流程可控、容易追踪和调试。",
+            ],
+        ),
+        (
+            ("rag", "向量", "检索", "知识库", "milvus", "chroma", "embedding"),
+            "JD必备技能：RAG 检索增强原理",
+            "岗位 JD 里也用到了 RAG / 知识库检索，从文档切片、召回到重排这套基本链路里，你觉得平时最容易影响效果的是哪一环？",
+            [
+                "最常见的是文档切片破坏了上下文语义，以及纯向量检索对精确专有名词或数字不敏感，一般会配合关键词混合检索加一层精排来缓解。",
+                "另外召回后给模型加原文引用校验也很关键，能直观看出回答是不是基于检索片段生成的。",
+            ],
+        ),
+        (
+            ("mcp", "function calling", "tool", "工具调用", "插件"),
+            "JD必备技能：Function Calling 与 MCP",
+            "JD 里涉及模型调用外部工具（Function Calling / MCP），你能简单聊聊它们各自解决什么问题，平时开发里怎么配合吗？",
+            [
+                "Function Calling 让模型能按 JSON Schema 结构化地调用外部工具，而 MCP 进一步统一了工具和上下文资源的接入协议，相当于给 AI 接外部系统做了一个标准接口。",
+                "实际工程里用 MCP 解耦工具服务和 Agent 主体，不同应用就能复用同一套业务或办公系统接口，不用重复写胶水代码。",
+            ],
+        ),
+        (
+            ("fastapi", "python", "pydantic", "后端", "异步"),
+            "JD必备技能：Python / FastAPI 与数据校验",
+            "这个岗位对 Python / FastAPI 后端工程也有要求，你在平时开发中，FastAPI 异步特性或 Pydantic 数据校验一般怎么帮你解决实际问题？",
+            [
+                "FastAPI 的异步很适合调用大模型 API、数据库和第三方 HTTP 这类 I/O 密集型场景，能避免单个慢请求卡死整个服务；Pydantic 则在入口和模型输出处做强类型校验。",
+                "尤其是配合 LLM 结构化输出时，用 Pydantic Schema 可以第一时间拦截缺字段或类型错乱，再决定自动修复还是降级。",
+            ],
+        ),
+        (
+            ("prompt", "提示词", "幻觉", "结构化", "评测", "eval"),
+            "JD必备技能：Prompt 工程与防幻觉",
+            "岗位核心工作里经常要处理大模型输出不稳定或幻觉问题，从基础工程和 Prompt 设计的角度，你平时一般有哪些思路来缓解？",
+            [
+                "常见思路是把推理和确定性逻辑分开：用 Schema 约束格式、用检索/原文引用约束事实依据，数值计算和状态写入尽量交给代码完成。",
+                "同时配一小套代表性测试集，改 Prompt 或换模型前跑一遍回归，能提前发现大多数退化问题。",
+            ],
+        ),
+        (
+            ("sql", "sqlite", "postgres", "mysql", "redis", "缓存", "数据库"),
+            "JD必备技能：数据库与缓存选型",
+            "在构建稳定的业务后端时，你一般怎么看关系型数据库（如 MySQL/PostgreSQL/SQLite）和缓存（如 Redis）各自适合存什么数据？",
+            [
+                "核心业务状态、主记录、审批流和强条件筛选一定放关系型数据库作为单一事实源，避免双写不一致。",
+                "缓存适合放高频只读数据、会话态或外部 Token，配合过期策略既提速又不容易脏数据。",
+            ],
+        ),
+        (
+            ("docker", "k8s", "kubernetes", "ci/cd", "部署", "linux"),
+            "JD必备技能：容器化与工程部署",
+            "岗位里也关注工程化交付（比如 Docker 容器化或线上部署），你平时对服务打包、环境隔离或基础排障这块了解多吗？",
+            [
+                "平时会用 Dockerfile 把 Python/前端依赖和运行环境固定下来，敏感配置通过环境变量注入，避免本地能跑线上报错的问题。",
+                "上线前会配好健康检查接口和关键日志，遇到异常能第一时间通过日志定位是外部接口还是自身逻辑问题。",
+            ],
+        ),
+    ]
+
+    result: list[tuple[str, str, list[str]]] = []
+    used_curated: set[int] = set()
+    used_titles: set[str] = set()
+
+    # 1. Walk JD's own must_have_skills & domain_keywords in order first!
+    ordered_jd_skills = list(dict.fromkeys([*(jd.must_have_skills or []), *(jd.domain_keywords or [])]))
+    for raw_skill in ordered_jd_skills:
+        sk = raw_skill.strip()
+        if not sk:
+            continue
+        low = sk.lower()
+        matched_idx: int | None = None
+        for idx, (keys, title, body, hints) in enumerate(curated_rules):
+            if idx not in used_curated and any(k in low for k in keys):
+                matched_idx = idx
+                break
+        if matched_idx is not None:
+            _, title, body, hints = curated_rules[matched_idx]
+            used_curated.add(matched_idx)
+            used_titles.add(title)
+            result.append((title, body, hints))
+        else:
+            title = f"JD必备技能：{sk}"
+            if title not in used_titles:
+                used_titles.add(title)
+                result.append(
+                    (
+                        title,
+                        f"我看这个岗位 JD 里有提到「{sk}」，你平时在项目或学习里接触过吗？能简单聊聊你对它的理解和常见使用场景吗？",
+                        [
+                            f"平时在项目里用过「{sk}」，它主要用来解决核心业务流程里的关键痛点，落地时会结合团队现有技术栈做轻量化封装。",
+                            f"对「{sk}」的核心原理和适用边界有一定了解，即便有没覆盖到的细节也能结合文档和实践很快上手。",
+                        ],
+                    )
+                )
+
+    # 2. Fill remaining slots with relevant general foundational tech questions if JD had < 5 skills
+    fallback_extras: list[tuple[str, str, list[str]]] = [
+        (
+            "JD必备技能：长对话记忆与上下文管理",
+            "多轮对话应用在聊到很多轮以后，容易出现上下文太长或前面信息遗忘，你了解常见有哪些基础的记忆管理思路吗？",
+            [
+                "常见做法是把短期对话滑动窗口（保留最近几轮）和长期结构化记忆（把关键实体、偏好落数据库按需注入）拆开管理。",
+                "对较长历史还可以定期做摘要压缩，只把核心事实和当前状态注入上下文，既省成本又不容易跑偏。",
+            ],
+        ),
+        *[
+            (title, body, hints)
+            for idx, (_, title, body, hints) in enumerate(curated_rules)
+            if idx not in used_curated
+        ],
+    ]
+    for item in fallback_extras:
+        if len(result) >= 6:
+            break
+        if item[0] not in used_titles:
+            used_titles.add(item[0])
+            result.append(item)
+
+    return result
+
+
 def demo_interviewer_reply(
     *,
     persona_id: str,
@@ -1142,194 +1422,130 @@ def demo_interviewer_reply(
     analysis: AnswerAnalysis,
     topic_index: int,
     turn_index: int,
-    max_turns: int = 10,
+    max_turns: int = 11,
 ) -> InterviewTurnResponse:
     action = analysis.recommended_action
+    plan = plan_next_question_stage(turn_index, max_turns)
+    stage = plan["stage"]
+    stage_label = plan["strategy_label"]
     echo_terms = _extract_skills(candidate_message)[:2]
-    echo_phrase = f"你刚才提到的「{' / '.join(echo_terms)}」" if echo_terms else "你刚才分享的思路"
-    miss_skill = next((s for s in jd.must_have_skills if s not in resume.skills), "生产级容错与评测")
+    echo_phrase = f"你刚才提到的「{' / '.join(echo_terms)}」" if echo_terms else "你刚才的分享"
+    recent_proj = resume.projects[0].name if resume.projects else "你最近做的一个核心项目"
 
-    next_topics = [
-        ("项目分工与个人收获", "聊完整体背景，在这个项目里你自己投入精力最多、也最有成就感的一块工作是什么？"),
-        ("问题处理与实践复盘", "做项目过程中难免会遇到卡壳或者和预期不一样的情况，你印象比较深的一次是怎么解决的？"),
-        ("团队沟通与协作风格", "平时在团队里和业务方、产品或者其他研发同事配合时，你比较习惯什么样的沟通协作方式？"),
-        ("求职动机与岗位期待", f"也想了解一下你的个人想法：看机会时为什么会对我们「{jd.title}」比较感兴趣，对下一份工作最看重什么？"),
-    ]
-
-    if action == "tech_basics":
-        tech_start = max_turns if max_turns <= 3 else (max_turns - 1 if max_turns <= 5 else max_turns // 2)
-        tech_idx = max(0, turn_index - tech_start)
-        skill_hay = " ".join([*(jd.must_have_skills or []), *(resume.skills or []), jd.title]).lower()
-
-        # Curated foundational tech concept pool prioritized by JD & Resume relevance
-        candidate_tech_qs: list[tuple[str, str, list[str]]] = []
-        if any(k in skill_hay for k in ("langgraph", "langchain", "agent", "工作流")):
-            candidate_tech_qs.append(
-                (
-                    "基础知识点：LangGraph 与 Agent 编排",
-                    "能简单介绍一下 LangGraph 的核心设计思路吗？它和普通线性 Chain 相比，主要解决什么问题？",
-                    [
-                        "LangGraph 核心是把 Agent 执行建模成带共享 State 的有向状态图（节点 + 条件边），支持循环反思、人工介入和断点续跑，比普通线性 Chain 更适合复杂分支和容错。",
-                        "它把控制流交给确定性图结构，大模型只在单个节点里做推理和决策，这样流程可控、容易追踪和调试。",
-                    ],
-                )
-            )
-        if any(k in skill_hay for k in ("rag", "向量", "检索", "知识库")):
-            candidate_tech_qs.append(
-                (
-                    "基础知识点：RAG 检索增强原理",
-                    "平时用 RAG（检索增强生成）时，从文档切片、召回到重排这套基本链路里，你觉得最容易影响效果的是哪一环？",
-                    [
-                        "最常见的是文档切片破坏了上下文语义，以及纯向量检索对精确专有名词或数字不敏感，一般会配合关键词混合检索加一层精排来缓解。",
-                        "另外召回后给模型加原文引用校验也很关键，能直观看出回答是不是基于检索片段生成的。",
-                    ],
-                )
-            )
-        if any(k in skill_hay for k in ("mcp", "function calling", "tool", "工具", "agent")):
-            candidate_tech_qs.append(
-                (
-                    "基础知识点：Function Calling 与 MCP",
-                    "能聊聊 Function Calling 和 MCP（Model Context Protocol）各自解决什么问题，平时开发里怎么配合使用吗？",
-                    [
-                        "Function Calling 让模型能按 JSON Schema 结构化地调用外部工具，而 MCP 进一步统一了工具和上下文资源的接入协议，相当于给 AI 接外部系统做了一个标准 USB 接口。",
-                        "实际工程里用 MCP 解耦工具服务和 Agent 主体，不同应用就能复用同一套飞书、数据库或业务接口，不用每个项目重复写胶水代码。",
-                    ],
-                )
-            )
-        if any(k in skill_hay for k in ("fastapi", "python", "pydantic", "后端")):
-            candidate_tech_qs.append(
-                (
-                    "基础知识点：FastAPI 与 Pydantic 校验",
-                    "在 Python 后端或 AI 接口开发中，FastAPI 的异步特性和 Pydantic 数据校验分别帮你解决哪些实际问题？",
-                    [
-                        "FastAPI 的异步很适合调用大模型 API、数据库和第三方 HTTP 这类 I/O 密集型场景，能避免单个慢请求卡死整个服务；Pydantic 则在入口和模型输出处做强类型校验。",
-                        "尤其是配合 LLM 结构化输出时，用 Pydantic Schema 可以第一时间拦截缺字段或类型错乱，再决定自动修复还是降级。",
-                    ],
-                )
-            )
-        candidate_tech_qs.append(
-            (
-                "基础知识点：大模型幻觉与结构化输出",
-                "大模型在业务系统里经常出现『一本正经胡说八道』或输出格式不稳定，从基础工程思路看，通常有哪些办法来缓解？",
-                [
-                    "常见思路是把推理和确定性逻辑分开：用 Schema 约束格式、用检索/原文引用约束事实依据，数值计算和状态写入尽量交给代码完成。",
-                    "同时配一小套代表性测试集，改 Prompt 或换模型前跑一遍回归，能提前发现大多数退化问题。",
-                ],
-            )
-        )
-        candidate_tech_qs.append(
-            (
-                "基础知识点：长对话记忆与上下文管理",
-                "多轮对话 Agent 在聊到十几轮以后，很容易出现上下文太长、成本飙升或者前面说过的事忘掉，一般有哪些基础的记忆管理思路？",
-                [
-                    "常见做法是把短期对话滑动窗口（保留最近几轮）和长期结构化记忆（把关键实体、偏好落数据库按需注入）拆开管理。",
-                    "对于特别长的历史，还可以在后台做摘要压缩，只把关键决策和当前状态塞进 System Prompt，既省 Token 又不容易跑偏。",
-                ],
-            )
-        )
-        candidate_tech_qs.append(
-            (
-                "基础知识点：关系型数据库与缓存配合",
-                "在构建高可靠 AI 应用后端时，你一般怎么看 SQLite/PostgreSQL 这类结构化数据库和缓存/向量库各自适合存什么数据？",
-                [
-                    "核心业务状态、主记录、审批流和强条件筛选（比如分数、年限、岗位状态）一定放关系型数据库作为单一事实源，避免双写不一致。",
-                    "缓存适合放高频只读数据或 Token，向量检索则作为语义补充，和结构化过滤配合使用会稳很多。",
-                ],
-            )
+    if stage == "wrap_up" or action == "wrap_up":
+        closing_map = {
+            "strict_cto": "好的，感谢你的回答。今天的初面交流就到这里，我对你的项目经历和技术基础已经有了比较清晰的了解。系统正在整理初面评估报告，稍后同步给招聘团队。",
+            "warm_hr": f"非常感谢 {resume.name} 今天轻松真诚的分享！从项目到专业技能聊得都很清楚，今天的初面就先告一段落啦。系统马上为你生成初面评估报告，祝你一切顺利！",
+            "sharp_architect": f"收到，你对项目实现和岗位核心技能的思路我都记录下来了。本轮初面到此结束，接下来系统会结合全部 {turn_index} 轮对话生成综合初筛评估报告。",
+            "product_vp": "聊得很顺畅，感谢你的时间！今天的初面沟通就先到这里，系统正在汇总你的表现并生成初面评估报告同步给团队。",
+            "fusion_lead": "感谢你的认真交流，今天对你的项目落地经验和核心技能了解度有了直观认识。系统正在生成结构化初面评估报告，稍后会有同事跟进。",
+        }
+        return InterviewTurnResponse(
+            reply_text=closing_map.get(persona_id, closing_map["warm_hr"]),
+            strategy_used="wrap_up",
+            strategy_label=stage_label,
+            strategy_reason=analysis.strategy_reason,
+            topic_covered="初面总结与收尾",
+            suggested_candidate_hints=[],
         )
 
-        q_title, q_body, q_hints = candidate_tech_qs[tech_idx % len(candidate_tech_qs)]
-        if tech_idx == 0:
+    if stage == "project_intro":
+        reply = (
+            f"谢谢你的自我介绍，背景挺清晰的！"
+            f"那我们直接切入项目经历吧——看你简历里最近做过「{recent_proj}」，能先大概介绍一下这个项目是做什么的、背景是什么，以及你在里面主要负责哪一块吗？"
+        )
+        return InterviewTurnResponse(
+            reply_text=reply,
+            strategy_used=action,
+            strategy_label=stage_label,
+            strategy_reason=analysis.strategy_reason,
+            topic_covered=f"第2题：最近项目概述（{recent_proj}）",
+            suggested_candidate_hints=[
+                f"「{recent_proj}」主要是为了解决团队人工处理流程耗时长、容易出错的痛点。我在里面担任核心开发，负责整体方案设计、关键模块落地和上线联调。",
+                f"这个项目是我最近主导落地的，业务方希望用 AI 提效，我先从高频痛点切入跑通了最小闭环，再逐步补齐稳定性和办公流集成。",
+            ],
+        )
+
+    if stage == "project_probe":
+        probe_idx = plan["stage_idx"]
+        probe_total = plan["stage_total"]
+        facet_name = plan["facet_name"]
+        probe_bank = [
+            (
+                f"明白，{echo_phrase}听起来背景挺有意思的。顺着这个项目多了解一下业务细节——当时使用这个系统的核心用户是谁，业务上最想解决的痛点和你本人的具体职责边界是怎么划分的？",
+                [
+                    "核心用户是一线研发和职能同事，之前大家每天要手工整理大量文档和表格。我负责把核心业务流程抽象成自动化流水线，同时和产品一起对齐验收口径。",
+                    "团队里我主要负责后端和 Agent 编排这块，前端同事配合做交互展示，业务方负责提供真实样本和最终验收。",
+                ],
+            ),
+            (
+                f"清楚了，业务场景挺实在的。那技术方案上能展开说说吗——针对刚才聊的这个项目，整体架构和关键模块你是怎么设计的，当时为什么选了这套技术栈？",
+                [
+                    "整体上我拆成了文档解析、AI 编排推理、确定性校验和业务数据落库四层，选 LangGraph + FastAPI + SQLite 是兼顾了开发效率、状态可控性和后续维护成本。",
+                    "我们把大模型擅长的语义理解和代码擅长的计算校验做了明确分工，这样既发挥了模型灵活性，又不会让核心业务数据出错。",
+                ],
+            ),
+            (
+                f"架构拆得挺清晰的！顺着{echo_phrase}再问一个具体的技术实现细节——在核心链路里，比如数据流转、模型调用或者结果可靠性这块，具体代码或流程是怎么落地的？",
+                [
+                    "具体实现上我们用了结构化 Schema（Pydantic）强制约束模型输出，并在入库前做了一层确定性校验与原文溯源，遇到格式异常会自动重试或平滑降级。",
+                    "工具调用和状态更新是解耦的，每一步执行都会记 Trace 日志，出问题时能快速定位到具体节点和输入输出。",
+                ],
+            ),
+            (
+                f"了解，实现思路很务实。最后一个关于这个项目的问题——推进过程中遇到过最棘手的一次难点或踩坑是什么？当时怎么排查优化的，回头看还有哪块觉得能做得更好？",
+                [
+                    "最大的难点是模型偶尔会漏字段或回复不稳定，后来我们加了确定性校验闸门和一小套回归样例，发版前自动跑一遍，稳定性提升特别明显。",
+                    "回头看如果时间更充裕，我会把评测集和业务反馈闭环做得更早一些，这样调优 Prompt 和换模型时心里更有底。",
+                ],
+            ),
+        ]
+        q_body, q_hints = probe_bank[(probe_idx - 1) % len(probe_bank)]
+        return InterviewTurnResponse(
+            reply_text=q_body,
+            strategy_used=action,
+            strategy_label=stage_label,
+            strategy_reason=analysis.strategy_reason,
+            topic_covered=f"项目追问 ({probe_idx}/{probe_total})：{facet_name}",
+            suggested_candidate_hints=q_hints,
+        )
+
+    if stage == "jd_skill":
+        skill_idx = plan["stage_idx"]
+        skill_total = plan["stage_total"]
+        jd_skill_qs = _build_jd_skill_questions(jd, resume)
+        q_title, q_body, q_hints = jd_skill_qs[(skill_idx - 1) % len(jd_skill_qs)]
+        if skill_idx == 1:
             intro = (
-                "项目经历这块我听得挺清楚了，接下来帮技术团队顺便聊几道比较基础的技术知识点题，轻松答就行——"
+                "好呀，这个项目的业务和技术细节我了解得很清楚了！接下来帮技术团队顺便聊几道岗位 JD 里的必备技能问答，轻松答就行——"
                 if persona_id == "warm_hr"
-                else "项目经历这块我了解得差不多了，接下来我们切到几道比较基础的技术知识点题轻松聊一下——"
+                else "项目这块我了解得很透彻了，接下来围绕岗位 JD 里的几个必备专业技能，轻松聊几道问答看看你的了解程度——"
             )
         else:
-            intro = f"嗯，{echo_phrase}说得挺清楚的。那我们接着聊下一道基础技术题："
+            intro = f"嗯，{echo_phrase}说得挺清楚的。那我们接着聊下一道岗位必备技能题："
         return InterviewTurnResponse(
             reply_text=f"{intro}{q_body}",
             strategy_used="tech_basics",
-            strategy_label=STRATEGY_LABELS["tech_basics"],
+            strategy_label=stage_label,
             strategy_reason=analysis.strategy_reason,
             topic_covered=q_title,
             suggested_candidate_hints=q_hints,
         )
 
-    if action == "wrap_up":
-        closing_map = {
-            "strict_cto": "好的，感谢你的回答。今天的架构深挖和边界核验就到这里，我对你的工程实战能力已经有了比较清晰的判断。系统正在为你生成结构化面试评估报告，稍后我们会通过飞书同步后续进展。",
-            "warm_hr": f"非常感谢 {resume.name} 今天的坦诚分享！听完你的经历收获很大，今天的模拟面试就先告一段落啦。系统马上会为你整理一份详细的优势与建议评估报告，祝你一切顺利！",
-            "sharp_architect": f"收到，你对关键链路的思考我已经记录完整。本轮技术面到此结束，接下来我将结合全部 {turn_index} 轮对话表现，输出涵盖匹配度、深挖风险与下一轮建议的完整评估报告。",
-            "product_vp": "很有启发，感谢你的时间！今天的业务与落地交流就先到这里，我们正在汇总全流程评估报告，并准备同步给招聘团队推进下一步决策。",
-            "fusion_lead": "感谢你的深入交流。可控核聚变研发对严谨性和工程落地要求极高，今天我们对你的确定性防幻觉思维和协同意识有了直观了解，系统正在生成结构化评估报告。",
-        }
-        return InterviewTurnResponse(
-            reply_text=closing_map.get(persona_id, closing_map["strict_cto"]),
-            strategy_used="wrap_up",
-            strategy_label=STRATEGY_LABELS["wrap_up"],
-            strategy_reason=analysis.strategy_reason,
-            topic_covered="面试总结与收尾",
-            suggested_candidate_hints=[],
-        )
-
-    if action == "follow_up_probe":
-        if persona_id == "warm_hr":
-            reply = (
-                f"谢谢分享，{echo_phrase}听起来挺有意思的。能不能稍微展开一点——"
-                "当时这件事里，你自己最核心的贡献是什么？最后团队或业务方的反馈怎么样？"
-            )
-        else:
-            reply = (
-                f"了解，{echo_phrase}这个大方向挺清晰的。我顺着多问一句："
-                "当时为什么选择了这个方案而没用更简单的做法？落地过程中最大的难点是什么？"
-            )
-        return InterviewTurnResponse(
-            reply_text=reply,
-            strategy_used="follow_up_probe",
-            strategy_label=STRATEGY_LABELS["follow_up_probe"],
-            strategy_reason=analysis.strategy_reason,
-            topic_covered="顺势追问：方案取舍与个人贡献",
-            suggested_candidate_hints=[
-                "当时主要权衡了开发周期和稳定性：纯靠 Prompt 容易飘，所以把关键校验和状态流转抽出来用代码兜底，既好维护也能保证结果稳定。",
-                "最大的难点其实是和业务方对齐评价标准，后来我们拉了一批真实样本做对照测试，大家一眼就能看出效果好坏，推进就顺畅多了。",
-            ],
-        )
-
-    if action == "pressure_verify":
-        reply = (
-            f"嗯，{echo_phrase}听起来整体挺顺的。假设一个真实线上会遇到的情况："
-            "如果上线后模型偶尔出现答非所问或者接口超时，你一般会怎么设计兜底方案，避免影响一线同事正常使用？"
-        )
-        return InterviewTurnResponse(
-            reply_text=reply,
-            strategy_used="pressure_verify",
-            strategy_label=STRATEGY_LABELS["pressure_verify"],
-            strategy_reason=analysis.strategy_reason,
-            topic_covered="场景探讨：线上异常与兜底思路",
-            suggested_candidate_hints=[
-                "大思路是把关键环节做降级和人工复核入口：模型抽风或超时时自动重试并切换备用模型，置信度低就直接标出来让人工确认，绝不静默写脏数据。",
-                "另外会把关键步骤的输入输出留痕，这样业务反馈有问题时能很快定位是模型问题还是数据本身的问题。",
-            ],
-        )
-
-    t_title, t_question = next_topics[topic_index % len(next_topics)]
-    prefix_map = {
-        "strict_cto": f"好，{echo_phrase}这块逻辑是自洽的。",
-        "warm_hr": f"听完{echo_phrase}感觉你在实战中沉淀很深，表达也很清晰！",
-        "sharp_architect": f"明白，{echo_phrase}抓住了核心权衡点。",
-        "product_vp": f"不错，{echo_phrase}体现了很强的落地意识。",
-        "fusion_lead": f"了解，{echo_phrase}在严谨度上考虑得比较扎实。",
-    }
+    # stage == "closing_fit"
+    reply = (
+        f"专业技能这块聊得挺顺畅的！最后轻松问一个收尾问题——平时在团队里和业务、产品或其他研发同事配合时，"
+        f"你比较习惯什么样的沟通协作方式？以及看机会时为什么对我们「{jd.title}」比较感兴趣？"
+    )
     return InterviewTurnResponse(
-        reply_text=f"{prefix_map.get(persona_id, '')}{t_question}",
+        reply_text=reply,
         strategy_used="next_topic",
-        strategy_label=STRATEGY_LABELS["next_topic"],
+        strategy_label=stage_label,
         strategy_reason=analysis.strategy_reason,
-        topic_covered=t_title,
+        topic_covered="收尾沟通：团队协作习惯与求职意向",
         suggested_candidate_hints=[
-            "我会把 LLM 语义推理与确定性代码校验彻底拆开：数字与溯源绝不让模型盲猜，同时建立 Prompt Registry + Trace 追踪 + RAGAS/Benchmark 自动化回归测试，发版前自动拦截退化。",
-            "在企业协同落地时，我会结合飞书交互式审批卡片和多维表格把人工复核闸门直接嵌入员工高频工作流，做到低置信度 100% 人工兜底且可审计。",
+            "平时协作我习惯先把目标和边界对齐清楚，有卡点早同步、不闷头硬扛；看咱们这个岗位主要是业务场景真实、团队工程氛围好，很契合我接下来的成长方向。",
+            "我比较喜欢跨团队直接沟通需求，先快速出可演示的小版本收集反馈再迭代；这次看机会最看重能把 AI 能力真正落到业务里产生价值。",
         ],
     )
 

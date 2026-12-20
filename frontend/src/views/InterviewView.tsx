@@ -52,7 +52,7 @@ export function InterviewView({
     preselectedCandidate?.id || candidates[0]?.id || '',
   );
   const [selectedPersonaId, setSelectedPersonaId] = useState<string>('warm_hr');
-  const [maxTurns, setMaxTurns] = useState(10);
+  const [maxTurns, setMaxTurns] = useState(11);
 
   // Standalone Scenario 2 upload fields
   const [quickJdText, setQuickJdText] = useState('');
@@ -586,18 +586,43 @@ export function InterviewView({
 
               {/* Step 3: Turn depth + Launch */}
               <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl bg-slate-50 p-4">
-                <div className="flex items-center gap-4">
+                <div className="flex flex-wrap items-center gap-4">
                   <label className="text-xs font-semibold text-slate-700">
                     规划对话轮次：<span className="text-brand-600">{maxTurns} 轮</span>
                     <span className="ml-1.5 font-normal text-slate-500">
-                      （前 {maxTurns <= 5 ? maxTurns - 1 : Math.floor(maxTurns / 2)} 轮项目与初面摸底 + 后{' '}
-                      {Math.max(1, maxTurns - (maxTurns <= 5 ? maxTurns - 1 : Math.floor(maxTurns / 2)))} 轮 JD 核心技术试探）
+                      {(() => {
+                        const bp =
+                          maxTurns === 11
+                            ? { probes: 4, skills: 4, fit: 1 }
+                            : maxTurns === 10
+                              ? { probes: 3, skills: 4, fit: 1 }
+                              : maxTurns === 12
+                                ? { probes: 4, skills: 5, fit: 1 }
+                                : maxTurns >= 13
+                                  ? {
+                                      probes: 4 + Math.floor((maxTurns - 12) / 2),
+                                      skills: 5 + (maxTurns - 12 - Math.floor((maxTurns - 12) / 2)),
+                                      fit: 1,
+                                    }
+                                  : maxTurns === 9
+                                    ? { probes: 3, skills: 3, fit: 1 }
+                                    : maxTurns === 8
+                                      ? { probes: 2, skills: 3, fit: 1 }
+                                      : maxTurns === 7
+                                        ? { probes: 2, skills: 2, fit: 1 }
+                                        : maxTurns === 6
+                                          ? { probes: 2, skills: 1, fit: 1 }
+                                          : maxTurns === 5
+                                            ? { probes: 1, skills: 1, fit: 1 }
+                                            : { probes: 1, skills: 1, fit: 0 };
+                        return `（1 自我介绍 → 1 最近项目 → ${bp.probes} 项目追问 → ${bp.skills} JD必备技能${bp.fit ? ` → ${bp.fit} 协作/意向` : ''}）`;
+                      })()}
                     </span>
                   </label>
                   <input
                     type="range"
                     min={4}
-                    max={12}
+                    max={14}
                     value={maxTurns}
                     onChange={(e) => setMaxTurns(Number(e.target.value))}
                     className="w-32 accent-brand-500"

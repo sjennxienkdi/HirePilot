@@ -1607,7 +1607,7 @@ async def quick_upload_and_start_interview(
     jd_file: UploadFile | None = File(None),
     resume_file: UploadFile = File(...),
     persona_id: str = Form("warm_hr"),
-    max_turns: int = Form(10),
+    max_turns: int = Form(11),
     db: Session = Depends(get_db),
 ):
     """Scenario 2 standalone entrypoint: upload 1 JD + 1 Resume directly and start interviewing."""
@@ -1838,7 +1838,7 @@ def resume_incomplete_interview(session_id: str, db: Session = Depends(get_db)):
     session.completed_at = None
     session.report_json = "{}"
     if session.max_turns <= session.current_turn:
-        session.max_turns = min(12, session.current_turn + 3)
+        session.max_turns = min(14, session.current_turn + 3)
     db.commit()
     db.refresh(session)
     schedule_live_bitable_upsert([session.candidate_id], reason="模拟面试续面中")

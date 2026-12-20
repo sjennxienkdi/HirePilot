@@ -2764,11 +2764,14 @@ def test_jd_lifecycle_close_and_talent_pool_time_expiry_mechanism(client: TestCl
     assert react_cand["remaining_days"] >= 89
 
 
-def test_two_phase_10_turn_interview_project_then_foundational_tech(client: TestClient):
-    """Verify the default 10-turn two-phase AI Mock Interviewer (warm_hr default):
-    - Answers 1..4 stay in Phase 1 (Project Experience: 5 Q&A including opening).
-    - Answers 5..9 transition cleanly into Phase 2 (`tech_basics`: 5 foundational tech concept questions like LangGraph/RAG/MCP).
-    - Answer 10 wraps up and produces a complete 5-dimension report.
+def test_five_stage_11_turn_interview_blueprint(client: TestClient):
+    """Verify the default 11-turn 5-stage AI First-Round Screening Interview (warm_hr default):
+    - Opening (Q1): 自我介绍
+    - After Turn 1 (Q2): 最近项目概述
+    - After Turns 2..5 (Q3..Q6): 4 项目追问 (业务细节 → 技术方案 → 技术实现 → 难点与优化)
+    - After Turns 6..9 (Q7..Q10): 4 JD 必备技能问答 (`tech_basics`, 4 distinct topics)
+    - After Turn 10 (Q11): 1 协作习惯 / 求职意向
+    - After Turn 11: wrap_up + complete 5-dimension first-round screening report (ZERO pressure_verify!).
     """
     jds = client.get("/api/jds").json()["items"]
     cands = client.get("/api/candidates").json()["items"]
@@ -2777,7 +2780,7 @@ def test_two_phase_10_turn_interview_project_then_foundational_tech(client: Test
         cands = client.get("/api/candidates").json()["items"]
     target_cand = cands[0]
 
-    # Start with default persona (warm_hr) and default max_turns (10)
+    # Start with default persona (warm_hr) and default max_turns (11)
     r_start = client.post(
         "/api/interview/sessions",
         json={"jd_id": target_cand["jd_id"], "candidate_id": target_cand["id"]},
@@ -2785,32 +2788,49 @@ def test_two_phase_10_turn_interview_project_then_foundational_tech(client: Test
     assert r_start.status_code == 200
     sess = r_start.json()["session"]
     assert sess["persona_id"] == "warm_hr"
-    assert sess["max_turns"] == 10
+    assert sess["max_turns"] == 11
+    opening_msg = sess["transcript"][0]
+    assert opening_msg["strategy_used"] == "opening"
+    assert "自我介绍" in opening_msg["strategy_label"]
     sid = sess["id"]
 
     strategies: list[str] = []
+    labels: list[str] = []
+    probe_topics: list[str] = []
     tech_topics: list[str] = []
-    for turn in range(1, 11):
+    for turn in range(1, 12):
         msg = (
-            f"第{turn}轮回答：我在项目中主要负责核心架构设计与 LangGraph 状态机编排，结合 RAG 与 FastAPI 落地，"
-            f"把关键校验和工具调用解耦，团队协作推进非常顺畅。"
+            f"第{turn}轮回答：我在最近的核心项目里主要负责整体架构设计与 LangGraph 状态机编排，结合 RAG 与 FastAPI 落地，"
+            f"把关键校验和工具调用解耦，平时和团队沟通协作也很顺畅。"
         )
         r_msg = client.post(f"/api/interview/sessions/{sid}/message", json={"message": msg})
         assert r_msg.status_code == 200
         last_ai = r_msg.json()["session"]["transcript"][-1]
         strategies.append(last_ai["strategy_used"])
+        labels.append(last_ai["strategy_label"])
+        if "项目追问" in last_ai["strategy_label"]:
+            probe_topics.append(last_ai["topic_covered"])
         if last_ai["strategy_used"] == "tech_basics":
             tech_topics.append(last_ai["topic_covered"])
 
-    # Turns 1..4 replies stay in Phase 1 (first-round project screening, NEVER pressure_verify/stress test!)
+    # NEVER trigger pressure_verify stress testing
     assert "pressure_verify" not in strategies
-    assert all(st in {"follow_up_probe", "next_topic"} for st in strategies[:4])
-    # Turns 5..9 replies are ALL Phase 2 (`tech_basics` — 5 JD core tech probing questions!)
-    assert strategies[4:9] == ["tech_basics"] * 5
-    # All 5 JD core tech probing topics are distinct!
-    assert len(set(tech_topics)) == 5
-    # Turn 10 reply wraps up and completes the session
-    assert strategies[9] == "wrap_up"
+    # Q2 (after Turn 1): 最近项目概述
+    assert strategies[0] == "next_topic"
+    assert "最近项目" in labels[0]
+    # Q3..Q6 (after Turns 2..5): 4 distinct 项目追问 facets
+    assert strategies[1:5] == ["follow_up_probe"] * 4
+    assert all("项目追问" in lbl for lbl in labels[1:5])
+    assert len(set(probe_topics)) == 4
+    # Q7..Q10 (after Turns 6..9): 4 distinct JD 必备技能 questions
+    assert strategies[5:9] == ["tech_basics"] * 4
+    assert all("JD必备技能" in lbl for lbl in labels[5:9])
+    assert len(set(tech_topics)) == 4
+    # Q11 (after Turn 10): 协作习惯与求职意向
+    assert strategies[9] == "next_topic"
+    assert "协作" in labels[9] or "意向" in labels[9]
+    # After Turn 11: wrap_up + completed 5-dimension report
+    assert strategies[10] == "wrap_up"
     final_sess = r_msg.json()["session"]
     assert final_sess["status"] == "completed"
     assert final_sess["report"] is not None

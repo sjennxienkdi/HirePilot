@@ -320,7 +320,7 @@ class InterviewStartRequest(BaseModel):
     jd_id: str
     candidate_id: str
     persona_id: Literal["warm_hr", "strict_cto", "sharp_architect", "product_vp", "fusion_lead"] = "warm_hr"
-    max_turns: int = Field(default=10, ge=3, le=12)
+    max_turns: int = Field(default=11, ge=3, le=14)
 
 
 class InterviewMessageRequest(BaseModel):

@@ -28,10 +28,12 @@ from langgraph.graph import END, StateGraph
 
 from backend.agents.local_intelligence import (
     STRATEGY_LABELS,
+    compute_interview_blueprint,
     demo_analyze_answer,
     demo_generate_report,
     demo_interviewer_reply,
     demo_opening_turn,
+    plan_next_question_stage,
 )
 from backend.harness.llm_gateway import llm_gateway
 from backend.models.schemas import (
@@ -63,27 +65,11 @@ class InterviewTurnState(TypedDict, total=False):
     traces: list[dict[str, Any]]
 
 
-def _compute_tech_phase_start(max_turns: int) -> int:
-    """Split an interview cleanly into Phase 1 (Project Experience) + Phase 2 (Foundational Tech Q&A).
-
-    - max_turns=10 (default): tech_start=5 -> Answers 1..5 (5 turns project experience) + Answers 6..10 (5 turns foundational tech Q&A) -> wrap_up!
-    - max_turns=8: tech_start=4 -> 4 project + 4 tech
-    - max_turns=6: tech_start=3 -> 3 project + 3 tech
-    - max_turns=12: tech_start=6 -> 6 project + 6 tech
-    - max_turns=4: tech_start=3 -> 3 project (turns 1..2 project, turn 3 tech, turn 4 wrap_up)
-    """
-    if max_turns <= 3:
-        return max_turns
-    if max_turns <= 5:
-        return max_turns - 1
-    return max_turns // 2
-
-
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def _format_transcript(transcript: list[dict[str, Any]], limit: int = 12) -> str:
+def _format_transcript(transcript: list[dict[str, Any]], limit: int = 16) -> str:
     lines = []
     for item in transcript[-limit:]:
         role = "面试官" if item.get("role") == "interviewer" else "候选人"
@@ -104,11 +90,13 @@ def generate_opening_turn(
         f"<job_description>\n{json.dumps(jd.model_dump(), ensure_ascii=False)}\n</job_description>\n\n"
         f"<candidate_resume>\n{json.dumps(resume.model_dump(), ensure_ascii=False)}\n</candidate_resume>\n\n"
         + (f"{calibration_memory}\n\n" if calibration_memory else "")
-        + "请生成一段轻松、口语化的真实面试开场白（45-85字）：先打个招呼，然后请候选人挑简历里最有代表性的一个项目，"
-        "大概聊聊这个项目是做什么的、自己主要负责哪一块（轻松好接话，不要一上来就问指标、细节或术语）。"
-        "strategy_used 固定为 \"opening\"，strategy_label 固定为 \"🎯 项目经历 · 自然开场\"。"
+        + "请生成一段轻松、亲切、口语化的初面开场白（45-85字）：\n"
+        "1. 先和候选人热情打个招呼、简短自我介绍面试官身份和本次初面岗位；\n"
+        "2. **第 1 题固定请候选人做一个简短的自我介绍**（比如过往背景、最近主要在做的方向或擅长的领域），轻松好接话；\n"
+        "3. **不要在开场白就追问项目细节或专业技术题**（项目会在第 2 题专门展开）。\n"
+        'strategy_used 固定为 "opening"，strategy_label 固定为 "👋 第1题 · 自我介绍"。'
     )
-    return llm_gateway.invoke_structured(
+    reply, trace = llm_gateway.invoke_structured(
         node_name="interview_init_persona",
         schema_cls=InterviewTurnResponse,
         system_prompt=PROMPTS["interview_reply"]["system"],
@@ -116,6 +104,9 @@ def generate_opening_turn(
         demo_builder=lambda: demo_opening_turn(jd, resume, persona_id),
         temperature=0.45,
     )
+    reply.strategy_used = "opening"
+    reply.strategy_label = STRATEGY_LABELS["opening"]
+    return reply, trace
 
 
 def _node_analyze_answer(state: InterviewTurnState) -> InterviewTurnState:
@@ -124,23 +115,19 @@ def _node_analyze_answer(state: InterviewTurnState) -> InterviewTurnState:
     transcript = state.get("transcript", [])
     msg = state["candidate_message"]
     turn_index = int(state.get("turn_index", 1))
-    max_turns = int(state.get("max_turns", 10))
+    max_turns = int(state.get("max_turns", 11))
     consecutive_probes = int(state.get("consecutive_probes", 0))
 
     calibration_memory = state.get("calibration_memory") or ""
-    tech_start = _compute_tech_phase_start(max_turns)
-    phase_desc = (
-        f"第二阶段·基础技术知识点考察（第 {turn_index - tech_start + 1}/{max(1, max_turns - tech_start)} 题）"
-        if turn_index >= tech_start and turn_index < max_turns
-        else f"第一阶段·项目经历交流（共 {tech_start} 轮项目问答）"
-    )
+    plan = plan_next_question_stage(turn_index, max_turns)
     user_prompt = (
         f"<job_title>{jd.title}（必备技能：{', '.join(jd.must_have_skills[:8])}）</job_title>\n"
         f"<candidate_summary>{resume.summary}；核心项目：{[p.name for p in resume.projects]}</candidate_summary>\n"
         + (f"{calibration_memory}\n" if calibration_memory else "")
         + f"<conversation_history>\n{_format_transcript(transcript)}\n</conversation_history>\n"
         f"<latest_candidate_answer>\n{msg}\n</latest_candidate_answer>\n"
-        f"当前第 {turn_index}/{max_turns} 轮（{phase_desc}），同话题已连续追问 {consecutive_probes} 次。"
+        f"当前候选人刚完成第 {turn_index}/{max_turns} 轮作答；下一题规划阶段：{plan['strategy_label']}（{plan['facet_name']}），"
+        f"请重点客观评估本轮回应质量、沟通表达与理解扎实度（严禁压力测试）。"
     )
 
     analysis, trace = llm_gateway.invoke_structured(
@@ -156,44 +143,57 @@ def _node_analyze_answer(state: InterviewTurnState) -> InterviewTurnState:
 
 
 def _node_route_strategy(state: InterviewTurnState) -> InterviewTurnState:
-    """Deterministic Harness guardrail over LLM routing decisions."""
+    """Deterministic Harness guardrail over LLM routing decisions following the 5-stage blueprint."""
     started = time.perf_counter()
     analysis = AnswerAnalysis.model_validate(state["analysis"])
+    msg_len = len((state.get("candidate_message") or "").strip())
     turn_index = int(state.get("turn_index", 1))
-    max_turns = int(state.get("max_turns", 10))
+    max_turns = int(state.get("max_turns", 11))
     consecutive_probes = int(state.get("consecutive_probes", 0))
     topic_index = int(state.get("topic_index", 0))
-    tech_start = _compute_tech_phase_start(max_turns)
 
-    action = analysis.recommended_action
+    plan = plan_next_question_stage(turn_index, max_turns)
+    stage = plan["stage"]
+    llm_action = analysis.recommended_action
     override_note = ""
 
-    if turn_index >= max_turns:
+    if stage == "wrap_up":
         action = "wrap_up"
-        override_note = f"已达最大轮次 {max_turns}，路由强制收尾"
-    elif turn_index >= tech_start:
-        tech_q_num = turn_index - tech_start + 1
-        tech_q_total = max(1, max_turns - tech_start)
+        override_note = f"已完成全部 {max_turns} 轮五段式初面，礼貌收尾并生成初筛报告"
+    elif stage == "project_intro":
+        if msg_len < 30:
+            action = "follow_up_probe"
+            override_note = "自我介绍偏简短，结合第 2 题「最近项目概述」温和引导展开"
+        else:
+            action = "next_topic"
+            override_note = "自我介绍已完成，切入第 2 题「最近项目概述」"
+    elif stage == "project_probe":
+        if max_turns <= 5 and consecutive_probes >= 1 and msg_len >= 35:
+            action = "next_topic"
+            override_note = f"回应详实，顺势推进项目追问（{plan['facet_name']}）"
+        else:
+            action = "follow_up_probe"
+            override_note = f"进入项目追问 ({plan['stage_idx']}/{plan['stage_total']})：{plan['facet_name']}"
+    elif stage == "jd_skill":
         action = "tech_basics"
         override_note = (
-            f"第一阶段初面交流已完成，进入第二阶段「JD 核心技术点试探」（第 {tech_q_num}/{tech_q_total} 题）"
-            if tech_q_num == 1
-            else f"继续第二阶段「JD 核心技术点试探」（第 {tech_q_num}/{tech_q_total} 题）"
+            f"项目追问已完成，进入「JD 必备专业技能问答」（第 {plan['stage_idx']}/{plan['stage_total']} 题）"
+            if plan["stage_idx"] == 1
+            else f"继续「JD 必备专业技能问答」（第 {plan['stage_idx']}/{plan['stage_total']} 题）"
         )
-    elif action == "pressure_verify":
-        # First-round AI screening never runs stress tests: smoothly route to next_topic
+    else:
+        # stage == "closing_fit"
         action = "next_topic"
-        override_note = "初面不做压力测试，自然推进到下一个初面交流话题"
-    elif action == "tech_basics":
-        action = "next_topic"
-        override_note = "仍在第一阶段项目与初面摸底中，继续轻松交流"
-    elif action == "follow_up_probe" and consecutive_probes >= 1:
-        action = "next_topic"
-        override_note = "同一话题已追问过 1 次，保持轻松初面节奏切入下一话题"
+        override_note = "JD 必备技能问答已完成，进入收尾沟通（协作习惯与求职意向）"
 
-    if action in {"follow_up_probe", "pressure_verify"}:
+    # Hard guardrail: first-round AI screening NEVER emits stress testing (`pressure_verify`)
+    if action == "pressure_verify":
+        action = "next_topic"
+        override_note = "初面不做压力测试，平滑推进当前阶段"
+
+    if action == "follow_up_probe":
         next_probes = consecutive_probes + 1
-        next_topic_idx = topic_index
+        next_topic_idx = topic_index + 1 if stage == "project_probe" else topic_index
     elif action in {"next_topic", "tech_basics"}:
         next_probes = 0
         next_topic_idx = topic_index + 1
@@ -201,10 +201,18 @@ def _node_route_strategy(state: InterviewTurnState) -> InterviewTurnState:
         next_probes = 0
         next_topic_idx = topic_index
 
+    reason_text = analysis.strategy_reason or ""
+    if override_note and override_note not in reason_text and llm_action != action:
+        final_reason = f"{reason_text}（{override_note}）" if reason_text else override_note
+    elif override_note and override_note not in reason_text:
+        final_reason = f"{reason_text}（{override_note}）" if reason_text else override_note
+    else:
+        final_reason = reason_text or override_note
+
     updated_analysis = analysis.model_copy(
         update={
             "recommended_action": action,
-            "strategy_reason": f"{analysis.strategy_reason}" + (f"（{override_note}）" if override_note else ""),
+            "strategy_reason": final_reason,
         }
     )
 
@@ -213,7 +221,7 @@ def _node_route_strategy(state: InterviewTurnState) -> InterviewTurnState:
         status="success",
         latency_ms=max(2, int((time.perf_counter() - started) * 1000)),
         retries=0,
-        detail=f"决策动作={action} | 回应切题={analysis.relevance_score} 清晰度={analysis.clarity_score} 扎实度={analysis.depth_score}",
+        detail=f"阶段={plan['strategy_label']} | 决策动作={action} | 回应切题={analysis.relevance_score} 清晰度={analysis.clarity_score} 扎实度={analysis.depth_score}",
         timestamp=_now_iso(),
     )
     traces = list(state.get("traces", [])) + [trace.model_dump()]
@@ -233,66 +241,85 @@ def _node_generate_reply(state: InterviewTurnState) -> InterviewTurnState:
     analysis = AnswerAnalysis.model_validate(state["analysis"])
     transcript = state.get("transcript", [])
     turn_index = int(state.get("turn_index", 1))
-    max_turns = int(state.get("max_turns", 10))
+    max_turns = int(state.get("max_turns", 11))
     topic_index = int(state.get("topic_index", 0))
     action = analysis.recommended_action
-    tech_start = _compute_tech_phase_start(max_turns)
 
+    plan = plan_next_question_stage(turn_index, max_turns)
+    stage = plan["stage"]
+    stage_label = plan["strategy_label"]
     calibration_memory = state.get("calibration_memory") or ""
-    gap_hint_line = (
-        f"可顺势了解的一个切入点（选 1 个大方向即可，不要抠琐碎参数）：{analysis.detected_gaps[:1]}\n"
-        if action in {"follow_up_probe", "pressure_verify"} and analysis.detected_gaps
-        else ""
-    )
+    recent_proj = resume.projects[0].name if resume.projects else "最近做过的一个核心项目"
 
-    # Prioritize the JD's own core must-have skills & domain keywords first for Phase 2 tech probing!
+    # Prioritize the JD's own core must-have skills & domain keywords first for JD skill Q&A!
     jd_core_points = list(dict.fromkeys([*(jd.must_have_skills or []), *(jd.domain_keywords or [])]))[:8]
     merged_skills = list(dict.fromkeys([*jd_core_points, *(resume.skills or [])]))[:10]
     skills_str = "、".join(merged_skills) or "LangGraph、RAG、Python、FastAPI、Prompt工程"
-    if action == "tech_basics":
-        tech_q_num = max(1, turn_index - tech_start + 1)
-        tech_q_total = max(1, max_turns - tech_start)
+
+    if stage == "project_intro":
+        phase_instruction = (
+            f"【第 2 题 · 最近项目概述】\n"
+            f"先自然承接候选人刚做的自我介绍（1 句友好肯定），然后请对方介绍一下最近做过的一个代表性项目"
+            f"（简历中提到如「{recent_proj}」）：大概是做什么的、业务背景是什么、自己主要负责哪一块？"
+            f"（45-95字，轻松好接话，先从全局聊起，细节留到后面 4 轮项目追问再展开。）"
+        )
+    elif stage == "project_probe":
+        probe_idx = plan["stage_idx"]
+        probe_total = plan["stage_total"]
+        facet_name = plan["facet_name"]
+        facet_guidance = plan["facet_guidance"]
+        phase_instruction = (
+            f"【项目追问 ({probe_idx}/{probe_total}) · {facet_name}】\n"
+            f"紧贴候选人上一轮刚聊到的这个项目自然承接，重点追问本轮切面：{facet_guidance}。\n"
+            f"注意：如果候选人前面已经顺带讲透了这一块，请顺着他提到的具体技术或业务线索延伸问一个还没展开的相关环节，绝不机械重复问；"
+            f"语气尊重温和、绝不做压力测试，45-95字、一次只问 1 个清晰问题。"
+        )
+    elif stage == "jd_skill":
+        skill_idx = plan["stage_idx"]
+        skill_total = plan["stage_total"]
+        target_skill = jd_core_points[(skill_idx - 1) % len(jd_core_points)] if jd_core_points else "核心专业技能"
         hr_framing = (
             "（你作为 HRBP，用亲和自然的口吻帮技术团队摸一下底，如『帮研发同事顺便了解一下』，对方不熟也没关系、绝不施压）"
             if persona_id == "warm_hr"
             else "（保持初面友好摸底的口吻，试探是否基本了解即可，绝不做压力测试）"
         )
-        if tech_q_num == 1:
+        if skill_idx == 1:
             phase_instruction = (
-                f"【阶段切换：进入第二阶段 · 岗位 JD 核心关键点试探（第 1/{tech_q_total} 题）】{hr_framing}\n"
-                f"先自然过渡一句（如「项目经历和协作这块我了解得差不多了，接下来针对我们这个岗位的几个核心要求，轻松聊几道基础技术题看看你的了解情况」），"
-                f"再优先从本岗位 JD 核心要求（{skills_str}）里挑 **1 个关键技术/概念** 温和提问"
-                f"（例如「我看岗位核心要求里用到了 LangGraph，你平时有了解过吗？能简单介绍一下它主要用来做什么吗？」），45-90字、绝不重复前文。"
+                f"【阶段切换 · JD 必备技能问答（第 1/{skill_total} 题）】{hr_framing}\n"
+                f"先自然过渡一句（如「刚才这个项目的业务和技术细节我了解得很清楚了，接下来围绕我们这个岗位 JD 里的几个必备技能轻松聊几道题」），"
+                f"优先围绕 JD 必备技能「{target_skill}」（备选 JD 核心技能池：{skills_str}，若前面项目已聊透该技能则换池中未问过的另一项）温和提问，"
+                f"试探是否了解原理或常见用途（45-95字、不重复前文）。"
             )
         else:
             phase_instruction = (
-                f"【第二阶段 · 岗位 JD 核心关键点试探（第 {tech_q_num}/{tech_q_total} 题）】{hr_framing}\n"
-                f"先友好回应候选人上一题的说法（即便对方说不太熟也温和接住），再从岗位 JD 核心要求（{skills_str}）中换 **1 个前面没问过的关键技术/知识点** 轻松提问"
-                f"（试探是否了解概念和基本用途，不考偏难题、不施压），45-90字、一次只问 1 题。"
+                f"【JD 必备技能问答（第 {skill_idx}/{skill_total} 题）】{hr_framing}\n"
+                f"先友好回应候选人上一题的回答（即便对方说不太熟也温和接住），再从岗位 JD 必备技能池（{skills_str}）里"
+                f"优先挑选「{target_skill}」（若历史对话已问过则换另一项未问过的 JD 必备技能）轻松提问，"
+                f"试探基本理解与使用场景即可，不考偏难题、不施压、45-95字、一次只问 1 题。"
             )
-    elif action == "wrap_up":
-        phase_instruction = "【收尾阶段】感谢候选人参加本次初面交流，语气真诚友好，告知接下来会整理初面评估反馈给招聘团队。"
-    else:
+    elif stage == "closing_fit":
         phase_instruction = (
-            f"【第一阶段 · 项目经历与初面摸底（第 {turn_index + 1}/{tech_start} 轮）】\n"
-            f"轻松聊初面最需要摸清的事情：项目职责、踩过什么坑、平时和团队怎么沟通配合、为什么考虑这个机会或对岗位的期待（45-90字，不做压力测试，暂不进入纯技术概念题）。"
+            f"【最后 1 题 · 协作习惯与求职意向】\n"
+            f"先礼貌肯定刚才的专业技能交流，再轻松过渡到最后一个收尾问题："
+            f"聊聊候选人平时在团队里和业务、产品或其他研发同事配合时习惯什么样的沟通协作方式，以及这次看机会为什么对「{jd.title}」感兴趣/最看重什么（45-95字）。"
         )
+    else:
+        phase_instruction = "【收尾阶段】真诚友好地感谢候选人参加本次初面交流，告知接下来会整理初面评估报告同步给招聘团队。"
 
     user_prompt = (
         f"<interviewer_persona>\n{persona.name} ({persona.title})\n{persona.system_instruction}\n</interviewer_persona>\n\n"
-        f"<job_description>{jd.title}，核心方向：{', '.join(jd.must_have_skills[:8])}</job_description>\n"
+        f"<job_description>{jd.title}，JD必备技能：{', '.join(jd.must_have_skills[:8])}</job_description>\n"
         f"<candidate_resume>{resume.summary}；核心项目：{[p.name for p in resume.projects[:3]]}；技术栈：{', '.join(resume.skills[:10])}</candidate_resume>\n\n"
         + (f"{calibration_memory}\n\n" if calibration_memory else "")
         + f"<conversation_history>\n{_format_transcript(transcript)}\n</conversation_history>\n"
         f"<latest_candidate_answer>\n{state['candidate_message']}\n</latest_candidate_answer>\n\n"
         f"<strategy_instruction>\n"
         f"本轮动作：{action}\n"
-        f"前端策略标签固定为：{STRATEGY_LABELS.get(action, action)}\n"
-        f"{gap_hint_line}"
+        f"前端策略标签固定为：{stage_label}\n"
         f"{phase_instruction}\n"
         f"策略理由：{analysis.strategy_reason}\n"
         f"</strategy_instruction>\n"
-        "请像真人面试官一样自然承接候选人刚说的内容，再提出 1 个轻松好接话的主干问题（55-110字）。"
+        "请像真人初面面试官一样自然承接候选人刚说的内容，严格按当前阶段提出 1 个轻松好接话的主干问题（45-95字）。"
     )
 
     reply, trace = llm_gateway.invoke_structured(
@@ -312,9 +339,9 @@ def _node_generate_reply(state: InterviewTurnState) -> InterviewTurnState:
         ),
         temperature=0.5,
     )
-    # Normalize label for clean UI consistency
+    # Normalize strategy & stage label for clean UI consistency
     reply.strategy_used = action
-    reply.strategy_label = STRATEGY_LABELS.get(action, reply.strategy_label)
+    reply.strategy_label = stage_label
 
     traces = list(state.get("traces", [])) + [trace.model_dump()]
     return {"reply": reply.model_dump(), "traces": traces}
