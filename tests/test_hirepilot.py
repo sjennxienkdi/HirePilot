@@ -2861,14 +2861,32 @@ def test_curated_real_interview_question_bank_rag_and_privacy(client: TestClient
         assert "马淼聪" not in blob
         assert "interviewee_answer" not in row
 
-    # Round-robin JD skill retrieval returns 4 distinct, non-repeating real questions
+    # Skill-family diversity: stacked Python/FastAPI/Pydantic + LangGraph/LangChain deduplicate into 4 distinct pillars!
+    from backend.services.question_bank import classify_skill_family, select_diverse_jd_skills
+
+    stacked_jd = [
+        "Python",
+        "FastAPI",
+        "Pydantic",
+        "LangGraph",
+        "LangChain",
+        "LlamaIndex",
+        "RAG 混合检索",
+        "Prompt 工程",
+        "MCP",
+    ]
+    diverse = select_diverse_jd_skills(stacked_jd, limit=5)
+    assert len(diverse) == 5
+    assert len({classify_skill_family(s) for s in diverse[:5]}) == 5
+
+    # Round-robin JD skill retrieval returns 4 distinct, non-repeating real questions across 4 distinct families
     hits = retrieve_jd_skill_set(
-        must_have_skills=["Python", "FastAPI", "LangGraph", "RAG", "MCP"],
+        must_have_skills=stacked_jd,
         top_k=4,
     )
     assert len(hits) == 4
     assert len({h["id"] for h in hits}) == 4
-    assert len({h["matched_skill"] for h in hits}) == 4
+    assert len({h["skill_family"] for h in hits}) == 4
 
     # Rubric lookup matches wrapped conversational interviewer question
     wrapped_q = f"嗯，说得挺清楚的，接下来聊下一题：{hits[0]['question']}"

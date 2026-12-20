@@ -79,6 +79,85 @@ SKILL_TO_TAGS: dict[str, list[str]] = {
 }
 
 
+# High-level skill families so Q7-Q10 span distinct technical pillars rather than repeating the same stack
+SKILL_FAMILY_RULES: list[tuple[str, list[str], list[str]]] = [
+    # (family_id, match_keywords, preferred_anchor_keywords)
+    ("python_backend", ["python", "fastapi", "flask", "django", "pydantic", "uvicorn", "后端", "异步"], ["python", "fastapi"]),
+    ("agent_orchestration", ["langgraph", "langchain", "multi-agent", "多智能体", "agent", "智能体", "a2a", "编排", "工作流"], ["langgraph", "multi-agent", "多智能体", "agent"]),
+    ("rag_retrieval", ["rag", "llamaindex", "检索", "知识库", "向量", "embedding", "milvus", "chroma", "faiss", "rerank", "重排", "切片", "文档解析"], ["rag", "混合检索", "知识库", "向量"]),
+    ("tool_protocol", ["mcp", "function calling", "tool calling", "工具调用"], ["mcp", "function calling"]),
+    ("llm_governance", ["prompt", "提示词", "context", "幻觉", "harness", "结构化输出", "评测", "eval", "记忆", "memory"], ["prompt", "幻觉", "记忆", "评测"]),
+    ("data_storage", ["mysql", "postgresql", "sqlite", "sql", "数据库", "redis", "缓存"], ["redis", "mysql", "postgresql", "数据库"]),
+    ("model_training", ["lora", "qlora", "微调", "sft", "rlhf", "dpo", "transformer", "量化", "蒸馏", "vllm"], ["lora", "微调", "transformer", "vllm"]),
+    ("infra_ops", ["docker", "k8s", "kubernetes", "linux", "容器", "部署", "ci/cd", "并发", "消息队列", "kafka"], ["docker", "k8s", "并发"]),
+]
+
+
+def classify_skill_family(skill: str) -> str:
+    """Map a skill string to its canonical technical pillar (or a unique custom family)."""
+    low = (skill or "").strip().lower()
+    if not low:
+        return "custom:empty"
+    for family_id, match_kws, _ in SKILL_FAMILY_RULES:
+        if any(k in low for k in match_kws):
+            return family_id
+    return f"custom:{low}"
+
+
+def select_diverse_jd_skills(
+    must_have_skills: list[str],
+    domain_keywords: list[str] | None = None,
+    limit: int = 8,
+) -> list[str]:
+    """Select an ordered list of JD skills spanning distinct skill families first (1 representative per family).
+
+    For example, ['Python', 'FastAPI', 'Pydantic', 'LangGraph', 'LangChain', 'LlamaIndex', 'RAG 混合检索', 'Prompt 工程', 'MCP']
+    yields ['Python', 'LangGraph', 'RAG 混合检索', 'Prompt 工程', 'MCP', ...] so 4 JD skill rounds cover 4 distinct pillars.
+    """
+    raw_skills = list(dict.fromkeys([s.strip() for s in [*(must_have_skills or []), *(domain_keywords or [])] if s and s.strip()]))
+    if not raw_skills:
+        return []
+
+    family_buckets: dict[str, list[str]] = {}
+    family_order: list[str] = []
+    for sk in raw_skills:
+        fam = classify_skill_family(sk)
+        if fam not in family_buckets:
+            family_buckets[fam] = []
+            family_order.append(fam)
+        family_buckets[fam].append(sk)
+
+    anchors_by_family = {fam: anchors for fam, _, anchors in SKILL_FAMILY_RULES}
+    picked: list[str] = []
+    used_skills: set[str] = set()
+
+    # Pass 1: Pick the best anchor representative from each skill family in order of first appearance
+    for fam in family_order:
+        if len(picked) >= limit:
+            break
+        bucket = family_buckets[fam]
+        anchors = anchors_by_family.get(fam, [])
+        best = bucket[0]
+        for anchor in anchors:
+            hit = next((sk for sk in bucket if anchor in sk.lower()), None)
+            if hit:
+                best = hit
+                break
+        picked.append(best)
+        used_skills.add(best)
+
+    # Pass 2: Fill any remaining slots up to `limit` with additional JD skills
+    if len(picked) < limit:
+        for sk in raw_skills:
+            if len(picked) >= limit:
+                break
+            if sk not in used_skills:
+                picked.append(sk)
+                used_skills.add(sk)
+
+    return picked
+
+
 @lru_cache(maxsize=1)
 def load_question_bank() -> list[dict[str, Any]]:
     """Load and cache the curated zero-PII interview question bank."""
@@ -222,17 +301,21 @@ def retrieve_jd_skill_set(
     prefer_difficulty: str = "基础",
     top_k: int = 4,
 ) -> list[dict[str, Any]]:
-    """Retrieve `top_k` diverse real interview questions round-robin across JD's core skills."""
-    ordered_skills = list(dict.fromkeys([s.strip() for s in [*(must_have_skills or []), *(domain_keywords or [])] if s and s.strip()]))
+    """Retrieve `top_k` diverse real interview questions across distinct JD skill families."""
+    ordered_skills = select_diverse_jd_skills(must_have_skills, domain_keywords, limit=max(8, top_k * 2))
     picked: list[dict[str, Any]] = []
     used_ids: set[str] = set()
     used_primary_tags: set[str] = set()
+    used_families: set[str] = set()
     asked = list(already_asked or [])
 
-    # Pass 1: One distinct question per JD skill, enforcing primary-tag diversity
+    # Pass 1: One distinct question per JD skill family, enforcing both family & tag diversity
     for sk in ordered_skills:
         if len(picked) >= top_k:
             break
+        fam = classify_skill_family(sk)
+        if fam in used_families:
+            continue
         matches = retrieve_questions_for_skill(
             sk,
             already_asked=asked + [p["question"] for p in picked],
@@ -250,9 +333,10 @@ def retrieve_jd_skill_set(
             chosen = matches[0]
         if chosen is not None:
             used_ids.add(chosen["id"])
+            used_families.add(fam)
             if chosen.get("tags"):
                 used_primary_tags.add(chosen["tags"][0])
-            picked.append({**chosen, "matched_skill": sk})
+            picked.append({**chosen, "matched_skill": sk, "skill_family": fam})
 
     # Pass 2: If fewer than top_k matched directly, allow second hits on core JD skills
     if len(picked) < top_k:

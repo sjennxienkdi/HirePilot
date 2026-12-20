@@ -49,6 +49,8 @@ from backend.services.question_bank import (
     find_rubric_for_question,
     format_bank_references_for_prompt,
     retrieve_jd_skill_set,
+    retrieve_questions_for_skill,
+    select_diverse_jd_skills,
 )
 
 
@@ -271,11 +273,15 @@ def _node_generate_reply(state: InterviewTurnState) -> InterviewTurnState:
     calibration_memory = state.get("calibration_memory") or ""
     recent_proj = resume.projects[0].name if resume.projects else "最近做过的一个核心项目"
 
-    # Prioritize the JD's own core must-have skills & domain keywords first for JD skill Q&A!
-    jd_core_points = list(dict.fromkeys([*(jd.must_have_skills or []), *(jd.domain_keywords or [])]))[:8]
+    # Build skill-family-deduplicated JD core skill pillars so Q7-Q10 cover 4 distinct technical domains!
+    jd_core_points = select_diverse_jd_skills(jd.must_have_skills or [], jd.domain_keywords or [], limit=8)
     merged_skills = list(dict.fromkeys([*jd_core_points, *(resume.skills or [])]))[:10]
     skills_str = "、".join(merged_skills) or "LangGraph、RAG、Python、FastAPI、Prompt工程"
-    already_asked_texts = [m.get("content", "") for m in transcript if m.get("role") == "interviewer"]
+    already_asked_skill_texts = [
+        m.get("content", "")
+        for m in transcript
+        if m.get("role") == "interviewer" and m.get("strategy_used") == "tech_basics"
+    ]
     bank_ref_block = ""
 
     if stage == "project_intro":
@@ -300,15 +306,24 @@ def _node_generate_reply(state: InterviewTurnState) -> InterviewTurnState:
         skill_idx = plan["stage_idx"]
         skill_total = plan["stage_total"]
         target_skill = jd_core_points[(skill_idx - 1) % len(jd_core_points)] if jd_core_points else "核心专业技能"
-        # Retrieve authentic, non-repeating real interview questions grounded in the curated question bank
-        rotated_skills = jd_core_points[skill_idx - 1 :] + jd_core_points[: skill_idx - 1] if jd_core_points else []
-        bank_hits = retrieve_jd_skill_set(
-            must_have_skills=rotated_skills or jd_core_points,
-            domain_keywords=jd.domain_keywords,
-            already_asked=already_asked_texts,
+        # Retrieve authentic, non-repeating real interview questions specifically targeting THIS skill pillar!
+        direct_hits = retrieve_questions_for_skill(
+            target_skill,
+            already_asked=already_asked_skill_texts,
             prefer_difficulty="基础",
             top_k=2,
         )
+        if direct_hits:
+            bank_hits = [{**h, "matched_skill": target_skill} for h in direct_hits]
+        else:
+            rotated_skills = jd_core_points[skill_idx - 1 :] + jd_core_points[: skill_idx - 1] if jd_core_points else []
+            bank_hits = retrieve_jd_skill_set(
+                must_have_skills=rotated_skills or jd_core_points,
+                domain_keywords=jd.domain_keywords,
+                already_asked=already_asked_skill_texts,
+                prefer_difficulty="基础",
+                top_k=2,
+            )
         bank_ref_block = format_bank_references_for_prompt(bank_hits, include_rubric=True)
         hr_framing = (
             "（你作为 HRBP，用亲和自然的口吻帮技术团队摸一下底，如『帮研发同事顺便了解一下』，对方不熟也没关系、绝不施压）"
@@ -317,16 +332,16 @@ def _node_generate_reply(state: InterviewTurnState) -> InterviewTurnState:
         )
         if skill_idx == 1:
             phase_instruction = (
-                f"【阶段切换 · JD 必备技能问答（第 1/{skill_total} 题）】{hr_framing}\n"
+                f"【阶段切换 · JD 必备技能问答（第 1/{skill_total} 题）｜本轮指定方向：{target_skill}】{hr_framing}\n"
                 f"先自然过渡一句（如「刚才这个项目的业务和技术细节我了解得很清楚了，接下来围绕我们这个岗位 JD 里的几个必备技能轻松聊几道题」），"
-                f"优先参考下方 <real_interview_question_bank_references> 真题或围绕 JD 必备技能「{target_skill}」（备选技能池：{skills_str}）"
-                f"用轻松口语化的方式提 1 个问题，试探是否了解原理或常见用途（45-95字、不重复前文）。"
+                f"**本轮请专门围绕「{target_skill}」提问**（优先参考下方 <real_interview_question_bank_references> 中的真题，用轻松口语化的方式提问），"
+                f"试探是否了解原理或常见用途（45-95字、不重复前文）。"
             )
         else:
             phase_instruction = (
-                f"【JD 必备技能问答（第 {skill_idx}/{skill_total} 题）】{hr_framing}\n"
-                f"先友好回应候选人上一题的回答（即便对方说不太熟也温和接住），再优先参考下方 <real_interview_question_bank_references> 真题"
-                f"或从岗位 JD 必备技能池（{skills_str}）里挑选「{target_skill}」（若已聊过则换另一项未问过的必备技能）轻松提问，"
+                f"【JD 必备技能问答（第 {skill_idx}/{skill_total} 题）｜本轮指定方向：{target_skill}】{hr_framing}\n"
+                f"先友好回应候选人上一题的回答（即便对方说不太熟也温和接住），再**必须切换到新的技能大类「{target_skill}」提问**"
+                f"（优先参考下方 <real_interview_question_bank_references> 中的真题，严禁重复前面第 7–10 轮已经问过的同一技术大类或框架），"
                 f"试探基本理解与使用场景即可，不考偏难题、不施压、45-95字、一次只问 1 题。"
             )
     elif stage == "closing_fit":
@@ -369,7 +384,7 @@ def _node_generate_reply(state: InterviewTurnState) -> InterviewTurnState:
             topic_index=topic_index,
             turn_index=turn_index,
             max_turns=max_turns,
-            already_asked=already_asked_texts,
+            already_asked=already_asked_skill_texts,
         ),
         temperature=0.5,
     )

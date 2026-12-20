@@ -1289,21 +1289,21 @@ def _build_jd_skill_questions(
     already_asked: list[str] | None = None,
     skill_offset: int = 0,
 ) -> list[tuple[str, str, list[str]]]:
-    """Build ordered JD-must-have skill Q&As prioritizing the curated real-world interview question bank."""
-    from backend.services.question_bank import retrieve_jd_skill_set
+    """Build ordered JD-must-have skill Q&As prioritizing distinct skill families from the curated real bank."""
+    from backend.services.question_bank import retrieve_jd_skill_set, select_diverse_jd_skills
 
     result: list[tuple[str, str, list[str]]] = []
     used_titles: set[str] = set()
 
-    # Rotate JD skills by skill_offset so each JD skill turn probes a distinct must-have skill!
-    base_skills = list(dict.fromkeys([s.strip() for s in (jd.must_have_skills or []) if s and s.strip()]))
+    # Deduplicate JD skills by high-level skill family first, then rotate by skill_offset!
+    base_skills = select_diverse_jd_skills(jd.must_have_skills or [], jd.domain_keywords or [], limit=8)
     if base_skills and skill_offset > 0:
         rot = skill_offset % len(base_skills)
         rotated_skills = base_skills[rot:] + base_skills[:rot]
     else:
         rotated_skills = base_skills
 
-    # 0. First retrieve authentic, non-repeating real interview questions matched to JD must-have skills!
+    # 0. First retrieve authentic, non-repeating real interview questions matched to distinct JD skill families!
     bank_hits = retrieve_jd_skill_set(
         must_have_skills=rotated_skills,
         domain_keywords=jd.domain_keywords or [],
