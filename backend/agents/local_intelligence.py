@@ -994,10 +994,10 @@ def demo_critique_questions(
 # ============================================================
 
 STRATEGY_LABELS = {
-    "opening": "🎯 定制开场 · 简历锚定",
-    "follow_up_probe": "🔍 深度追问 · 挖掘细节与指标",
-    "pressure_verify": "⚡ 压力核验 · 边界与权衡检验",
-    "next_topic": "📌 切换维度 · 全面评估",
+    "opening": "🎯 自然开场 · 了解全局",
+    "follow_up_probe": "🔍 顺势追问 · 了解思路与取舍",
+    "pressure_verify": "⚡ 场景探讨 · 边界与权衡",
+    "next_topic": "📌 推进话题 · 考察下一维度",
     "wrap_up": "✅ 面试收尾 · 即将生成评估报告",
 }
 
@@ -1008,30 +1008,28 @@ def demo_opening_turn(
     persona_id: str,
 ) -> InterviewTurnResponse:
     persona = INTERVIEWER_PERSONAS[persona_id]
-    proj_name = resume.projects[0].name if resume.projects else "你最近负责的核心项目"
-    skill_1 = resume.skills[0] if resume.skills else "核心技术栈"
+    proj_name = resume.projects[0].name if resume.projects else "你最近主导过的一段项目"
 
     openings = {
         "strict_cto": (
-            f"{resume.name}你好，我是技术总监陈锋，今天直接进入实战环节。"
-            f"我看过你应聘「{jd.title}」的简历，里面「{proj_name}」最引起我注意。"
-            f"请用 2 分钟讲清楚你在其中的真实架构职责、关键技术选型（特别是 {skill_1} 部分），以及上线后可量化的核心收益。"
+            f"{resume.name}你好，我是技术总监陈锋，很高兴今天和你交流「{jd.title}」这个岗位。"
+            f"看你简历里做过「{proj_name}」，我们先从全局聊起——你能简单介绍一下这个项目的背景，以及你自己在里面主要负责哪一块吗？"
         ),
         "warm_hr": (
-            f"{resume.name}你好呀，欢迎参加我们「{jd.title}」的交流，我是 HRBP 林婉，今天就像聊天一样轻松就好。"
-            f"看到你在「{proj_name}」投入了不少精力，能先聊聊当初是什么契机让你接手这个项目、你在团队里最享受的协作瞬间是什么吗？"
+            f"{resume.name}你好呀，欢迎来聊「{jd.title}」，我是 HRBP 林婉，今天就像平时聊天一样轻松就好。"
+            f"看到你在「{proj_name}」投入了不少精力，能先聊聊当初是怎么接手这个项目的，以及你在团队里扮演什么角色吗？"
         ),
         "sharp_architect": (
-            f"{resume.name}你好，我是 AI 架构师周明远。我们团队正在高频落地企业级 Agent 与 Harness 体系。"
-            f"结合你简历里的「{proj_name}」，请你直接切入核心：当时你是如何设计整体 Agent 编排与确定性护栏的？面对幻觉和输出格式不稳定，你具体落了哪些工程机制？"
+            f"{resume.name}你好，我是 AI 架构师周明远，今天主要想了解一下你的项目实战思路。"
+            f"看你简历里提到了「{proj_name}」，方便先大概讲讲当时要解决的核心问题，以及你整体是怎么搭起来的吗？"
         ),
         "product_vp": (
             f"{resume.name}你好，我是产品与解决方案负责人沈知行。"
-            f"我们对「{jd.title}」的核心期待是技术真正驱动业务提效。结合你做过的「{proj_name}」，能聊聊当时业务方最痛的点是什么、你是怎么定义 MVP 范围和成功指标的吗？"
+            f"结合你简历里做过的「{proj_name}」，我们先聊个轻松的：当时业务方最头疼的问题是什么，你觉得这个项目最核心的价值点在哪？"
         ),
         "fusion_lead": (
-            f"{resume.name}你好，我是可控核聚变研发线负责人周承宇。我们正在推进装置研发与职能双线的 AI 工具落地，对科研数据的准确性和零幻觉要求非常严格。"
-            f"看到你简历里的「{proj_name}」，请具体讲讲：面对关键参数或文档数值引用，你是如何在工程上保证可溯源、不编造的？"
+            f"{resume.name}你好，我是可控核聚变研发线负责人周承宇，很高兴认识你。"
+            f"看到你做过「{proj_name}」，能先大概聊聊这个项目的业务背景，以及你在里面最有成就感的一块工作吗？"
         ),
     }
 
@@ -1039,11 +1037,11 @@ def demo_opening_turn(
         reply_text=openings.get(persona_id, openings["strict_cto"]),
         strategy_used="opening",
         strategy_label=STRATEGY_LABELS["opening"],
-        strategy_reason=f"已载入「{persona.name}」人设并锚定候选人代表项目「{proj_name}」开场",
-        topic_covered=f"核心项目拆解：{proj_name}",
+        strategy_reason=f"已载入「{persona.name}」人设，先以全局视角轻松破冰了解「{proj_name}」",
+        topic_covered=f"项目全局与职责：{proj_name}",
         suggested_candidate_hints=[
-            f"我在「{proj_name}」中负责整体架构设计与核心开发，确立了『语义判断交给大模型，切块、计算、校验与写回全部由确定性代码完成』原则，上线后把人工数天的流程压缩到分钟级，初审一次通过率超过 90%。",
-            f"这个项目采用 LangGraph 多阶段状态机编排并结合 MCP 工具接入和原文溯源硬闸门，所有写入字段做 record_id + 字段回验，彻底避免了张冠李戴和幻觉问题。",
+            f"「{proj_name}」主要是为了解决团队人工处理周期长、容易出错的痛点。我在里面负责整体方案设计和核心模块落地，把大模型理解和规则校验做了分层，上线后效率提升挺明显的。",
+            f"这个项目是我和业务同事一起从 0 到 1 推起来的，前期先跑通了一个最小可用版本收集一线反馈，后面再逐步补齐稳定性和办公流集成。",
         ],
     )
 
@@ -1082,19 +1080,19 @@ def demo_analyze_answer(
 
     if turn_index >= max_turns:
         action = "wrap_up"
-        reason = f"已完成 {turn_index} 轮核心考察，信息量已达到综合评估标准，进入礼貌收尾。"
-    elif consecutive_probes >= 2:
+        reason = f"已完成 {turn_index} 轮交流，信息量已足够生成评估报告，礼貌收尾。"
+    elif consecutive_probes >= 1:
         action = "next_topic"
-        reason = "同一话题已连续深挖 2 轮，主动切换至下一个岗位核心维度以保证评估覆盖面。"
-    elif not has_quant or length < 50:
+        reason = "当前话题已适度了解，保持真实面试节奏自然切入下一维度。"
+    elif length < 45:
         action = "follow_up_probe"
-        reason = f"检测到候选人回答存在关键缺口（{gaps[0] if gaps else '细节不足'}），触发动态追问深挖真实功底。"
-    elif depth >= 7 and consecutive_probes == 0 and turn_index % 2 == 1:
+        reason = f"回答较为简略（{gaps[0] if gaps else '可再多聊一点思路'}），顺势温和追问一次。"
+    elif depth >= 8 and consecutive_probes == 0 and turn_index == 2:
         action = "pressure_verify"
-        reason = "候选人基础回答较完整，进一步施加极端场景/架构权衡压力测试，区分『背概念』与『真实战』。"
+        reason = "候选人核心思路清晰，顺势探讨一个常见的线上边界权衡场景。"
     else:
         action = "next_topic"
-        reason = "当前维度回答结构清晰、具备量化与细节证据，顺畅切入下一考察主题。"
+        reason = "当前话题思路与个人角色已表达清楚，自然推进到下一考察维度。"
 
     snippet = msg[:36].replace("\n", " ")
     return AnswerAnalysis(
@@ -1124,10 +1122,10 @@ def demo_interviewer_reply(
     miss_skill = next((s for s in jd.must_have_skills if s not in resume.skills), "生产级容错与评测")
 
     next_topics = [
-        ("防幻觉与 Harness 稳定性治理", "切到工程稳定性层面：如果大模型在核心链路里突然输出非法 JSON、编造原文不存在的字段，或者上下文被静默截断，你会怎么从 Harness 代码层拦截和复现，而不只是改 Prompt？"),
-        ("岗位核心缺口与边界摸底", f"对照我们「{jd.title}」的硬性要求，我看你简历在「{miss_skill}」上着墨不多。如果下周就要把这块上生产，你的技术拆解、隔离策略和 Eval 评测方案会怎么定？"),
-        ("可观测、评测驱动与业务闭环", "从工程长效演进视角看，你怎么搭建 Work Trace / Benchmark 回归体系，在模型升级或 Prompt 迭代时第一时间发现隐蔽退化，并向业务方证明真实提效 ROI？"),
-        ("跨团队协作与冲突复盘", "最后聊一个协作场景：当业务团队希望三天上线一个效果还不稳定的 AI 功能，而你评估幻觉与合规风险偏高时，你会如何沟通并推动落地方案？"),
+        ("方案取舍与难点复盘", "聊完整体背景，我想了解下：在做这类项目时，你印象最深的一次方案取舍或者踩过的坑是什么？后来是怎么调整过来的？"),
+        ("岗位匹配与新领域切入", f"对照我们「{jd.title}」的方向，简历里在「{miss_skill}」这块着墨相对少一些。如果入职后需要很快上手一块不那么熟悉的业务或技术，你一般会怎么推进？"),
+        ("效果判断与持续迭代", "平时做完一个 AI 工具上线后，你会通过哪些方式判断它到底好不好用、值不值得继续投入优化？"),
+        ("跨团队协作与预期对齐", "最后聊一个日常协作的问题：如果业务方对 AI 效果的预期很高、希望很快上线，但你觉得现阶段还有风险，你通常会怎么和他们沟通对齐？"),
     ]
 
     if action == "wrap_up":
@@ -1148,43 +1146,42 @@ def demo_interviewer_reply(
         )
 
     if action == "follow_up_probe":
-        gap_focus = analysis.detected_gaps[0] if analysis.detected_gaps else "关键细节与量化指标"
         if persona_id == "warm_hr":
             reply = (
-                f"谢谢你的分享，{echo_phrase}听起来很有价值。不过我还想顺着刚才的细节多了解一点——"
-                "具体到你个人采取的行动和最终结果，有没有一组可量化的数据，或者当时团队里最难对齐的一件事可以展开讲讲？"
+                f"谢谢分享，{echo_phrase}听起来挺有意思的。能不能稍微展开一点——"
+                "当时这件事里，你自己最核心的贡献是什么？最后团队或业务方的反馈怎么样？"
             )
         else:
             reply = (
-                f"打断一下，{echo_phrase}还是偏宏观了（{gap_focus}）。"
-                "我想听更硬核的一手细节：在这块里「具体是你自己写的代码或做的设计决策」是什么？优化前后的准确率、延迟或人效数字分别是多少？"
+                f"了解，{echo_phrase}这个大方向挺清晰的。我顺着多问一句："
+                "当时为什么选择了这个方案而没用更简单的做法？落地过程中最大的难点是什么？"
             )
         return InterviewTurnResponse(
             reply_text=reply,
             strategy_used="follow_up_probe",
             strategy_label=STRATEGY_LABELS["follow_up_probe"],
             strategy_reason=analysis.strategy_reason,
-            topic_covered="深挖追问：个人贡献与量化证据",
+            topic_covered="顺势追问：方案取舍与个人贡献",
             suggested_candidate_hints=[
-                "我独立设计了 Pydantic V2 强校验 + 错误回传自愈重试机制，并落地原文溯源硬闸门，把结构化解析失败率从 13.5% 压降到 0.4% 以下，同时用 RAGAS 指标做每轮回归验收。",
-                "具体指标方面：通过父子分块 + Milvus 混合检索 + CrossEncoder 精排，Hit@K 达到 85.7%、Faithfulness≥0.90，单次人工数小时的工作压缩到 5 分钟以内。",
+                "当时主要权衡了开发周期和稳定性：纯靠 Prompt 容易飘，所以把关键校验和状态流转抽出来用代码兜底，既好维护也能保证结果稳定。",
+                "最大的难点其实是和业务方对齐评价标准，后来我们拉了一批真实样本做对照测试，大家一眼就能看出效果好坏，推进就顺畅多了。",
             ],
         )
 
     if action == "pressure_verify":
         reply = (
-            f"嗯，{echo_phrase}这个方案常规情况下能跑通，但我提一个极端边界场景来压测一下："
-            "如果遇到扫描件图片噪声、简历或文档里恶意夹带 Prompt Injection 指令，或者高峰期大模型 API 连续超时限流，你的这套设计会不会直接雪崩？具体怎么止损？"
+            f"嗯，{echo_phrase}听起来整体挺顺的。假设一个真实线上会遇到的情况："
+            "如果上线后模型偶尔出现答非所问或者接口超时，你一般会怎么设计兜底方案，避免影响一线同事正常使用？"
         )
         return InterviewTurnResponse(
             reply_text=reply,
             strategy_used="pressure_verify",
             strategy_label=STRATEGY_LABELS["pressure_verify"],
             strategy_reason=analysis.strategy_reason,
-            topic_covered="边界压测：异常容错与安全防护",
+            topic_covered="场景探讨：线上异常与兜底思路",
             suggested_candidate_hints=[
-                "我们做了三层防护：1）XML 边界隔离不可信输入防范 Prompt Injection；2）双引擎 PDF 坐标排序解析 + 扫描件 Vision OCR 兜底；3）多模型路由指数退避重试 + 低置信度自动转人工复核。",
-                "高并发场景采用异步任务队列与 Redis 缓存削峰，并把 Trace 日志与业务状态解耦持久化，支持任意节点异常后断点续跑。",
+                "大思路是把关键环节做降级和人工复核入口：模型抽风或超时时自动重试并切换备用模型，置信度低就直接标出来让人工确认，绝不静默写脏数据。",
+                "另外会把关键步骤的输入输出留痕，这样业务反馈有问题时能很快定位是模型问题还是数据本身的问题。",
             ],
         )
 

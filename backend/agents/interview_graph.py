@@ -88,8 +88,9 @@ def generate_opening_turn(
         f"<job_description>\n{json.dumps(jd.model_dump(), ensure_ascii=False)}\n</job_description>\n\n"
         f"<candidate_resume>\n{json.dumps(resume.model_dump(), ensure_ascii=False)}\n</candidate_resume>\n\n"
         + (f"{calibration_memory}\n\n" if calibration_memory else "")
-        + "请生成自然、贴合人设的面试开场白并直接切入第一个锚定候选人简历代表项目的核心问题。"
-        "strategy_used 固定为 \"opening\"，strategy_label 固定为 \"🎯 定制开场 · 简历锚定\"。"
+        + "请生成一段轻松自然的真实面试开场白（60-100字）：简短打个招呼后，先请候选人结合简历中自己最有代表性的一段项目经历，"
+        "聊聊整体背景、目标以及自己在其中主要负责什么（先从全局切入，不要一上来就拷问底层细节、具体参数或精确量化数字）。"
+        "strategy_used 固定为 \"opening\"，strategy_label 固定为 \"🎯 自然开场 · 了解全局\"。"
     )
     return llm_gateway.invoke_structured(
         node_name="interview_init_persona",
@@ -147,9 +148,9 @@ def _node_route_strategy(state: InterviewTurnState) -> InterviewTurnState:
     if turn_index >= max_turns:
         action = "wrap_up"
         override_note = f"已达最大轮次 {max_turns}，路由强制收尾"
-    elif action in {"follow_up_probe", "pressure_verify"} and consecutive_probes >= 2:
+    elif action in {"follow_up_probe", "pressure_verify"} and consecutive_probes >= 1:
         action = "next_topic"
-        override_note = "同一话题连续追问已达上限(2次)，防死循环切换下一维度"
+        override_note = "同一话题已追问过 1 次，保持真实面试节奏自然切入下一维度"
 
     if action in {"follow_up_probe", "pressure_verify"}:
         next_probes = consecutive_probes + 1
@@ -197,20 +198,25 @@ def _node_generate_reply(state: InterviewTurnState) -> InterviewTurnState:
     action = analysis.recommended_action
 
     calibration_memory = state.get("calibration_memory") or ""
+    gap_hint_line = (
+        f"可顺势了解的一个切入点（选 1 个大方向即可，不要抠琐碎参数）：{analysis.detected_gaps[:1]}\n"
+        if action in {"follow_up_probe", "pressure_verify"} and analysis.detected_gaps
+        else ""
+    )
     user_prompt = (
         f"<interviewer_persona>\n{persona.name} ({persona.title})\n{persona.system_instruction}\n</interviewer_persona>\n\n"
-        f"<job_description>{jd.title}，必备技能：{', '.join(jd.must_have_skills[:8])}</job_description>\n"
-        f"<candidate_resume>{resume.summary}；项目：{[p.name for p in resume.projects]}；风险点：{state.get('screening_red_flags', [])}</candidate_resume>\n\n"
+        f"<job_description>{jd.title}，核心方向：{', '.join(jd.must_have_skills[:6])}</job_description>\n"
+        f"<candidate_resume>{resume.summary}；核心项目：{[p.name for p in resume.projects[:3]]}</candidate_resume>\n\n"
         + (f"{calibration_memory}\n\n" if calibration_memory else "")
         + f"<conversation_history>\n{_format_transcript(transcript)}\n</conversation_history>\n"
         f"<latest_candidate_answer>\n{state['candidate_message']}\n</latest_candidate_answer>\n\n"
         f"<strategy_instruction>\n"
-        f"本轮必须执行的动作：{action}\n"
+        f"本轮动作：{action}\n"
         f"前端策略标签固定为：{STRATEGY_LABELS.get(action, action)}\n"
-        f"分析引擎诊断缺口：{analysis.detected_gaps}\n"
+        f"{gap_hint_line}"
         f"策略理由：{analysis.strategy_reason}\n"
         f"</strategy_instruction>\n"
-        "请基于对话记忆自然回应候选人刚说的内容，并精准执行上述追问或切题指令。"
+        "请像真人面试官一样自然承接候选人刚说的内容，再提出 1 个轻松好接话的主干问题（55-110字），重思路与取舍、切忌抠过细的参数或一次塞多个子问题。"
     )
 
     reply, trace = llm_gateway.invoke_structured(
