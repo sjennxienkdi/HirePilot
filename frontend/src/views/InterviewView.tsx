@@ -590,8 +590,8 @@ export function InterviewView({
                   <label className="text-xs font-semibold text-slate-700">
                     规划对话轮次：<span className="text-brand-600">{maxTurns} 轮</span>
                     <span className="ml-1.5 font-normal text-slate-500">
-                      （前 {maxTurns <= 5 ? maxTurns - 1 : Math.floor(maxTurns / 2)} 轮项目经历 + 后{' '}
-                      {Math.max(1, maxTurns - (maxTurns <= 5 ? maxTurns - 1 : Math.floor(maxTurns / 2)))} 轮基础技术题）
+                      （前 {maxTurns <= 5 ? maxTurns - 1 : Math.floor(maxTurns / 2)} 轮项目与初面摸底 + 后{' '}
+                      {Math.max(1, maxTurns - (maxTurns <= 5 ? maxTurns - 1 : Math.floor(maxTurns / 2)))} 轮 JD 核心技术试探）
                     </span>
                   </label>
                   <input

@@ -1012,12 +1012,12 @@ def demo_critique_questions(
 # ============================================================
 
 STRATEGY_LABELS = {
-    "opening": "🎯 项目经历 · 自然开场",
-    "follow_up_probe": "🔍 项目经历 · 顺势追问",
-    "pressure_verify": "⚡ 项目经历 · 场景探讨",
-    "next_topic": "📌 项目经历 · 推进维度",
-    "tech_basics": "💡 基础技术题 · 知识点考察",
-    "wrap_up": "✅ 面试收尾 · 即将生成评估报告",
+    "opening": "🎯 初面开场 · 项目与背景",
+    "follow_up_probe": "🔍 初面交流 · 温和补充了解",
+    "pressure_verify": "📌 初面交流 · 深入沟通",
+    "next_topic": "📌 初面摸底 · 推进话题",
+    "tech_basics": "💡 JD核心试探 · 基础技术了解度",
+    "wrap_up": "✅ 初面收尾 · 即将生成初筛报告",
 }
 
 
@@ -1104,24 +1104,21 @@ def demo_analyze_answer(
     tech_start = max_turns if max_turns <= 3 else (max_turns - 1 if max_turns <= 5 else max_turns // 2)
     if turn_index >= max_turns:
         action = "wrap_up"
-        reason = f"已完成 {turn_index} 轮交流，信息量已足够生成评估报告，礼貌收尾。"
+        reason = f"已完成 {turn_index} 轮初面交流，信息量已足够生成初筛评估报告，礼貌收尾。"
     elif turn_index >= tech_start:
         q_num = turn_index - tech_start + 1
         q_tot = max(1, max_turns - tech_start)
         action = "tech_basics"
-        reason = f"项目经历交流完成，进入基础技术知识点（第 {q_num}/{q_tot} 题）。"
+        reason = f"项目与基本面交流完成，进入岗位 JD 核心技术试探（第 {q_num}/{q_tot} 题）。"
     elif consecutive_probes >= 1:
         action = "next_topic"
-        reason = "当前话题已适度了解，自然切入下一个项目角度。"
+        reason = "当前话题已基本了解，保持轻松初面节奏切入下一话题。"
     elif length < 45:
         action = "follow_up_probe"
-        reason = f"回答比较简短（{gaps[0] if gaps else '可再多聊一点思路'}），顺势温和追问一次。"
-    elif depth >= 9 and consecutive_probes == 0 and turn_index == 2:
-        action = "pressure_verify"
-        reason = "回答思路很扎实，顺势聊一个常见的线上兜底场景。"
+        reason = f"回答比较简短（{gaps[0] if gaps else '请对方再多聊一句'}），温和补问一次。"
     else:
         action = "next_topic"
-        reason = "回应清晰切题，自然推进到下一个项目话题。"
+        reason = "回应自然切题，顺畅推进到下一个初面摸底话题。"
 
     snippet = msg[:36].replace("\n", " ")
     return AnswerAnalysis(
@@ -1153,10 +1150,10 @@ def demo_interviewer_reply(
     miss_skill = next((s for s in jd.must_have_skills if s not in resume.skills), "生产级容错与评测")
 
     next_topics = [
-        ("项目难点与复盘", "聊完整体背景，做这个项目时你遇到过最头疼的一个问题或踩过的坑是什么，后来是怎么解决的？"),
-        ("新领域上手思路", f"对照我们「{jd.title}」的方向，简历里「{miss_skill}」这块写得相对少一些，如果后面需要很快上手一块新业务，你平时一般怎么切入？"),
-        ("上线后的效果判断", "平时做完一个 AI 工具上线后，你会怎么判断它到底好不好用、同事们是不是真的买账？"),
-        ("团队沟通与协作", "平时在团队里和产品、业务方配合时，如果大家对方案节奏有分歧，你一般会怎么沟通推进？"),
+        ("项目分工与个人收获", "聊完整体背景，在这个项目里你自己投入精力最多、也最有成就感的一块工作是什么？"),
+        ("问题处理与实践复盘", "做项目过程中难免会遇到卡壳或者和预期不一样的情况，你印象比较深的一次是怎么解决的？"),
+        ("团队沟通与协作风格", "平时在团队里和业务方、产品或者其他研发同事配合时，你比较习惯什么样的沟通协作方式？"),
+        ("求职动机与岗位期待", f"也想了解一下你的个人想法：看机会时为什么会对我们「{jd.title}」比较感兴趣，对下一份工作最看重什么？"),
     ]
 
     if action == "tech_basics":
@@ -1400,38 +1397,38 @@ def demo_generate_report(
 
     dims = [
         InterviewCompetencyDimension(
-            dimension="岗位核心匹配度",
+            dimension="问题回应质量",
             score=fit_10,
-            comment=f"结合 {turn_count} 轮项目交流与基础问答，候选人的实际项目迁移能力与解决思路和「{jd.title}」核心诉求"
-            + ("契合度较高。" if fit_10 >= 7.5 else "基本契合，部分具体业务场景可在下一轮进一步聊。"),
-            turn_reference="第 1 轮" if turn_count >= 1 else "综合简历",
+            comment=f"在 {turn_count} 轮初面问答中（回应切题均分 {avg_rel:.1f}/10），"
+            + ("能够正面、真诚且切题地回应面试官的各类问题。" if fit_10 >= 7.5 else "基本能回应问题主干，部分话题回答略显简略。"),
+            turn_reference="全流程回应",
         ),
         InterviewCompetencyDimension(
-            dimension="专业与基础技术功底",
-            score=tech_10,
-            comment=f"在项目实践与基础技术知识点回应中（内容扎实度均分 {avg_depth:.1f}/10），"
-            + ("对核心原理与工程思路理解比较扎实。" if tech_10 >= 7.5 else "基础方向大体准确，个别概念可在技术二面进一步交流。"),
-            turn_reference=f"第 {min(2, max(1, turn_count))} 轮",
-        ),
-        InterviewCompetencyDimension(
-            dimension="沟通表达与回应清晰度",
+            dimension="个人沟通表达",
             score=comm_10,
-            comment=f"整体回应清晰度均分 {avg_clarity:.1f}/10，"
-            + ("表达自然流畅，能直接抓住问题重点回应。" if avg_clarity >= 7.5 else "表达自然诚恳，回答重点可以稍微更聚焦一些。"),
+            comment=f"整体沟通表达清晰度均分 {avg_clarity:.1f}/10，"
+            + ("表达自然流畅、条理清楚，听得懂提问意图且沟通顺畅。" if avg_clarity >= 7.5 else "表达诚恳自然，回答重点可以稍微更聚焦一些。"),
             turn_reference=f"全流程 {turn_count} 轮",
         ),
         InterviewCompetencyDimension(
-            dimension="问题思考与实践复盘",
+            dimension="项目经历真实性",
             score=problem_10,
-            comment="面对追问和实际场景问题时，"
-            + ("思考有条理，能结合自身实践给出务实做法。" if problem_10 >= 7.4 else "思路方向合理，面对复杂异常场景的经验可以继续积累。"),
-            turn_reference=f"第 {min(3, max(1, turn_count))} 轮",
+            comment="在项目背景、个人分工与遇到困难的处理交流中，"
+            + ("叙述前后自洽，能看出是亲身参与并有真实沉淀的经历。" if problem_10 >= 7.4 else "大致经历清晰，个人具体承担边界可在二面进一步确认。"),
+            turn_reference="第 1–5 轮",
         ),
         InterviewCompetencyDimension(
-            dimension="团队协作与岗位潜力",
+            dimension="JD核心技术了解度",
+            score=tech_10,
+            comment=f"针对「{jd.title}」核心关键技术试探（扎实度均分 {avg_depth:.1f}/10），"
+            + ("对岗位核心概念与常见用法有比较靠谱的理解，具备良好基础。" if tech_10 >= 7.5 else "对部分核心概念有初步了解，建议二面技术官进一步摸底。"),
+            turn_reference=f"第 {min(max(1, turn_count), max(2, turn_count // 2 + 1))} 轮",
+        ),
+        InterviewCompetencyDimension(
+            dimension="协作与初面契合度",
             score=biz_10,
-            comment="在项目推进与落地沟通视角上，"
-            + ("展现出不错的务实推进意识和跨团队配合度。" if biz_10 >= 7.6 else "偏执行交付视角，后续可加强与业务同事的前置对齐。"),
+            comment="结合沟通态度、团队配合思路与对岗位的关注点，"
+            + ("展现出不错的协作意识和初面整体契合度，适合推进给用人团队复试。" if biz_10 >= 7.6 else "整体态度不错，后续可由用人部门进一步确认工作节奏契合度。"),
             turn_reference=f"第 {max(1, turn_count)} 轮",
         ),
     ]

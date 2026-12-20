@@ -176,16 +176,20 @@ def _node_route_strategy(state: InterviewTurnState) -> InterviewTurnState:
         tech_q_total = max(1, max_turns - tech_start)
         action = "tech_basics"
         override_note = (
-            f"项目经历阶段已完成，进入第二阶段「基础技术知识点考察」（第 {tech_q_num}/{tech_q_total} 题）"
+            f"第一阶段初面交流已完成，进入第二阶段「JD 核心技术点试探」（第 {tech_q_num}/{tech_q_total} 题）"
             if tech_q_num == 1
-            else f"继续第二阶段「基础技术知识点考察」（第 {tech_q_num}/{tech_q_total} 题）"
+            else f"继续第二阶段「JD 核心技术点试探」（第 {tech_q_num}/{tech_q_total} 题）"
         )
+    elif action == "pressure_verify":
+        # First-round AI screening never runs stress tests: smoothly route to next_topic
+        action = "next_topic"
+        override_note = "初面不做压力测试，自然推进到下一个初面交流话题"
     elif action == "tech_basics":
         action = "next_topic"
-        override_note = "仍在第一阶段项目经历交流中，继续围绕项目经历推进"
-    elif action in {"follow_up_probe", "pressure_verify"} and consecutive_probes >= 1:
+        override_note = "仍在第一阶段项目与初面摸底中，继续轻松交流"
+    elif action == "follow_up_probe" and consecutive_probes >= 1:
         action = "next_topic"
-        override_note = "同一话题已追问过 1 次，保持真实面试节奏自然切入下一维度"
+        override_note = "同一话题已追问过 1 次，保持轻松初面节奏切入下一话题"
 
     if action in {"follow_up_probe", "pressure_verify"}:
         next_probes = consecutive_probes + 1
@@ -241,36 +245,37 @@ def _node_generate_reply(state: InterviewTurnState) -> InterviewTurnState:
         else ""
     )
 
-    # Build targeted phase guidance so Phase 1 stays on Project Experience and Phase 2 asks crisp foundational tech concepts
-    merged_skills = list(dict.fromkeys([*(jd.must_have_skills or []), *(resume.skills or [])]))[:10]
+    # Prioritize the JD's own core must-have skills & domain keywords first for Phase 2 tech probing!
+    jd_core_points = list(dict.fromkeys([*(jd.must_have_skills or []), *(jd.domain_keywords or [])]))[:8]
+    merged_skills = list(dict.fromkeys([*jd_core_points, *(resume.skills or [])]))[:10]
     skills_str = "、".join(merged_skills) or "LangGraph、RAG、Python、FastAPI、Prompt工程"
     if action == "tech_basics":
         tech_q_num = max(1, turn_index - tech_start + 1)
         tech_q_total = max(1, max_turns - tech_start)
         hr_framing = (
-            "（你作为 HRBP，可以用亲和口吻自然衔接，例如『帮技术团队顺便核对几个基础概念』）"
+            "（你作为 HRBP，用亲和自然的口吻帮技术团队摸一下底，如『帮研发同事顺便了解一下』，对方不熟也没关系、绝不施压）"
             if persona_id == "warm_hr"
-            else ""
+            else "（保持初面友好摸底的口吻，试探是否基本了解即可，绝不做压力测试）"
         )
         if tech_q_num == 1:
             phase_instruction = (
-                f"【阶段切换：进入第二阶段 · 基础技术知识点（第 1/{tech_q_total} 题）】{hr_framing}\n"
-                f"先自然过渡一句（如「项目经历这块我了解得差不多了，接下来轻松聊几道基础的技术知识点题」），"
-                f"再从岗位和简历相关技术栈（{skills_str}）里挑 **1 个常见基础知识点** 直白提问"
-                f"（比如「能简单介绍一下 LangGraph 吗？它平时主要用来解决什么问题？」），45-95字、不要重复前文。"
+                f"【阶段切换：进入第二阶段 · 岗位 JD 核心关键点试探（第 1/{tech_q_total} 题）】{hr_framing}\n"
+                f"先自然过渡一句（如「项目经历和协作这块我了解得差不多了，接下来针对我们这个岗位的几个核心要求，轻松聊几道基础技术题看看你的了解情况」），"
+                f"再优先从本岗位 JD 核心要求（{skills_str}）里挑 **1 个关键技术/概念** 温和提问"
+                f"（例如「我看岗位核心要求里用到了 LangGraph，你平时有了解过吗？能简单介绍一下它主要用来做什么吗？」），45-90字、绝不重复前文。"
             )
         else:
             phase_instruction = (
-                f"【第二阶段 · 基础技术知识点（第 {tech_q_num}/{tech_q_total} 题）】{hr_framing}\n"
-                f"先简短肯定或回应候选人上一题的说法，再从技术栈（{skills_str}）中换 **1 个前面没问过的常见基础技术知识点** 轻松提问"
-                f"（比如介绍核心概念、常见用法或优缺点），45-95字、一次只问 1 题。"
+                f"【第二阶段 · 岗位 JD 核心关键点试探（第 {tech_q_num}/{tech_q_total} 题）】{hr_framing}\n"
+                f"先友好回应候选人上一题的说法（即便对方说不太熟也温和接住），再从岗位 JD 核心要求（{skills_str}）中换 **1 个前面没问过的关键技术/知识点** 轻松提问"
+                f"（试探是否了解概念和基本用途，不考偏难题、不施压），45-90字、一次只问 1 题。"
             )
     elif action == "wrap_up":
-        phase_instruction = "【收尾阶段】感谢候选人今天的项目分享与基础知识点交流，礼貌收尾并告知即将生成评估报告。"
+        phase_instruction = "【收尾阶段】感谢候选人参加本次初面交流，语气真诚友好，告知接下来会整理初面评估反馈给招聘团队。"
     else:
         phase_instruction = (
-            f"【第一阶段 · 项目经历交流（第 {turn_index + 1}/{tech_start} 轮项目问答）】\n"
-            f"继续用轻松聊天的口吻围绕项目经历往下聊（比如怎么做选型的、遇到过什么头疼的坑、或者和团队怎么配合的），45-95字、暂不进入纯概念题。"
+            f"【第一阶段 · 项目经历与初面摸底（第 {turn_index + 1}/{tech_start} 轮）】\n"
+            f"轻松聊初面最需要摸清的事情：项目职责、踩过什么坑、平时和团队怎么沟通配合、为什么考虑这个机会或对岗位的期待（45-90字，不做压力测试，暂不进入纯技术概念题）。"
         )
 
     user_prompt = (

@@ -2802,14 +2802,23 @@ def test_two_phase_10_turn_interview_project_then_foundational_tech(client: Test
         if last_ai["strategy_used"] == "tech_basics":
             tech_topics.append(last_ai["topic_covered"])
 
-    # Turns 1..4 replies stay in Phase 1 (project experience, never tech_basics or wrap_up)
-    assert all(st in {"follow_up_probe", "pressure_verify", "next_topic"} for st in strategies[:4])
-    # Turns 5..9 replies are ALL Phase 2 (`tech_basics` — 5 foundational tech questions!)
+    # Turns 1..4 replies stay in Phase 1 (first-round project screening, NEVER pressure_verify/stress test!)
+    assert "pressure_verify" not in strategies
+    assert all(st in {"follow_up_probe", "next_topic"} for st in strategies[:4])
+    # Turns 5..9 replies are ALL Phase 2 (`tech_basics` — 5 JD core tech probing questions!)
     assert strategies[4:9] == ["tech_basics"] * 5
-    # All 5 foundational tech topics are distinct!
+    # All 5 JD core tech probing topics are distinct!
     assert len(set(tech_topics)) == 5
     # Turn 10 reply wraps up and completes the session
     assert strategies[9] == "wrap_up"
     final_sess = r_msg.json()["session"]
     assert final_sess["status"] == "completed"
     assert final_sess["report"] is not None
+    dim_names = [d["dimension"] for d in final_sess["report"]["dimensions"]]
+    assert dim_names == [
+        "问题回应质量",
+        "个人沟通表达",
+        "项目经历真实性",
+        "JD核心技术了解度",
+        "协作与初面契合度",
+    ]
