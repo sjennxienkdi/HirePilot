@@ -2963,3 +2963,121 @@ def test_screening_card_layout_resume_link_and_five_stage_cloud_doc(client: Test
             "协作与初面契合度",
         ):
             assert dim_name in doc_md
+
+
+def test_advance_interview_schedule_card_and_feishu_vc_booking(client: TestClient, monkeypatch):
+    """Verify clicking '推进正式面试' -> interactive Feishu VC scheduling card (quick slots + picker_datetime form)
+    -> confirming time auto-books Feishu VC meeting and returns clickable VC link + copyable invitation."""
+    from backend.core import database as db_module
+    from backend.models.orm import Candidate, JobDescription
+    from backend.services import feishu as feishu_mod
+
+    if not client.get("/api/candidates").json()["items"]:
+        client.post("/api/demo/load-samples")
+
+    with db_module.SessionLocal() as db:
+        cand = db.query(Candidate).first()
+        assert cand is not None
+        jd = db.query(JobDescription).filter(JobDescription.id == cand.jd_id).first()
+        assert jd is not None
+        cand.feishu_resume_url = "https://example.feishu.cn/file/ResumeTok999"
+        cand.feishu_doc_url = "https://feishu.cn/docx/DocTok888"
+        db.commit()
+
+        # 1. Open interactive schedule card -> verify 4 quick slots + Card JSON 2.0 form (picker_datetime + select_static)
+        res_open = feishu_mod.handle_card_callback(
+            db,
+            {
+                "action": {
+                    "value": {
+                        "action": "open_schedule_card",
+                        "candidate_id": cand.id,
+                        "candidate_name": cand.name,
+                    }
+                }
+            },
+            mode="simulated",
+            run_background_post_actions=False,
+        )
+        assert res_open["ok"] is True
+        assert len(res_open["slots"]) == 4
+        sched_json = json.dumps(res_open["schedule_card"], ensure_ascii=False)
+        assert "预约飞书面试会议" in sched_json
+        assert "picker_datetime" in sched_json
+        assert "duration_minutes" in sched_json
+        assert "book_interview_meeting" in sched_json
+
+        # 2. Submit custom picker_datetime form -> mock live Feishu VC booking returning real VC link & app_link
+        def _fake_book(bg_db, *, candidate, jd, start_str, end_str, **kwargs):
+            return {
+                "ok": True,
+                "mode": "live",
+                "executed_live": True,
+                "event_id": "evt_vc_001",
+                "start_time": start_str,
+                "end_time": end_str,
+                "vc_url": "https://vc.feishu.cn/j/141160024",
+                "app_link": "https://applink.feishu.cn/client/calendar/event/detail?key=test",
+                "doc_url": candidate.feishu_doc_url,
+                "resume_url": candidate.feishu_resume_url,
+                "invited_ok": True,
+                "message": "已成功创建真实飞书面试日程",
+            }
+
+        monkeypatch.setattr(feishu_mod, "create_feishu_interview_event", _fake_book)
+
+        res_form = feishu_mod.handle_card_callback(
+            db,
+            {
+                "event": {
+                    "operator": {"open_id": "ou_test_hr_001"},
+                    "action": {
+                        "value": {
+                            "action": "book_interview_meeting",
+                            "candidate_id": cand.id,
+                            "candidate_name": cand.name,
+                            "mode": "form",
+                        },
+                        "form_value": {
+                            "start_datetime": "2027-02-18 14:30 +0800",
+                            "duration_minutes": "60",
+                        },
+                    },
+                }
+            },
+            mode="simulated",
+            run_background_post_actions=False,
+        )
+        assert res_form["ok"] is True
+        assert res_form["booking_result"]["start_time"] == "2027-02-18 14:30"
+        assert res_form["booking_result"]["end_time"] == "2027-02-18 15:30"
+        card_str = json.dumps(res_form["card"], ensure_ascii=False)
+        assert "飞书面试会议已预定成功" in card_str
+        assert "https://vc.feishu.cn/j/141160024" in card_str
+        assert "141 160 024" in card_str
+        assert "一键进入飞书会议" in card_str
+        assert "查看飞书日程" in card_str
+        assert "可直接复制发给候选人的邀请话术" in card_str
+        assert "https://example.feishu.cn/file/ResumeTok999" in card_str
+
+        # 3. Quick-slot one-click booking also works cleanly
+        slot0 = res_open["slots"][0]
+        res_quick = feishu_mod.handle_card_callback(
+            db,
+            {
+                "action": {
+                    "value": {
+                        "action": "book_interview_meeting",
+                        "candidate_id": cand.id,
+                        "candidate_name": cand.name,
+                        "mode": "quick_slot",
+                        "start_time": slot0["start"],
+                        "end_time": slot0["end"],
+                    }
+                }
+            },
+            mode="simulated",
+            run_background_post_actions=False,
+        )
+        assert res_quick["ok"] is True
+        assert res_quick["booking_result"]["vc_url"] == "https://vc.feishu.cn/j/141160024"

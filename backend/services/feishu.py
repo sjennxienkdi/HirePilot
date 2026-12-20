@@ -1192,6 +1192,19 @@ def build_screening_card(
     ]
 
     resource_buttons: list[dict[str, Any]] = []
+    if candidate.pipeline_status == "advance_interview":
+        resource_buttons.append(
+            _make_callback_button(
+                "📅 预约飞书会议",
+                btn_type="default",
+                value={
+                    "action": "open_schedule_card",
+                    "candidate_id": candidate.id,
+                    "candidate_name": candidate.name,
+                    "decision_stage": "screening",
+                },
+            )
+        )
     if resume_url.startswith(("http://", "https://")):
         resource_buttons.append(_make_url_button("📎 查看简历原件", resume_url, btn_type="default"))
     if doc_url:
@@ -1457,6 +1470,374 @@ def build_interview_report_card(
             "subtitle": {
                 "tag": "plain_text",
                 "content": f"岗位：{jd.title} | 面试官：{session.persona_name} | 轮次：{session.current_turn}轮 | 当前状态：{status_label}",
+            },
+        },
+        "body": {"elements": elements},
+    }
+    return {"msg_type": "interactive", "card": card}
+
+
+def _format_vc_meeting_no(vc_url: str) -> str:
+    """Format 9-digit Feishu VC meeting code like `141 160 024` from `https://vc.feishu.cn/j/141160024`."""
+    m = re.search(r"/j/(\d{6,12})", (vc_url or "").strip())
+    if not m:
+        return ""
+    digits = m.group(1)
+    if len(digits) == 9:
+        return f"{digits[:3]} {digits[3:6]} {digits[6:]}"
+    return digits
+
+
+def _parse_card_picker_datetime(raw_value: str) -> datetime | None:
+    """Parse Feishu Card 2.0 `picker_datetime` strings such as `2026-12-22 14:00` or `2026-12-22 14:00 +0800`."""
+    raw = (raw_value or "").strip()
+    if not raw:
+        return None
+    # Strip trailing timezone offset like "+0800" or "+08:00" and normalize into CN_TZ
+    cleaned = re.sub(r"\s*[+-]\d{2}:?\d{2}\s*$", "", raw).strip()
+    cleaned = cleaned.replace("T", " ").replace("/", "-")
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
+        try:
+            return datetime.strptime(cleaned, fmt).replace(tzinfo=CN_TZ)
+        except ValueError:
+            continue
+    return None
+
+
+def _friendly_slot_label(start_str: str, end_str: str) -> str:
+    """Render compact Chinese slot label for quick-pick card buttons, e.g. `明天 14:00-15:00`."""
+    dt_s = _parse_card_picker_datetime(start_str)
+    dt_e = _parse_card_picker_datetime(end_str)
+    if not dt_s or not dt_e:
+        return f"{start_str} ~ {end_str}"
+    now = datetime.now(CN_TZ)
+    delta_days = (dt_s.date() - now.date()).days
+    wk = "一二三四五六日"[dt_s.weekday()]
+    if delta_days == 0:
+        day_lbl = "今天"
+    elif delta_days == 1:
+        day_lbl = f"明天(周{wk})"
+    elif delta_days == 2:
+        day_lbl = f"后天(周{wk})"
+    else:
+        day_lbl = f"{dt_s.strftime('%m/%d')}(周{wk})"
+    return f"{day_lbl} {dt_s.strftime('%H:%M')}-{dt_e.strftime('%H:%M')}"
+
+
+def _compute_quick_interview_slots(
+    db: Session,
+    *,
+    user_open_id: str = "",
+    duration_minutes: int = 60,
+    max_slots: int = 4,
+) -> list[dict[str, str]]:
+    """Compute up to `max_slots` conflict-free upcoming interview slots for the interactive scheduling card."""
+    slots: list[dict[str, str]] = []
+    try:
+        fb = query_feishu_freebusy(
+            db,
+            user_open_id=user_open_id,
+            days_ahead=4,
+            slot_minutes=duration_minutes,
+        )
+        for item in (fb.get("recommended_slots") or [])[:max_slots]:
+            s_str = str(item.get("start") or "").strip()
+            e_str = str(item.get("end") or "").strip()
+            if s_str and e_str:
+                slots.append(
+                    {
+                        "start": s_str,
+                        "end": e_str,
+                        "label": _friendly_slot_label(s_str, e_str),
+                    }
+                )
+    except Exception:
+        pass
+
+    if len(slots) < max_slots:
+        now = datetime.now(CN_TZ)
+        seen_starts = {s["start"] for s in slots}
+        candidate_hours = (10, 14, 16)
+        for day_offset in range(1, 7):
+            day = now + timedelta(days=day_offset)
+            for hr in candidate_hours:
+                dt_s = day.replace(hour=hr, minute=0, second=0, microsecond=0)
+                if dt_s <= now + timedelta(minutes=30):
+                    continue
+                dt_e = dt_s + timedelta(minutes=duration_minutes)
+                s_str = dt_s.strftime("%Y-%m-%d %H:%M")
+                e_str = dt_e.strftime("%Y-%m-%d %H:%M")
+                if s_str in seen_starts:
+                    continue
+                seen_starts.add(s_str)
+                slots.append({"start": s_str, "end": e_str, "label": _friendly_slot_label(s_str, e_str)})
+                if len(slots) >= max_slots:
+                    break
+            if len(slots) >= max_slots:
+                break
+    return slots[:max_slots]
+
+
+def build_interview_schedule_card(
+    candidate: Candidate,
+    jd: JobDescription,
+    slots: list[dict[str, str]],
+    *,
+    booking_state: str = "",
+    error_note: str = "",
+) -> dict[str, Any]:
+    """Build Feishu Card JSON 2.0 allowing HR to pick a recommended slot OR custom date/time to auto-book Feishu VC."""
+    resume_url = (getattr(candidate, "feishu_resume_url", "") or "").strip()
+    doc_url = (candidate.feishu_doc_url or "").strip()
+    ref_parts: list[str] = []
+    if resume_url.startswith(("http://", "https://")):
+        ref_parts.append(f"[📎 查看简历原件]({resume_url})")
+    if doc_url:
+        ref_parts.append(f"[📄 打开五段式题本]({doc_url})")
+    ref_line = f"\n**面试资料**：{' ｜ '.join(ref_parts)}" if ref_parts else ""
+
+    elements: list[dict[str, Any]] = [
+        {
+            "tag": "markdown",
+            "content": (
+                f"已将 **{candidate.name}** 推进至「**已推进正式面试**」。确定面试时间后，系统将自动创建飞书日程并生成 **飞书视频会议链接**（附简历与题本）。"
+                f"{ref_line}"
+            ),
+        }
+    ]
+
+    if booking_state:
+        elements.extend(
+            [
+                {"tag": "hr"},
+                {"tag": "markdown", "content": booking_state},
+                {
+                    "tag": "markdown",
+                    "content": f"<font color='grey'>正在调用飞书日历与视频会议接口，会议链接马上回写到本卡片… · 候选人ID: {candidate.id}</font>",
+                },
+            ]
+        )
+    else:
+        if error_note:
+            elements.extend(
+                [
+                    {"tag": "hr"},
+                    {"tag": "markdown", "content": f"⚠️ **预约未完成**：{error_note}\n请换一个时间段或调整下方自定义时间重试。"},
+                ]
+            )
+
+        if slots:
+            elements.extend(
+                [
+                    {"tag": "hr"},
+                    {"tag": "markdown", "content": "**⚡ 推荐空闲时段（一键点击直接预定飞书会议）**"},
+                ]
+            )
+            slot_buttons = [
+                _make_callback_button(
+                    f"🕒 {s['label']}",
+                    btn_type="default",
+                    value={
+                        "action": "book_interview_meeting",
+                        "candidate_id": candidate.id,
+                        "candidate_name": candidate.name,
+                        "start_time": s["start"],
+                        "end_time": s["end"],
+                        "mode": "quick_slot",
+                    },
+                )
+                for s in slots[:4]
+            ]
+            # Render neatly in 2 rows of 2 buttons for desktop & mobile readability
+            for i in range(0, len(slot_buttons), 2):
+                elements.append(_wrap_buttons_row(slot_buttons[i : i + 2]))
+
+        default_dt = slots[0]["start"] if slots else (datetime.now(CN_TZ) + timedelta(days=1)).replace(hour=14, minute=0).strftime("%Y-%m-%d %H:%M")
+        elements.extend(
+            [
+                {"tag": "hr"},
+                {"tag": "markdown", "content": "**🗓 自定义面试时间（选择任意日期、时间与时长）**"},
+                {
+                    "tag": "form",
+                    "name": "interview_schedule_form",
+                    "direction": "vertical",
+                    "elements": [
+                        {
+                            "tag": "picker_datetime",
+                            "name": "start_datetime",
+                            "required": True,
+                            "initial_datetime": default_dt,
+                            "placeholder": {"tag": "plain_text", "content": "选择面试开始日期与时间"},
+                        },
+                        {
+                            "tag": "select_static",
+                            "name": "duration_minutes",
+                            "initial_option": "60",
+                            "placeholder": {"tag": "plain_text", "content": "选择面试时长"},
+                            "options": [
+                                {"text": {"tag": "plain_text", "content": "45 分钟"}, "value": "45"},
+                                {"text": {"tag": "plain_text", "content": "60 分钟（推荐）"}, "value": "60"},
+                                {"text": {"tag": "plain_text", "content": "90 分钟"}, "value": "90"},
+                            ],
+                        },
+                        {
+                            "tag": "button",
+                            "name": "submit_schedule_btn",
+                            "text": {"tag": "plain_text", "content": "🎥 确认时间并预定飞书会议"},
+                            "type": "primary",
+                            "form_action_type": "submit",
+                            "behaviors": [
+                                {
+                                    "type": "callback",
+                                    "value": {
+                                        "action": "book_interview_meeting",
+                                        "candidate_id": candidate.id,
+                                        "candidate_name": candidate.name,
+                                        "mode": "form",
+                                    },
+                                }
+                            ],
+                        },
+                    ],
+                },
+                {
+                    "tag": "markdown",
+                    "content": f"<font color='grey'>也可直接私聊回复「帮我约明天下午3点和 {candidate.name} 面试」由 AI 助手代约 · 候选人ID: {candidate.id}</font>",
+                },
+            ]
+        )
+
+    card = {
+        "schema": "2.0",
+        "config": {"update_multi": True, "wide_screen_mode": True},
+        "header": {
+            "template": "blue",
+            "title": {
+                "tag": "plain_text",
+                "content": f"📅 预约飞书面试会议 · {candidate.name}",
+            },
+            "subtitle": {
+                "tag": "plain_text",
+                "content": f"应聘岗位：{jd.title} ｜ AI 初筛 {candidate.overall_score:.1f} / 10",
+            },
+        },
+        "body": {"elements": elements},
+    }
+    return {"msg_type": "interactive", "card": card}
+
+
+def build_interview_booked_card(
+    candidate: Candidate,
+    jd: JobDescription,
+    booking: dict[str, Any],
+) -> dict[str, Any]:
+    """Build Feishu Card JSON 2.0 confirmation card displaying the generated Feishu VC meeting URL & copyable invite."""
+    start_time = str(booking.get("start_time") or "")
+    end_time = str(booking.get("end_time") or "")
+    vc_url = str(booking.get("vc_url") or "").strip()
+    app_link = str(booking.get("app_link") or "").strip()
+    doc_url = str(booking.get("doc_url") or candidate.feishu_doc_url or "").strip()
+    resume_url = str(booking.get("resume_url") or getattr(candidate, "feishu_resume_url", "") or "").strip()
+    meeting_no = _format_vc_meeting_no(vc_url)
+    invited_ok = bool(booking.get("invited_ok"))
+    status_label = PIPELINE_STATUS_LABELS.get(candidate.pipeline_status, candidate.pipeline_status)
+
+    vc_md = (
+        f"[点击进入飞书会议]({vc_url})" + (f"\n会议号：`{meeting_no}`" if meeting_no else "")
+        if vc_url
+        else "演示模式（接入真实飞书应用后自动生成会议链接）"
+    )
+    invite_lines = [
+        f"【面试邀请】{candidate.name} 您好！诚邀您参加「{jd.title}」线上面试。",
+        f"• 面试时间：{start_time} ~ {end_time}（北京时间）",
+        "• 面试方式：飞书视频会议",
+    ]
+    if vc_url:
+        invite_lines.append(f"• 入会链接：{vc_url}" + (f"（会议号：{meeting_no}）" if meeting_no else ""))
+    invite_lines.append("请提前 5 分钟点击链接入会，期待与您交流！")
+    invite_text = "\n".join(invite_lines)
+
+    action_row: list[dict[str, Any]] = []
+    if vc_url.startswith(("http://", "https://")):
+        action_row.append(_make_url_button("🎥 一键进入飞书会议", vc_url, btn_type="primary"))
+    if app_link.startswith(("http://", "https://")):
+        action_row.append(_make_url_button("📅 查看飞书日程", app_link, btn_type="default"))
+
+    doc_row: list[dict[str, Any]] = []
+    if resume_url.startswith(("http://", "https://")):
+        doc_row.append(_make_url_button("📎 查看简历原件", resume_url, btn_type="default"))
+    if doc_url.startswith(("http://", "https://")):
+        doc_row.append(_make_url_button("📄 打开五段式云文档题本", doc_url, btn_type="default"))
+
+    elements: list[dict[str, Any]] = [
+        {
+            "tag": "column_set",
+            "flex_mode": "bisect",
+            "background_style": "grey",
+            "columns": [
+                {
+                    "tag": "column",
+                    "width": "weighted",
+                    "weight": 1,
+                    "elements": [
+                        {
+                            "tag": "markdown",
+                            "content": (
+                                f"**面试时间**\n{start_time} ~ {end_time}\n\n"
+                                f"**日历同步**\n{'✅ 已发送邀请至你的飞书日历' if invited_ok else '✅ 已写入招聘专用日历'}"
+                            ),
+                        }
+                    ],
+                },
+                {
+                    "tag": "column",
+                    "width": "weighted",
+                    "weight": 1,
+                    "elements": [
+                        {
+                            "tag": "markdown",
+                            "content": f"**飞书视频会议**\n{vc_md}\n\n**当前流程状态**\n{status_label}（已同步多维表格）",
+                        }
+                    ],
+                },
+            ],
+        },
+        {"tag": "hr"},
+        {
+            "tag": "markdown",
+            "content": (
+                (f"**🔗 飞书会议链接**：[{vc_url}]({vc_url})\n\n" if vc_url else "")
+                + f"**📋 可直接复制发给候选人的邀请话术**\n```\n{invite_text}\n```"
+            ),
+        },
+    ]
+
+    if action_row or doc_row:
+        elements.append({"tag": "hr"})
+    if action_row:
+        elements.append(_wrap_buttons_row(action_row))
+    if doc_row:
+        elements.append(_wrap_buttons_row(doc_row))
+
+    elements.append(
+        {
+            "tag": "markdown",
+            "content": f"<font color='grey'>由 HirePilot AI 自动预定飞书视频会议与日程 · 候选人ID: {candidate.id}</font>",
+        }
+    )
+
+    card = {
+        "schema": "2.0",
+        "config": {"update_multi": True, "wide_screen_mode": True},
+        "header": {
+            "template": "green",
+            "title": {
+                "tag": "plain_text",
+                "content": f"🎥 飞书面试会议已预定成功 · {candidate.name}",
+            },
+            "subtitle": {
+                "tag": "plain_text",
+                "content": f"应聘岗位：{jd.title} ｜ {start_time} ~ {end_time}",
             },
         },
         "body": {"elements": elements},
@@ -3462,8 +3843,9 @@ def _run_post_approval_background(
     operator: str,
     decision_stage: str,
     session_id: str,
+    operator_open_id: str = "",
 ) -> None:
-    """Non-blocking background post-actions (Bitable sync + Auto Feishu Cloud Doc + Card patch)
+    """Non-blocking background post-actions (Bitable sync + Auto Feishu Cloud Doc + Schedule Card + Card patch)
     so Feishu card callbacks strictly stay under the 3-second SLA."""
     from backend.core import database as db_module
 
@@ -3499,7 +3881,7 @@ def _run_post_approval_background(
                 candidate=cand,
                 jd=jd,
                 sync_bitable=settings.feishu_auto_sync_bitable,
-                notify_chat=bool(chat_id),
+                notify_chat=(action == "generate_doc" and bool(chat_id)),
                 chat_id=chat_id,
             )
             if doc_res.get("ok") and doc_res.get("doc_url") and message_id:
@@ -3519,9 +3901,20 @@ def _run_post_approval_background(
                         rep = json.loads(sess.report_json or "{}")
                         updated = build_interview_report_card(sess, cand, jd, rep, operator_note=note)
                         patch_im_card(message_id, updated["card"])
-                        return
-                updated = build_screening_card(cand, jd, eval_data, len(questions), operator_note=note)
-                patch_im_card(message_id, updated["card"])
+                else:
+                    updated = build_screening_card(cand, jd, eval_data, len(questions), operator_note=note)
+                    patch_im_card(message_id, updated["card"])
+
+        # After clicking "推进正式面试" (or "预约飞书会议"), push the interactive Feishu VC scheduling card!
+        if (
+            action in ("advance_interview", "open_schedule_card")
+            and settings.is_feishu_app_configured
+            and (chat_id or settings.feishu_default_chat_id.strip())
+        ):
+            target_chat = (chat_id or settings.feishu_default_chat_id).strip()
+            slots = _compute_quick_interview_slots(db, user_open_id=operator_open_id, duration_minutes=60, max_slots=4)
+            sched_card = build_interview_schedule_card(cand, jd, slots)
+            send_im_message(target_chat, card=sched_card)
 
 
 def handle_card_callback(
@@ -3557,6 +3950,10 @@ def handle_card_callback(
     session_id = str(action_value.get("session_id", ""))
     decision_stage = str(action_value.get("decision_stage", "screening"))
     operator = _extract_operator_name(body)
+    ev_op_obj = event.get("operator") if isinstance(event.get("operator"), dict) else {}
+    raw_operator_open_id = str(ev_op_obj.get("open_id") or body.get("open_id") or "").strip()
+    if not raw_operator_open_id and operator.startswith("ou_"):
+        raw_operator_open_id = operator
     effective_mode = mode or ("live" if body.get("header") else "simulated")
     context_obj = event.get("context") if isinstance(event.get("context"), dict) else {}
     open_message_id = str(context_obj.get("open_message_id") or body.get("open_message_id") or "")
@@ -3657,6 +4054,164 @@ def handle_card_callback(
             "active_jd_id": target_jd.id,
             "toast": {"type": "success", "content": f"已将「{target_jd.title}」设为默认筛岗岗位！"},
             "card": {"type": "raw", "data": updated_card},
+        }
+
+    # Special card action 3: Open the interactive Feishu VC Interview Scheduling Card on demand
+    if action == "open_schedule_card":
+        cand = db.query(Candidate).filter(Candidate.id == candidate_id).first()
+        if not cand:
+            return {"toast": {"type": "error", "content": f"未找到候选人 {candidate_id}"}}
+        jd = db.query(JobDescription).filter(JobDescription.id == cand.jd_id).first()
+        if not jd:
+            return {"toast": {"type": "error", "content": "未找到关联岗位 JD"}}
+        if effective_mode == "live" and settings.is_feishu_app_configured and run_background_post_actions:
+            threading.Thread(
+                target=_run_post_approval_background,
+                kwargs={
+                    "candidate_id": cand.id,
+                    "action": "open_schedule_card",
+                    "message_id": open_message_id,
+                    "chat_id": open_chat_id,
+                    "operator": operator,
+                    "decision_stage": decision_stage,
+                    "session_id": session_id,
+                    "operator_open_id": raw_operator_open_id,
+                },
+                daemon=True,
+            ).start()
+            return {
+                "ok": True,
+                "candidate_id": cand.id,
+                "toast": {"type": "info", "content": f"正在推送「{cand.name}」的飞书会议预约卡片，请稍候…"},
+            }
+        slots = _compute_quick_interview_slots(db, user_open_id=raw_operator_open_id, duration_minutes=60, max_slots=4)
+        sched_card = build_interview_schedule_card(cand, jd, slots)
+        return {
+            "ok": True,
+            "candidate_id": cand.id,
+            "schedule_card": sched_card,
+            "slots": slots,
+            "toast": {"type": "success", "content": f"已为「{cand.name}」生成飞书会议预约卡片"},
+        }
+
+    # Special card action 4: Confirm time slot (quick button OR custom picker_datetime form) -> book real Feishu VC!
+    if action == "book_interview_meeting":
+        cand = db.query(Candidate).filter(Candidate.id == candidate_id).first()
+        if not cand:
+            return {"toast": {"type": "error", "content": f"未找到候选人 {candidate_id}"}}
+        jd = db.query(JobDescription).filter(JobDescription.id == cand.jd_id).first()
+        if not jd:
+            return {"toast": {"type": "error", "content": "未找到关联岗位 JD"}}
+
+        booking_mode = str(action_value.get("mode") or "quick_slot")
+        if booking_mode == "form":
+            form_val = (
+                (event.get("action") or {}).get("form_value")
+                or (body.get("action") or {}).get("form_value")
+                or body.get("form_value")
+                or {}
+            )
+            if isinstance(form_val, str):
+                try:
+                    form_val = json.loads(form_val)
+                except json.JSONDecodeError:
+                    form_val = {}
+            raw_start = str(form_val.get("start_datetime") or "").strip()
+            try:
+                dur_mins = max(15, min(240, int(str(form_val.get("duration_minutes") or "60").strip())))
+            except ValueError:
+                dur_mins = 60
+            dt_s = _parse_card_picker_datetime(raw_start)
+            if not dt_s:
+                return {"toast": {"type": "warning", "content": "请先在日期时间选择器中选定面试开始时间"}}
+            start_str = dt_s.strftime("%Y-%m-%d %H:%M")
+            end_str = (dt_s + timedelta(minutes=dur_mins)).strftime("%Y-%m-%d %H:%M")
+        else:
+            start_str = str(action_value.get("start_time") or "").strip()
+            end_str = str(action_value.get("end_time") or "").strip()
+            dt_s = _parse_card_picker_datetime(start_str)
+            if not dt_s or not end_str:
+                return {"toast": {"type": "warning", "content": "无效的面试时段，请重新选择"}}
+
+        if dt_s <= datetime.now(CN_TZ) - timedelta(minutes=5):
+            return {"toast": {"type": "warning", "content": f"所选时间（{start_str}）已早于当前时间，请选择未来时段"}}
+
+        if effective_mode == "live" and settings.is_feishu_app_configured and run_background_post_actions and open_message_id:
+            pending_card = build_interview_schedule_card(
+                cand,
+                jd,
+                [],
+                booking_state=f"⏳ **正在为您预定飞书视频会议**：`{start_str} ~ {end_str}`，马上返回真实入会链接…",
+            )["card"]
+
+            def _bg_book_vc() -> None:
+                from backend.core import database as db_module
+
+                with db_module.SessionLocal() as bg_db:
+                    c_bg = bg_db.query(Candidate).filter(Candidate.id == cand.id).first()
+                    j_bg = bg_db.query(JobDescription).filter(JobDescription.id == jd.id).first()
+                    if not c_bg or not j_bg:
+                        return
+                    res = create_feishu_interview_event(
+                        bg_db,
+                        candidate=c_bg,
+                        jd=j_bg,
+                        start_str=start_str,
+                        end_str=end_str,
+                        interviewer_name=_format_operator_display(operator),
+                        organizer_open_id=raw_operator_open_id,
+                        check_conflict=True,
+                        auto_create_doc=True,
+                    )
+                    if res.get("ok"):
+                        done_card = build_interview_booked_card(c_bg, j_bg, res)["card"]
+                        patch_im_card(open_message_id, done_card)
+                    else:
+                        retry_slots = _compute_quick_interview_slots(
+                            bg_db, user_open_id=raw_operator_open_id, duration_minutes=60, max_slots=4
+                        )
+                        err_card = build_interview_schedule_card(
+                            c_bg,
+                            j_bg,
+                            retry_slots,
+                            error_note=str(res.get("message") or "日程存在冲突或接口调用失败"),
+                        )["card"]
+                        patch_im_card(open_message_id, err_card)
+
+            threading.Thread(target=_bg_book_vc, daemon=True).start()
+            return {
+                "ok": True,
+                "candidate_id": cand.id,
+                "start_time": start_str,
+                "end_time": end_str,
+                "toast": {"type": "info", "content": f"正在预定飞书会议（{start_str}），马上返回会议链接！"},
+                "card": {"type": "raw", "data": pending_card},
+            }
+
+        book_res = create_feishu_interview_event(
+            db,
+            candidate=cand,
+            jd=jd,
+            start_str=start_str,
+            end_str=end_str,
+            interviewer_name=_format_operator_display(operator),
+            organizer_open_id=raw_operator_open_id,
+            check_conflict=True,
+            auto_create_doc=True,
+        )
+        if not book_res.get("ok"):
+            return {
+                "ok": False,
+                "booking_result": book_res,
+                "toast": {"type": "warning", "content": str(book_res.get("message") or "预约面试失败")},
+            }
+        booked_card = build_interview_booked_card(cand, jd, book_res)["card"]
+        return {
+            "ok": True,
+            "candidate_id": cand.id,
+            "booking_result": book_res,
+            "toast": {"type": "success", "content": f"飞书面试会议已预定成功（{start_str} ~ {end_str}）！"},
+            "card": {"type": "raw", "data": booked_card},
         }
 
     if not candidate_id or (action not in PIPELINE_STATUS_LABELS and action != "generate_doc"):
@@ -3792,13 +4347,18 @@ def handle_card_callback(
                     "operator": operator,
                     "decision_stage": decision_stage,
                     "session_id": session_id,
+                    "operator_open_id": raw_operator_open_id,
                 },
                 daemon=True,
             ).start()
         else:
             schedule_live_bitable_upsert([cand.id], reason=f"审批卡片->{status_label}")
 
-    toast_msg = f"已将「{cand.name}」状态更新为：{status_label}（操作人：{operator}）"
+    toast_msg = (
+        f"已将「{cand.name}」推进正式面试，正在私聊发送「预约飞书会议」卡片！"
+        if action == "advance_interview" and effective_mode == "live"
+        else f"已将「{cand.name}」状态更新为：{status_label}（操作人：{_format_operator_display(operator)}）"
+    )
     if fill_status and fill_status.get("headcount_reached") and jd:
         toast_msg += f"；岗位「{jd.title}」已招满，可在私聊回复「关闭该岗位」结束招聘"
     response_payload: dict[str, Any] = {
@@ -4527,6 +5087,9 @@ def create_feishu_interview_event(
     if val_err:
         return {"ok": False, **val_err}
 
+    if settings.is_feishu_app_configured:
+        ensure_candidate_feishu_resume_url(db, candidate)
+
     # Auto-create real Cloud Doc interview workbook if missing and live app is active
     if auto_create_doc and not candidate.feishu_doc_url and settings.is_feishu_app_configured:
         try:
@@ -4536,13 +5099,16 @@ def create_feishu_interview_event(
             pass
 
     doc_url = (candidate.feishu_doc_url or "").strip()
+    resume_url = (getattr(candidate, "feishu_resume_url", "") or "").strip()
     summary = f"【正式面试】{candidate.name} - {jd.title}"
     desc_lines = [
         f"候选人：{candidate.name}（AI 匹配分 {candidate.overall_score:.1f} / 10 · {candidate.recommendation}）",
         f"应聘岗位：{jd.title}（{jd.department}）",
         f"面试官：{interviewer_name}",
-        f"定制面试题本云文档：{doc_url or '可在 HirePilot 一键生成'}",
+        f"五段式面试题本云文档：{doc_url or '可在 HirePilot 一键生成'}",
     ]
+    if resume_url:
+        desc_lines.append(f"候选人简历原件：{resume_url}")
     if notes.strip():
         desc_lines.append(f"附加备注：{notes.strip()}")
     description = "\n".join(desc_lines)
@@ -4584,7 +5150,9 @@ def create_feishu_interview_event(
             "start_time": start_fmt,
             "end_time": end_fmt,
             "vc_url": "",
+            "app_link": "",
             "doc_url": doc_url,
+            "resume_url": resume_url,
             "pipeline_status": candidate.pipeline_status,
             "pipeline_status_label": PIPELINE_STATUS_LABELS.get(candidate.pipeline_status, candidate.pipeline_status),
             "message": f"已在演示日历预约面试「{summary}」（{start_fmt} ~ {end_fmt}），并推进候选人状态为「{PIPELINE_STATUS_LABELS.get(candidate.pipeline_status, candidate.pipeline_status)}」。",
@@ -4629,6 +5197,7 @@ def create_feishu_interview_event(
             ev_obj = (data.get("data") or {}).get("event") or {}
             event_id = str(ev_obj.get("event_id") or "")
             vc_url = str((ev_obj.get("vchat") or {}).get("meeting_url") or "")
+            app_link = str(ev_obj.get("app_link") or "")
 
             # Invite organizer (HR chatting in DM) + any extra attendees so event appears on their Feishu Calendar!
             invite_ids: list[str] = []
@@ -4669,6 +5238,7 @@ def create_feishu_interview_event(
                     "calendar_action": "create",
                     "event_id": event_id,
                     "vc_url": vc_url,
+                    "app_link": app_link,
                     "invited_attendees": invite_ids,
                     "invited_ok": invited_ok,
                 },
@@ -4695,7 +5265,9 @@ def create_feishu_interview_event(
             "start_time": start_fmt,
             "end_time": end_fmt,
             "vc_url": vc_url,
+            "app_link": app_link,
             "doc_url": doc_url,
+            "resume_url": resume_url,
             "invited_ok": invited_ok,
             "pipeline_status": candidate.pipeline_status,
             "pipeline_status_label": PIPELINE_STATUS_LABELS.get(candidate.pipeline_status, candidate.pipeline_status),
