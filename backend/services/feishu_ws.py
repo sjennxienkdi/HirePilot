@@ -32,7 +32,11 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
-from backend.agents.feishu_agent import remember_chat_context, run_feishu_copilot_agent
+from backend.agents.feishu_agent import (
+    remember_chat_context,
+    run_feishu_copilot_agent,
+    stage_inbound_attachment,
+)
 from backend.agents.screening_graph import parse_job_description, run_screening_pipeline
 from backend.core import database as db_module
 from backend.core.config import persist_env_values, settings
@@ -706,7 +710,8 @@ def dispatch_feishu_im_message_payload(
         if event_id and is_duplicate_feishu_event(db, event_id):
             return {"ok": True, "duplicate": True}
 
-        # Case 1: File Dropped Directly into Feishu Group / Bot DM (Auto-routes JD vs Resume!)
+        # Case 1: File Dropped Directly into Feishu Group / Bot DM
+        # Pure I/O layer: download bytes -> extract text -> stage into lossless attachment store -> hand straight to LLM Agent!
         if msg_type == "file":
             file_key = str(parsed_content.get("file_key") or "")
             file_name = str(parsed_content.get("file_name") or "resume.pdf")
@@ -715,7 +720,7 @@ def dispatch_feishu_im_message_payload(
                 if chat_type == "p2p" and mode == "live" and message_id:
                     reply_im_message(
                         message_id,
-                        text=f"收到文件「{file_name}」，目前支持自动识别 PDF / DOCX / TXT 岗位 JD 或候选人简历文件。",
+                        text=f"收到文件「{file_name}」，目前支持读取 PDF / DOCX / TXT 文档交给 Agent 处理。",
                     )
                 return {"ok": True, "ignored": f"unsupported_ext:{ext}"}
             if not file_key or not message_id:
@@ -727,7 +732,60 @@ def dispatch_feishu_im_message_payload(
                 except Exception as exc:
                     reply_im_message(message_id, text=f"❌ 下载文件失败：{exc}")
                     return {"ok": False, "error": str(exc)}
-                # Peek classification so the instant progress ack matches JD vs Resume vs JD-Selection accurately!
+
+                # True Agent-First mode (when LLM is live): ZERO keyword routing!
+                # Stage exact binary + extracted text in attachment store and let the LLM Agent itself
+                # inspect the document and autonomously invoke the right tool(s)!
+                if settings.is_llm_configured:
+                    try:
+                        doc = extract_document(file_name, raw_bytes)
+                    except DocumentParseError as exc:
+                        reply_im_message(message_id, text=f"❌ 无法解析文件「{file_name}」：{exc}")
+                        return {"ok": False, "error": str(exc)}
+
+                    att_id = stage_inbound_attachment(doc.filename, doc.text, raw_bytes, kind="file")
+                    try:
+                        reply_im_message(
+                            message_id,
+                            text=f"📎 已收到文件「{doc.filename}」（{len(doc.text)} 字），交给 HirePilot Agent 阅读并自主决策处理中...",
+                        )
+                    except Exception:
+                        pass
+
+                    file_prompt = (
+                        f"用户刚刚上传了文件「{doc.filename}」（共 {len(doc.text)} 字，attachment_id={att_id}）。\n"
+                        f"请根据以下正文内容自主判断这是岗位 JD、候选人简历还是其他文档，并调用最合适的工具处理"
+                        f"（建岗调 create_job_description，简历评估调 analyze_resume_text，多岗预匹配调 match_resume_to_jds；"
+                        f"调用工具时直接传 attachment_id=\"{att_id}\" 即可无损读取完整全文与原件）：\n\n"
+                        f"<document_preview>\n{doc.text[:3500]}\n</document_preview>"
+                    )
+                    res = run_feishu_copilot_agent(
+                        db,
+                        file_prompt,
+                        operator=operator,
+                        chat_id=chat_id,
+                        mode=mode,
+                        event_id=event_id,
+                        attachment_id=att_id,
+                    )
+                    tools_used = res.get("tools_used") or []
+                    if tools_used and res.get("reply"):
+                        chain = " → ".join(t["tool"] for t in tools_used[:6])
+                        res["reply"] = f"{res['reply']}\n\n⚡ Agent 执行链：{chain}"
+                    if auto_bound_chat and res.get("reply"):
+                        channel_label = "当前私聊会话" if chat_type == "p2p" else "当前飞书群"
+                        res["reply"] = (
+                            f"{res['reply']}\n\n"
+                            f"🔗 已自动绑定{channel_label}（`{chat_id}`）作为审批卡片推送通道，Web 端点击推送也将直达这里！"
+                        )
+                    if res.get("reply"):
+                        reply_res = reply_im_message(message_id, text=res["reply"])
+                        res["im_reply_ok"] = reply_res.get("ok", False)
+                        res["im_reply_message_id"] = reply_res.get("message_id", "")
+                    res["attachment_id"] = att_id
+                    return res
+
+                # Offline / demo fallback when no LLM API key is configured
                 try:
                     peek_doc = extract_document(file_name, raw_bytes)
                     peek_cls = classify_uploaded_document(peek_doc.filename, peek_doc.text)
@@ -752,7 +810,6 @@ def dispatch_feishu_im_message_payload(
                                 f"LangGraph 结构化解析、原文证据链打分与 12 道自反思定制出题，请稍候..."
                             ),
                         )
-                    # Note: when no JD is locked & >=2 JDs exist, fast multi-JD matching takes <100ms and replies directly with the JD Selection Card!
                 except Exception:
                     pass
             else:
@@ -796,13 +853,12 @@ def dispatch_feishu_im_message_payload(
             if not has_trigger:
                 return {"ok": True, "ignored": "group_non_mention_chatter"}
 
-        # Fast path for explicit slash commands & simple greetings; natural language routes to ReAct Copilot Agent!
+        # Pure Agent-First dispatch: only explicit `/` slash shortcuts (or empty @mention) hit legacy ChatOps;
+        # ALL natural language (greetings, pasted JDs, resumes, multi-step instructions) goes straight to the LLM Agent!
         stripped_text = re.sub(r"<at\b[^>]*>.*?</at>", " ", text, flags=re.IGNORECASE)
         stripped_text = re.sub(r"@_user_\d+", " ", stripped_text).replace("@HirePilot", " ").replace("@招聘助手", " ").strip()
-        is_legacy_slash = stripped_text.startswith("/") or stripped_text.lower() in (
-            "", "帮助", "help", "你好", "您好", "hi", "hello", "在吗", "开始", "菜单"
-        )
-        if is_legacy_slash:
+        is_explicit_slash = stripped_text.startswith("/") or stripped_text == ""
+        if is_explicit_slash:
             res = handle_chatops_command(
                 db,
                 text,
@@ -812,20 +868,6 @@ def dispatch_feishu_im_message_payload(
                 chat_id=chat_id,
             )
         else:
-            if (
-                mode == "live"
-                and settings.is_feishu_app_configured
-                and message_id
-                and len(stripped_text) >= 80
-                and classify_uploaded_document("", stripped_text)["doc_type"] == "jd"
-            ):
-                try:
-                    reply_im_message(
-                        message_id,
-                        text="📋 识别到你发送的岗位 JD，正在结构化解析并建立新岗位，请稍候...",
-                    )
-                except Exception:
-                    pass
             res = run_feishu_copilot_agent(
                 db,
                 text,

@@ -3313,3 +3313,207 @@ def test_feishu_rich_text_post_jd_message_extraction_and_auto_create(client: Tes
     assert any("Agent" in j["title"] or "后端" in j["title"] for j in after_jds)
 
 
+def test_agent_first_unified_llm_tool_calling_for_greetings_files_and_ai_invite(
+    client: TestClient, monkeypatch
+):
+    """Verify True Agent-First architecture when LLM is live:
+    1. Greetings ('你好') go straight to the LLM Agent instead of legacy slash menu.
+    2. Dropped files (`msg_type='file'`) bypass keyword routing, stage raw PDF bytes + text into
+       the lossless attachment store, and let the LLM Agent autonomously pick `analyze_resume_text(attachment_id=...)`.
+    3. `create_ai_interview_invite` is exposed as Tool #31 and works end-to-end via Agent tool calls.
+    """
+    import re
+    from backend.agents import feishu_agent as agent_mod
+    from backend.services import feishu_ws as ws_mod
+
+    ensure_sample_files_generated()
+    assert any(t["function"]["name"] == "create_ai_interview_invite" for t in agent_mod.AGENT_TOOL_SPECS)
+
+    # Seed at least one JD in demo mode before enabling live LLM agent-first test path
+    jds = client.get("/api/jds").json()["items"]
+    if not jds:
+        client.post("/api/demo/load-samples")
+        jds = client.get("/api/jds").json()["items"]
+    assert jds, "Expected at least one JD"
+
+    # Enable live LLM path with a deterministic fake OpenAI client that emits genuine tool_calls
+    monkeypatch.setattr(settings, "demo_mode", False)
+    monkeypatch.setattr(settings, "llm_api_key", "sk-test-agent-first")
+    monkeypatch.setattr(settings, "feishu_app_id", "cli_test_agent_first")
+    monkeypatch.setattr(settings, "feishu_app_secret", "sec_test_agent_first")
+    monkeypatch.setattr(settings, "feishu_default_chat_id", "oc_agent_first_dm")
+
+    sample_pdf_bytes = (
+        Path(ws_mod.settings.upload_dir).parent.parent / "sample_data" / "resumes" / SAMPLE_RESUMES[0]["filename"]
+    ).read_bytes()
+
+    sent_replies: list[dict] = []
+    monkeypatch.setattr(ws_mod, "download_im_file", lambda mid, fkey: sample_pdf_bytes)
+    monkeypatch.setattr(
+        ws_mod,
+        "reply_im_message",
+        lambda mid, text="", card=None: sent_replies.append({"mid": mid, "text": text, "card": card})
+        or {"ok": True, "message_id": f"om_r_{len(sent_replies)}"},
+    )
+    monkeypatch.setattr(
+        agent_mod,
+        "push_interactive_card",
+        lambda db, **kw: SimpleNamespace(id="log_fake_card"),
+    )
+    monkeypatch.setattr(agent_mod, "ensure_candidate_feishu_resume_url", lambda db, cand: "")
+
+    # Lock active JD to ensure analyze_resume_text runs full screening (and saves raw PDF bytes)
+    monkeypatch.setattr(settings, "feishu_active_jd_id", jds[0]["id"])
+
+    llm_calls: list[dict] = []
+
+    class _FakeCompletions:
+        def create(self, *, model, messages, tools=None, tool_choice=None, temperature=0.1, **kwargs):
+            llm_calls.append({"messages": messages, "tool_count": len(tools or [])})
+            last_msg = messages[-1]
+            # Step 2 after tool result -> return final natural-language answer
+            if last_msg.get("role") == "tool":
+                return SimpleNamespace(
+                    choices=[
+                        SimpleNamespace(
+                            message=SimpleNamespace(
+                                content="已按你的指令自主调用工具完成处理。",
+                                tool_calls=[],
+                            )
+                        )
+                    ]
+                )
+            user_text = str(last_msg.get("content") or "")
+            # Case A: Greeting -> natural reply directly from LLM Agent (zero slash menu!)
+            if user_text.strip() == "你好":
+                return SimpleNamespace(
+                    choices=[
+                        SimpleNamespace(
+                            message=SimpleNamespace(
+                                content="你好！我是 HirePilot 招聘 Agent，随时发我岗位 JD、简历或直接交代任务就行。",
+                                tool_calls=[],
+                            )
+                        )
+                    ]
+                )
+            # Case B: File upload -> LLM reads attachment_id and calls analyze_resume_text(attachment_id=...)
+            if "attachment_id=" in user_text and "上传了文件" in user_text:
+                m_att = re.search(r"attachment_id=(att_[a-f0-9]+)", user_text)
+                assert m_att is not None
+                return SimpleNamespace(
+                    choices=[
+                        SimpleNamespace(
+                            message=SimpleNamespace(
+                                content="",
+                                tool_calls=[
+                                    SimpleNamespace(
+                                        id="call_file_1",
+                                        function=SimpleNamespace(
+                                            name="analyze_resume_text",
+                                            arguments=json.dumps({"attachment_id": m_att.group(1)}),
+                                        ),
+                                    )
+                                ],
+                            )
+                        )
+                    ]
+                )
+            # Case C: AI first-round interview invite request
+            if "AI 初面" in user_text:
+                return SimpleNamespace(
+                    choices=[
+                        SimpleNamespace(
+                            message=SimpleNamespace(
+                                content="",
+                                tool_calls=[
+                                    SimpleNamespace(
+                                        id="call_inv_1",
+                                        function=SimpleNamespace(
+                                            name="create_ai_interview_invite",
+                                            arguments=json.dumps({"persona_id": "warm_hr", "max_turns": 11}),
+                                        ),
+                                    )
+                                ],
+                            )
+                        )
+                    ]
+                )
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content="收到。", tool_calls=[]))]
+            )
+
+    fake_client = SimpleNamespace(chat=SimpleNamespace(completions=_FakeCompletions()))
+    monkeypatch.setattr(agent_mod.llm_gateway, "_build_client", lambda: fake_client)
+
+    # 1. Greeting goes to LLM Agent, NOT legacy ChatOps menu!
+    r_hi = ws_mod.dispatch_feishu_im_message_payload(
+        {
+            "header": {"event_id": f"evt_af_hi_{uuid4().hex[:6]}"},
+            "event": {
+                "sender": {"sender_type": "user", "sender_id": {"open_id": "ou_af_1"}},
+                "message": {
+                    "message_id": "om_af_hi_1",
+                    "chat_id": "oc_agent_first_dm",
+                    "chat_type": "p2p",
+                    "message_type": "text",
+                    "content": json.dumps({"text": "你好"}),
+                },
+            },
+        },
+        mode="live",
+    )
+    assert r_hi["ok"] is True
+    assert r_hi["engine"].startswith("llm_react:")
+    assert "HirePilot 招聘 Agent" in r_hi["reply"]
+    assert llm_calls[-1]["tool_count"] >= 31
+
+    # 2. File upload goes straight to LLM Agent with lossless attachment_id (preserving original PDF bytes!)
+    before_cands = {c["id"] for c in client.get("/api/candidates").json()["items"]}
+    r_file = ws_mod.dispatch_feishu_im_message_payload(
+        {
+            "header": {"event_id": f"evt_af_file_{uuid4().hex[:6]}"},
+            "event": {
+                "sender": {"sender_type": "user", "sender_id": {"open_id": "ou_af_1"}},
+                "message": {
+                    "message_id": "om_af_file_1",
+                    "chat_id": "oc_agent_first_dm",
+                    "chat_type": "p2p",
+                    "message_type": "file",
+                    "content": json.dumps(
+                        {"file_key": "fk_af_01", "file_name": SAMPLE_RESUMES[0]["filename"]}
+                    ),
+                },
+            },
+        },
+        mode="live",
+    )
+    assert r_file["ok"] is True
+    assert r_file["engine"].startswith("llm_react:")
+    assert any(t["tool"] == "analyze_resume_text" and t["ok"] for t in r_file["tools_used"])
+    after_cands = client.get("/api/candidates").json()["items"]
+    new_cands = [c for c in after_cands if c["id"] not in before_cands]
+    assert len(new_cands) == 1
+    assert new_cands[0]["source_filename"] == SAMPLE_RESUMES[0]["filename"]
+
+    # 3. Natural language request to send AI first-round interview link invokes `create_ai_interview_invite`
+    r_inv = ws_mod.dispatch_feishu_im_message_payload(
+        {
+            "header": {"event_id": f"evt_af_inv_{uuid4().hex[:6]}"},
+            "event": {
+                "sender": {"sender_type": "user", "sender_id": {"open_id": "ou_af_1"}},
+                "message": {
+                    "message_id": "om_af_inv_1",
+                    "chat_id": "oc_agent_first_dm",
+                    "chat_type": "p2p",
+                    "message_type": "text",
+                    "content": json.dumps({"text": "帮他发起一个 AI 初面链接"}),
+                },
+            },
+        },
+        mode="live",
+    )
+    assert r_inv["ok"] is True
+    assert any(t["tool"] == "create_ai_interview_invite" and t["ok"] for t in r_inv["tools_used"])
+
+
+

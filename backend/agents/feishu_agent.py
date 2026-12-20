@@ -21,6 +21,7 @@ import threading
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 
 from sqlalchemy.orm import Session
@@ -94,6 +95,59 @@ _MEMORY_LOCK = threading.Lock()
 _CHAT_MEMORY: dict[str, dict[str, Any]] = {}
 _MEMORY_TTL_SECONDS = 4 * 3600
 _MAX_HISTORY_MESSAGES = 12
+
+# ============================================================
+# 1b. Inbound Attachment & Long-Text Store (Lossless Tool Handoff)
+# ============================================================
+
+_ATTACHMENT_LOCK = threading.Lock()
+_ATTACHMENT_STORE: dict[str, dict[str, Any]] = {}
+_ATTACHMENT_TTL_SECONDS = 2 * 3600
+_MAX_ATTACHMENTS = 100
+
+
+def stage_inbound_attachment(
+    filename: str,
+    raw_text: str,
+    raw_bytes: bytes = b"",
+    *,
+    kind: str = "file",
+) -> str:
+    """Stash full inbound file bytes + extracted text (or long pasted text) so the LLM Agent
+    can pass a short `attachment_id` to tools without re-emitting thousands of tokens."""
+    att_id = f"att_{uuid.uuid4().hex[:10]}"
+    now_ts = time.time()
+    with _ATTACHMENT_LOCK:
+        # Evict expired entries and cap memory footprint
+        expired = [k for k, v in _ATTACHMENT_STORE.items() if now_ts - float(v.get("created_at", 0)) > _ATTACHMENT_TTL_SECONDS]
+        for k in expired:
+            _ATTACHMENT_STORE.pop(k, None)
+        while len(_ATTACHMENT_STORE) >= _MAX_ATTACHMENTS:
+            oldest_k = min(_ATTACHMENT_STORE.keys(), key=lambda k: float(_ATTACHMENT_STORE[k].get("created_at", 0)))
+            _ATTACHMENT_STORE.pop(oldest_k, None)
+        _ATTACHMENT_STORE[att_id] = {
+            "attachment_id": att_id,
+            "filename": (filename or "uploaded_document.txt").strip(),
+            "raw_text": raw_text or "",
+            "raw_bytes": raw_bytes or b"",
+            "kind": kind,
+            "created_at": now_ts,
+        }
+    return att_id
+
+
+def get_inbound_attachment(attachment_id: str) -> dict[str, Any] | None:
+    key = (attachment_id or "").strip()
+    if not key:
+        return None
+    with _ATTACHMENT_LOCK:
+        item = _ATTACHMENT_STORE.get(key)
+        if not item:
+            return None
+        if time.time() - float(item.get("created_at", 0)) > _ATTACHMENT_TTL_SECONDS:
+            _ATTACHMENT_STORE.pop(key, None)
+            return None
+        return item
 
 _STATUS_ALIAS_MAP: dict[str, str] = {
     "screened": "screened",
@@ -388,15 +442,15 @@ AGENT_TOOL_SPECS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "analyze_resume_text",
-            "description": "当用户在聊天中直接粘贴了一段简历正文时，对照指定或当前默认 JD 执行完整 LangGraph 结构化解析、0-10 证据打分与 12 道定制出题，入库并自动同步多维表格，可选推送审批卡片。",
+            "description": "当用户发送了候选人简历（上传 PDF/Word/TXT 文件或粘贴简历正文）时调用：对照指定或活跃 JD 执行完整 LangGraph 结构化解析、0-10 原文证据打分与 12 道定制出题，入库并自动同步多维表格、上传简历原件链接并推送审批卡片；若未指定岗位且存在多个招聘中岗位，则自动预匹配并弹出选岗反问卡片。优先传 attachment_id 避免重复抄写正文。",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "resume_text": {"type": "string", "description": "用户提供的完整简历文本"},
-                    "jd_keyword": {"type": "string", "description": "目标岗位关键词（可选，默认使用当前活跃 JD）"},
+                    "attachment_id": {"type": "string", "description": "推荐：本轮消息附带的原文/文件附件 ID（如 att_xxxx），直接无损读取全文与 PDF/Word 原件"},
+                    "resume_text": {"type": "string", "description": "可选：若无 attachment_id 时传入完整简历正文"},
+                    "jd_keyword": {"type": "string", "description": "目标岗位关键词（可选，默认使用当前活跃 JD 或触发多岗反问）"},
                     "push_card": {"type": "boolean", "description": "是否同时向当前会话推送 Card JSON 2.0 审批卡片，默认 true"},
                 },
-                "required": ["resume_text"],
             },
         },
     },
@@ -596,17 +650,17 @@ AGENT_TOOL_SPECS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "create_job_description",
-            "description": "当用户发来一段岗位 JD 要求或要求建立新岗位时调用：自动结构化解析岗位名称、部门、必备技能与加分项，存入岗位库并推送建岗卡片。注意：建岗后不要自动去人才库捞人，除非用户明确提出捞人需求。",
+            "description": "当用户发来一段岗位 JD 文本或上传了岗位 JD 文件、要求建立新岗位时调用：自动结构化解析岗位名称、部门、必备技能与加分项，存入岗位库并推送建岗卡片。优先传 attachment_id 无损读取全文。注意：建岗后不要自动去人才库捞人，除非用户明确提出捞人需求。",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "raw_text": {"type": "string", "description": "完整的岗位 JD 描述文本（职责、任职要求、加分项等）"},
+                    "attachment_id": {"type": "string", "description": "推荐：本轮消息附带的原文/文件附件 ID（如 att_xxxx），直接无损读取完整 JD 正文，无需抄写全文"},
+                    "raw_text": {"type": "string", "description": "可选：若无 attachment_id 时传入完整的岗位 JD 描述文本"},
                     "title": {"type": "string", "description": "可选：明确指定的岗位名称"},
                     "department": {"type": "string", "description": "可选：所属部门名称"},
                     "headcount": {"type": "integer", "description": "计划招聘人数（默认 1）"},
                     "set_as_active": {"type": "boolean", "description": "是否将该新岗位设为当前默认筛岗 JD，默认 false（不锁定时发简历会自动匹配活跃多岗并反问确认）"},
                 },
-                "required": ["raw_text"],
             },
         },
     },
@@ -671,12 +725,13 @@ AGENT_TOOL_SPECS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "match_resume_to_jds",
-            "description": "快速评估一份简历（或已有候选人）与系统内全部在招岗位的匹配度，按 0-10 分和百分比排序返回 Top 4 最匹配岗位选项。",
+            "description": "快速评估一份简历（上传文件/粘贴文本/已有候选人）与系统内全部在招岗位的匹配度，按 0-10 分和百分比排序返回 Top 4 最匹配岗位选项。",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "resume_text": {"type": "string", "description": "待评估的简历正文（与 candidate_name 二选一）"},
-                    "candidate_name": {"type": "string", "description": "已有候选人姓名（与 resume_text 二选一）"},
+                    "attachment_id": {"type": "string", "description": "推荐：本轮消息附带的简历附件 ID（如 att_xxxx）"},
+                    "resume_text": {"type": "string", "description": "待评估的简历正文（与 attachment_id / candidate_name 任选其一）"},
+                    "candidate_name": {"type": "string", "description": "已有候选人姓名（与 attachment_id / resume_text 任选其一）"},
                     "top_k": {"type": "integer", "description": "返回前几个最匹配岗位，默认 4"},
                 },
             },
@@ -849,6 +904,27 @@ AGENT_TOOL_SPECS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "create_ai_interview_invite",
+            "description": "为指定候选人生成专属独立 AI 初面邀请链接（候选人免登录打开浏览器即可语音/文字完成 11 轮五段式 AI 初面，结束后自动生成 5 维初面评估报告推送回飞书并同步多维表格），同时推送 AI 初面邀请卡片与可直接复制的邀请话术。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "候选人姓名（留空则尝试使用上文候选人）"},
+                    "candidate_id": {"type": "string", "description": "候选人 ID（可选）"},
+                    "persona_id": {
+                        "type": "string",
+                        "enum": ["warm_hr", "strict_cto", "fusion_lead", "pragmatic_pm"],
+                        "description": "AI 面试官风格，默认 warm_hr（林婉·亲和型HRBP初面官）",
+                    },
+                    "max_turns": {"type": "integer", "description": "总面试轮数，默认 11（标准五段式初面）"},
+                    "force_new": {"type": "boolean", "description": "是否强制重新生成新链接（默认 false，已有进行中邀请时直接复用）"},
+                },
+            },
+        },
+    },
 ]
 
 
@@ -865,9 +941,26 @@ def _execute_tool(
     chat_id: str,
     operator_open_id: str,
     mode: str,
+    current_attachment_id: str = "",
 ) -> dict[str, Any]:
     bucket = _get_memory_bucket(chat_key)
     fallback_cid = str(bucket.get("last_candidate_id") or "")
+
+    def _resolve_payload_text(text_key: str, default_filename: str) -> tuple[str, str, bytes]:
+        explicit_att = str(args.get("attachment_id") or "").strip()
+        provided_text = str(args.get(text_key) or "").strip()
+        att_obj = get_inbound_attachment(explicit_att) if explicit_att else None
+        if att_obj is None and current_attachment_id and (not provided_text or len(provided_text) < 40):
+            att_obj = get_inbound_attachment(current_attachment_id)
+        if att_obj is not None:
+            att_text = str(att_obj.get("raw_text") or "").strip()
+            if len(att_text) >= len(provided_text):
+                return (
+                    att_text,
+                    str(att_obj.get("filename") or default_filename),
+                    bytes(att_obj.get("raw_bytes") or b""),
+                )
+        return provided_text, default_filename, b""
 
     if tool_name == "get_recruiting_overview":
         cands = db.query(Candidate).order_by(Candidate.overall_score.desc()).all()
@@ -1115,22 +1208,24 @@ def _execute_tool(
         }
 
     if tool_name == "analyze_resume_text":
-        raw_text = str(args.get("resume_text") or "").strip()
+        raw_text, source_filename, raw_bytes = _resolve_payload_text("resume_text", "飞书私聊粘贴简历.txt")
         if len(raw_text) < 20:
             return {"ok": False, "error": "文本过短（少于 20 字），请提供更完整的内容或直接上传 PDF/DOCX 文件。"}
 
-        # Auto-guard: if the user actually pasted a Job Description, route cleanly to JD creation!
-        cls = classify_uploaded_document("", raw_text)
-        if cls["doc_type"] == "jd":
-            return _execute_tool(
-                db,
-                "create_job_description",
-                {"raw_text": raw_text, "set_as_active": False},
-                chat_key=chat_key,
-                chat_id=chat_id,
-                operator_open_id=operator_open_id,
-                mode=mode,
-            )
+        # Offline fallback safety guard only (when LLM is online, trust the Agent's own tool choice!)
+        if not settings.is_llm_configured:
+            cls = classify_uploaded_document(source_filename, raw_text)
+            if cls["doc_type"] == "jd":
+                return _execute_tool(
+                    db,
+                    "create_job_description",
+                    {"raw_text": raw_text, "set_as_active": False},
+                    chat_key=chat_key,
+                    chat_id=chat_id,
+                    operator_open_id=operator_open_id,
+                    mode=mode,
+                    current_attachment_id=current_attachment_id,
+                )
 
         jd_kw = str(args.get("jd_keyword") or "").strip()
         all_jds = db.query(JobDescription).order_by(JobDescription.created_at.desc()).all()
@@ -1145,7 +1240,7 @@ def _execute_tool(
             }
 
         # Smart multi-JD disambiguation: if no JD was specified AND no active JD is locked AND >= 2 ACTIVE JDs exist,
-        # pre-match active JDs only, stage pending resume, push interactive JD selection Card 2.0, and ask HR!
+        # pre-match active JDs only, stage pending resume (preserving raw PDF/DOCX bytes!), push interactive JD selection Card 2.0, and ask HR!
         locked_active = (
             settings.feishu_active_jd_id.strip()
             and any(j.id == settings.feishu_active_jd_id.strip() for j in active_jds)
@@ -1155,8 +1250,9 @@ def _execute_tool(
 
             return stage_pending_resume_for_jd_selection(
                 db,
-                filename="飞书私聊粘贴简历.txt",
+                filename=source_filename,
                 raw_text=raw_text,
+                raw_bytes=raw_bytes,
                 chat_id=chat_id,
                 operator=operator_open_id or "飞书用户",
                 mode=mode,
@@ -1167,12 +1263,22 @@ def _execute_tool(
             return {"ok": False, "error": "当前系统暂无匹配岗位 JD，请先创建岗位后再分析简历。"}
 
         cid = f"cand_{uuid.uuid4().hex[:10]}"
+        if raw_bytes:
+            try:
+                base = Path(source_filename or "resume.pdf").name
+                cleaned_fn = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', "_", base).strip()[:160] or "resume.pdf"
+                up_dir = Path(settings.upload_dir)
+                up_dir.mkdir(parents=True, exist_ok=True)
+                (up_dir / f"{cid}__{cleaned_fn}").write_bytes(raw_bytes)
+            except Exception:
+                pass
+
         parsed_jd = json.loads(jd.parsed_json or "{}")
         cal_mem, custom_weights, flywheel_meta = build_calibration_memory_xml(db, jd.id)
         result = run_screening_pipeline(
             candidate_id=cid,
             jd_id=jd.id,
-            filename="飞书私聊粘贴简历.txt",
+            filename=source_filename,
             raw_jd_text=jd.raw_text,
             parsed_jd=parsed_jd,
             raw_resume_text=raw_text,
@@ -1187,13 +1293,13 @@ def _execute_tool(
         cand = Candidate(
             id=cid,
             jd_id=jd.id,
-            name=parsed_res.get("name") or "飞书粘贴候选人",
+            name=parsed_res.get("name") or "飞书候选人",
             email=parsed_res.get("email", ""),
             phone=parsed_res.get("phone", ""),
             location=parsed_res.get("location", ""),
             years_experience=float(parsed_res.get("years_experience", 0.0)),
             education_level=parsed_res.get("education_level", ""),
-            source_filename="飞书私聊粘贴简历.txt",
+            source_filename=source_filename,
             raw_text=raw_text,
             parsed_json=json.dumps(parsed_res, ensure_ascii=False),
             evaluation_json=json.dumps(evaluation, ensure_ascii=False),
@@ -1208,6 +1314,18 @@ def _execute_tool(
         db.add(cand)
         db.commit()
         db.refresh(cand)
+        try:
+            talent_index.upsert_candidate(
+                candidate_id=cand.id,
+                jd_id=jd.id,
+                name=cand.name,
+                summary=parsed_res.get("summary", ""),
+                skills=parsed_res.get("skills", []),
+                raw_text=raw_text,
+                overall_score=cand.overall_score,
+            )
+        except Exception:
+            pass
         remember_chat_context(chat_key, candidate_id=cand.id, candidate_name=cand.name, jd_id=jd.id)
 
         bt_synced = False
@@ -1677,7 +1795,7 @@ def _execute_tool(
         )
 
     if tool_name == "create_job_description":
-        raw_jd = str(args.get("raw_text") or "").strip()
+        raw_jd, source_fn, _ = _resolve_payload_text("raw_text", "飞书对话识别建岗")
         if len(raw_jd) < 20:
             return {"ok": False, "error": "岗位 JD 内容过短（少于 20 字），请提供岗位职责或任职要求。"}
         title_hint = str(args.get("title") or "").strip() or None
@@ -1691,7 +1809,7 @@ def _execute_tool(
             headcount=headcount,
             raw_text=raw_jd,
             parsed_json=json.dumps(parsed.model_dump(), ensure_ascii=False),
-            source_filename="飞书对话识别建岗",
+            source_filename=source_fn,
         )
         db.add(jd)
         db.commit()
@@ -1802,9 +1920,8 @@ def _execute_tool(
         }
 
     if tool_name == "match_resume_to_jds":
-        res_text = str(args.get("resume_text") or "").strip()
+        res_text, filename, _ = _resolve_payload_text("resume_text", "简历匹配评估.txt")
         cand_name = str(args.get("candidate_name") or "").strip()
-        filename = "简历匹配评估.txt"
         if not res_text and (cand_name or fallback_cid):
             cand, err = _resolve_candidate(db, name=cand_name, fallback_candidate_id=fallback_cid)
             if err or not cand:
@@ -2146,6 +2263,34 @@ def _execute_tool(
             "outreach_type": outreach_type,
             "draft_text": draft,
         }
+
+    if tool_name == "create_ai_interview_invite":
+        from backend.services.interview_invite import create_candidate_ai_invite
+
+        cand, err = _resolve_candidate(
+            db,
+            candidate_id=str(args.get("candidate_id") or ""),
+            name=str(args.get("name") or ""),
+            fallback_candidate_id=fallback_cid,
+        )
+        if err or not cand:
+            return err or {"ok": False, "error": "请指明要发起 AI 初面的候选人姓名或 ID。"}
+        persona_id = str(args.get("persona_id") or "warm_hr").strip() or "warm_hr"
+        max_turns = max(5, min(15, int(args.get("max_turns") or 11)))
+        force_new = bool(args.get("force_new", False))
+        inv = create_candidate_ai_invite(
+            db,
+            candidate_id=cand.id,
+            persona_id=persona_id,
+            max_turns=max_turns,
+            force_new=force_new,
+            notify_feishu_chat=(mode == "live"),
+            chat_id=chat_id,
+        )
+        if not inv.get("ok"):
+            return inv
+        remember_chat_context(chat_key, candidate_id=cand.id, candidate_name=cand.name, jd_id=cand.jd_id)
+        return inv
 
     return {"ok": False, "error": f"未知工具：{tool_name}"}
 
@@ -2661,24 +2806,23 @@ def _build_agent_system_prompt(db: Session, chat_key: str, operator_open_id: str
         mem_block = "\n\n【团队长期持久化记忆（须持续遵守）】\n" + "\n".join(mem_lines)
 
     return (
-        "你是 **HirePilot AI 飞书自进化智能招聘 Agent**，正在飞书私聊/群聊中直接为 HR 与面试官服务。\n"
-        "你可以调用工具完成：自动识别岗位 JD 建岗、管理岗位活跃生命周期（招聘中/暂停/招满关闭）、"
-        "未定岗简历多活跃岗预匹配反问、完整简历解析打分、人才库时间淘汰巡检与重新激活（及按需跨岗捞人）、"
-        "生成 3 类飞书云文档报告（题本/综合录用评审单/招聘汇总报告）、实时原地维护 20 列飞书多维表格、"
-        "飞书日历忙闲查询/约面/改期/取消、沉淀与检索长期组织记忆、驱动数据飞轮（校准/好题点赞踩/五维权重重算）、"
-        "候选人横向对比与起草面试邀约/拒信话术。\n\n"
+        "你是 **HirePilot AI 飞书自主招聘 Agent**，正在飞书私聊/群聊中直接为 HR 与面试官服务。\n"
+        "一切请求均由你自主理解语义与意图，并按需调用你的 31 个工具完成闭环：识别与建立岗位 JD、管理岗位活跃生命周期、"
+        "分析候选人简历与多活跃岗反问选岗、发起独立候选人 AI 初面链接（完成后自动回推报告）、"
+        "人才库时间淘汰巡检/重新激活/按需跨岗捞人、生成 3 类飞书云文档报告（题本/综合录用评审单/招聘汇总报告）、"
+        "实时原地维护飞书多维表格、飞书日历忙闲查询/预约飞书视频会议/改期/取消、沉淀与检索长期组织记忆、"
+        "驱动数据飞轮（校准/好题点赞踩/五维权重重算）、候选人横向对比与起草邀约/拒信话术。\n\n"
         "【当前实时上下文】\n"
         + "\n".join(ctx_lines)
         + mem_block
         + "\n\n【严格工作原则】\n"
-        "1. **绝不编造数据**：任何候选人分数、状态、活跃度天数、云文档链接、视频会议链接、空闲时段、飞轮数据都必须通过调用工具获取真实结果。\n"
-        "2. **干净建岗 & 按需捞人**：用户直接粘贴或发来岗位 JD 文本（含岗位职责/你将负责/任职要求/我们希望你具备/薪资待遇等）时，立即调用 `create_job_description` 建岗并将用户原文完整传入 `raw_text`（绝不要反问要不要建岗或只做口头复述），且**绝不要**主动顺带调用 `recommend_candidates_for_jd` 捞人；仅当用户明确提出「从人才库捞人」时才按需调用（且只推荐活跃有效期内的人才）。\n"
-        "3. **岗位与人才库活跃生命周期管理**：仅「招聘中」的活跃岗位参与简历多岗反问与飞书多维表格实时维护（关闭/暂停岗位会自动把该岗位行从飞书多维表格撤下、重开自动恢复）；当某位候选人状态更新为 `offer` 且工具返回 `jd_fill_status.headcount_reached=true` 时，主动提示 HR 岗位已招满并询问是否调用 `update_job_status` 关闭结束招聘；用户查询人才库过期/巡检/清理/激活时调用 `manage_talent_lifecycle`。\n"
-        "4. **准确理解「人才库」语义**：当用户问「现在人才库有哪些人 / 看看人才库」时，指的是系统全库所有活跃候选人（所有未淘汰、未超期失效的简历），调用 `search_candidates` 时请**不要**传 `pipeline_status='talent_pool'`（仅当用户明确问「储备池/待定池/已放入人才库状态」时才按 `talent_pool` 过滤），避免误报 0 人。\n"
-        "5. **未定岗简历智能反问**：用户发来简历且未指明岗位、未锁定默认岗位时，调用 `analyze_resume_text` 或 `match_resume_to_jds` 列出最匹配的活跃岗位及匹配度反问用户；用户回复“选第1个/用XX岗”时立即调用 `confirm_pending_resume_jd` 完成深度评估。\n"
-        "6. **主动沉淀长期记忆与驱动飞轮**：用户表达长期用人偏好或约面习惯时调用 `save_org_memory` 持久化保存；修改 HR 校准分/点赞踩题目/调整岗位权重后，告知用户数据飞轮已同步更新。\n"
-        "7. **多步自主编排与精确约面**：一句话包含多个动作时依次调用所有工具；依据「当前北京时间」将相对时间准确换算为 `YYYY-MM-DD HH:MM`；若用户未定具体时间先查 `check_calendar_freebusy`。\n"
-        "8. **回复风格**：简洁清晰、面向飞书聊天阅读，关键链接完整贴出，统一使用 0–10 分制。"
+        "1. **自主工具编排 & 绝不编造数据**：不要只口头空谈，优先调用最合适的工具完成操作；任何候选人分数、状态、云文档链接、AI 初面链接、飞书会议链接、空闲时段都必须来自工具真实返回。\n"
+        "2. **无损附件槽优先（`attachment_id`）**：当用户上传了文件或粘贴了长段 JD / 简历、消息里带有 `attachment_id=att_xxxx` 时，**直接把 `attachment_id` 传给 `create_job_description` / `analyze_resume_text` / `match_resume_to_jds`**，不需要在工具参数里重抄整段长文（更快且 100% 保留原文与 PDF 原件）。\n"
+        "3. **干净建岗 & 按需捞人**：判断用户发来的是岗位描述/JD（无论是贴文字、富文本还是上传 JD 文件）时，直接调用 `create_job_description` 建岗（绝不反问要不要建岗），且**绝不要**主动顺带调用 `recommend_candidates_for_jd` 捞人；仅当用户明确要求捞人时才按需调用。\n"
+        "4. **简历评估与多岗反问**：判断用户发来的是候选人简历时，调用 `analyze_resume_text`（若用户明确只要先看各岗匹配度则调 `match_resume_to_jds`）；系统在未锁岗且多岗在招时会自动弹选岗反问卡片；用户回复“选第1个/用XX岗”时调用 `confirm_pending_resume_jd`。\n"
+        "5. **AI 初面与飞书复试闭环**：用户要给候选人发 AI 初面/AI 面试链接时调用 `create_ai_interview_invite`；要约真人飞书视频会议时先查 `check_calendar_freebusy` 或直接调 `schedule_interview`。\n"
+        "6. **岗位与人才库活跃语义**：问「现在人才库有哪些人 / 看看人才库」时，指全库活跃候选人，调 `search_candidates` 不要传 `pipeline_status='talent_pool'`（仅当明确问“储备池/待定池”时才过滤）；某人状态更新为 `offer` 且岗位招满时主动提示是否关闭岗位。\n"
+        "7. **自然对话与简洁回复**：用户打招呼（如“你好”）或闲聊时像一位专业干练的招聘搭档自然回应，不要背诵冗长命令表；回复简洁清晰、关键链接完整贴出、统一 0–10 分制。"
     )
 
 
@@ -2690,14 +2834,31 @@ def run_feishu_copilot_agent(
     chat_id: str = "",
     mode: str = "simulated",
     event_id: str = "",
+    attachment_id: str = "",
 ) -> dict[str, Any]:
-    """Run the natural-language Feishu Hiring Copilot Agent with native LLM Tool Calling + fallback."""
+    """Run the natural-language Feishu Hiring Copilot Agent with native LLM Tool Calling + offline fallback."""
     clean_text = re.sub(r"<at\b[^>]*>.*?</at>", " ", text or "", flags=re.IGNORECASE)
     clean_text = re.sub(r"@_user_\d+", " ", clean_text).replace("@HirePilot", " ").replace("@招聘助手", " ")
     # Preserve newlines so multi-line pasted JDs & resumes parse titles/sections cleanly!
     clean_text = "\n".join(re.sub(r"[ \t]+", " ", ln).strip() for ln in clean_text.splitlines()).strip()
     if not clean_text:
         clean_text = "你好"
+
+    # Auto-stage long pasted messages into the lossless attachment store so the LLM can pass `attachment_id`
+    # instead of re-emitting 2,000+ chars of JD or resume text into tool-call JSON!
+    effective_att_id = (attachment_id or "").strip()
+    auto_staged_pasted = False
+    if not effective_att_id and len(clean_text) >= 120:
+        effective_att_id = stage_inbound_attachment("飞书粘贴文本.txt", clean_text, b"", kind="pasted_text")
+        auto_staged_pasted = True
+
+    llm_user_content = clean_text
+    if auto_staged_pasted and effective_att_id:
+        llm_user_content = (
+            f"{clean_text}\n\n"
+            f"[系统附件槽提示：以上完整文本已无损暂存，attachment_id={effective_att_id}。"
+            f"若判断为岗位 JD 或简历，调用工具时直接传 attachment_id=\"{effective_att_id}\" 即可，无需抄写全文。]"
+        )
 
     chat_key = (chat_id or f"op:{operator}").strip()
     operator_open_id = operator.strip() if (operator or "").strip().startswith("ou_") else ""
@@ -2715,7 +2876,7 @@ def run_feishu_copilot_agent(
                 history_msgs = list(bucket.get("messages") or [])[-8:]
             messages: list[dict[str, Any]] = [{"role": "system", "content": sys_prompt}]
             messages.extend(history_msgs)
-            messages.append({"role": "user", "content": clean_text})
+            messages.append({"role": "user", "content": llm_user_content})
 
             for _step in range(6):
                 resp = client.chat.completions.create(
@@ -2773,6 +2934,7 @@ def run_feishu_copilot_agent(
                         chat_id=chat_id,
                         operator_open_id=operator_open_id,
                         mode=mode,
+                        current_attachment_id=effective_att_id,
                     )
                     tools_trace.append({"tool": t_name, "args": t_args, "ok": bool(t_result.get("ok", True))})
                     messages.append(
