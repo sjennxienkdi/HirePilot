@@ -1388,7 +1388,7 @@ export function FeishuHubView({ jds = [], onRefreshGlobal, onToast }: Props) {
             <div>
               <div className="flex flex-wrap items-center gap-2">
                 <h3 className="text-sm font-bold text-slate-900">
-                  飞书多维表格（Bitable）实时状态维护中枢（20 列 ATS 标准 Schema · 含活跃状态）
+                  飞书多维表格（Bitable）实时状态维护中枢（21 列 ATS 标准 Schema · 含活跃状态与简历附件）
                 </h3>
                 {statusData?.bitable_live && statusData?.auto_sync_bitable && (
                   <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 ring-1 ring-emerald-200">
@@ -1429,7 +1429,7 @@ export function FeishuHubView({ jds = [], onRefreshGlobal, onToast }: Props) {
               className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-200 bg-white px-3 py-2 text-xs font-semibold text-emerald-800 hover:bg-emerald-50 disabled:opacity-50"
             >
               {bootstrappingBitable ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Database className="h-3.5 w-3.5" />}
-              {statusData?.bitable_live ? '校验/升级 20 列字段' : '一键新建飞书多维表格'}
+              {statusData?.bitable_live ? '校验/升级 21 列字段' : '一键新建飞书多维表格'}
             </button>
             <button
               onClick={handleSyncAllBitable}

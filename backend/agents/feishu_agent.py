@@ -481,7 +481,7 @@ AGENT_TOOL_SPECS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "sync_and_clean_bitable",
-            "description": "执行飞书多维表格全量原地校准同步：仅保留当前开放（招聘中）岗位的候选人（自动撤下已关闭/暂停岗位的行）、补齐 20 列 ATS 标准字段（含活跃状态）、清理空白行/重复行与空默认列（单选/日期/附件）。",
+            "description": "执行飞书多维表格全量原地校准同步：仅保留当前开放（招聘中）岗位的候选人（自动撤下已关闭/暂停岗位的行）、补齐 21 列 ATS 标准字段（含活跃状态与末列「简历附件」直链预览）、清理空白行/重复行与空默认列。",
             "parameters": {"type": "object", "properties": {}},
         },
     },

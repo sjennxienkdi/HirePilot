@@ -2206,9 +2206,12 @@ def test_feishu_natural_language_agent_reports_bitable_calendar_and_react_loop(
                 return _FakeResp({"code": 0, "data": {"has_more": False, "items": list(bitable_store.values())}})
             return _FakeResp({"code": 0, "data": {}})
 
-        def post(self, url: str, headers=None, json=None, params=None):
+        def post(self, url: str, headers=None, json=None, params=None, data=None, files=None):
             if "tenant_access_token" in url:
                 return _FakeResp({"code": 0, "tenant_access_token": "t-agent-live", "expire": 7200})
+            if url.endswith("/drive/v1/medias/upload_all"):
+                assert (data or {}).get("parent_type") == "bitable_file"
+                return _FakeResp({"code": 0, "data": {"file_token": f"boxcnResume{len(bitable_store) + 1}"}})
             if "/im/v1/messages/" in url and url.endswith("/reply"):
                 im_replies.append({"url": url, "json": json})
                 return _FakeResp({"code": 0, "data": {"message_id": f"om_rep_{len(im_replies)}"}})
@@ -2738,12 +2741,16 @@ def test_jd_lifecycle_close_and_talent_pool_time_expiry_mechanism(client: TestCl
         assert refreshed is not None
         assert refreshed.pipeline_status == "expired"
         assert "自动淘汰" in (refreshed.archived_reason or "")
-        # Verify 20-column Bitable payload carries "活跃状态"
+        # Verify 21-column Bitable payload carries "活跃状态" and ends with ("简历附件", 17)
         other_jd_row = db.query(JobDescription).filter(JobDescription.id == other_jd["id"]).first()
-        bt_fields = feishu_service._build_bitable_fields(db, refreshed, other_jd_row)
-        assert len(feishu_service.STANDARD_BITABLE_FIELDS) == 20
+        bt_fields = feishu_service._build_bitable_fields(
+            db, refreshed, other_jd_row, attachment_file_token="boxcnMockResume01"
+        )
+        assert len(feishu_service.STANDARD_BITABLE_FIELDS) == 21
+        assert feishu_service.STANDARD_BITABLE_FIELDS[-1] == ("简历附件", 17)
         assert bt_fields["当前流程状态"] == "超时失效归档"
         assert "超时失效" in bt_fields["活跃状态"]
+        assert bt_fields["简历附件"] == [{"file_token": "boxcnMockResume01"}]
 
     # Reactivate via REST API -> restores active talent status with fresh 90-day TTL!
     r_react = client.post(

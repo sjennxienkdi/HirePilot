@@ -29,11 +29,13 @@ import base64
 import hashlib
 import hmac
 import json
+import mimetypes
 import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -55,8 +57,8 @@ PIPELINE_STATUS_LABELS = {
     "offer": "建议录用 / 终面通过",
 }
 
-# Standard 20-column live-maintained ATS schema for Feishu Bitable auto-bootstrap & field verification
-# Feishu field types: 1 = Text, 2 = Number
+# Standard 21-column live-maintained ATS schema for Feishu Bitable auto-bootstrap & field verification
+# Feishu field types: 1 = Text, 2 = Number, 17 = Attachment
 STANDARD_BITABLE_FIELDS: list[tuple[str, int]] = [
     ("候选人姓名", 1),
     ("应聘岗位", 1),
@@ -78,6 +80,7 @@ STANDARD_BITABLE_FIELDS: list[tuple[str, int]] = [
     ("HR复核结论", 1),
     ("HR备注", 1),
     ("最近更新时间", 1),
+    ("简历附件", 17),
 ]
 
 _DEFAULT_FEISHU_PLACEHOLDER_FIELDS = {"单选", "日期", "附件", "多行文本"}
@@ -1813,6 +1816,93 @@ def _is_real_bitable_record_id(record_id: str | None) -> bool:
     return bool(clean) and not clean.startswith("sim_")
 
 
+def _resolve_candidate_resume_bytes(candidate: Candidate) -> tuple[str, bytes] | None:
+    """Resolve the candidate's original resume file bytes (PDF/DOCX/TXT) for Feishu Bitable attachment preview."""
+    from backend.services.sample_data import SAMPLE_RESUME_DIR
+
+    max_bytes = 20 * 1024 * 1024  # Feishu drive/v1/medias/upload_all limit (20MB)
+    upload_root = Path(settings.upload_dir)
+    if upload_root.exists():
+        for match in sorted(upload_root.glob(f"{candidate.id}__*")):
+            if match.is_file():
+                try:
+                    raw = match.read_bytes()
+                    if 0 < len(raw) <= max_bytes:
+                        fname = Path(candidate.source_filename or match.name).name
+                        return fname[:200], raw
+                except Exception:
+                    pass
+
+    if candidate.source_filename:
+        safe_name = Path(candidate.source_filename).name
+        try:
+            sample_path = (SAMPLE_RESUME_DIR / safe_name).resolve()
+            sample_path.relative_to(SAMPLE_RESUME_DIR.resolve())
+            if sample_path.is_file():
+                raw = sample_path.read_bytes()
+                if 0 < len(raw) <= max_bytes:
+                    return safe_name[:200], raw
+        except Exception:
+            pass
+
+    if (candidate.raw_text or "").strip():
+        raw = candidate.raw_text.encode("utf-8")
+        if 0 < len(raw) <= max_bytes:
+            clean_name = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', "_", candidate.name or "候选人").strip() or "候选人"
+            return f"{clean_name[:60]}_简历原文.txt", raw
+    return None
+
+
+def _ensure_candidate_bitable_attachment(
+    client: httpx.Client,
+    headers: dict[str, str],
+    app_token: str,
+    candidate: Candidate,
+) -> tuple[str, bool]:
+    """Upload candidate's resume file to Feishu Bitable (`drive/v1/medias/upload_all`) once per Base and cache token.
+
+    Returns `(file_token, uploaded_now)`. Never raises so Bitable record sync cannot be blocked by media upload errors.
+    """
+    prefix = f"{app_token}:"
+    stored = (candidate.feishu_file_token or "").strip()
+    if stored.startswith(prefix) and len(stored) > len(prefix):
+        return stored[len(prefix) :], False
+
+    resolved = _resolve_candidate_resume_bytes(candidate)
+    if not resolved:
+        return "", False
+    file_name, raw_bytes = resolved
+    mime_type, _ = mimetypes.guess_type(file_name)
+    if file_name.lower().endswith(".pdf"):
+        mime_type = "application/pdf"
+    elif file_name.lower().endswith(".docx"):
+        mime_type = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    mime_type = mime_type or "application/octet-stream"
+
+    auth_only_headers = {"Authorization": headers["Authorization"]} if "Authorization" in headers else {}
+    try:
+        r = client.post(
+            "https://open.feishu.cn/open-apis/drive/v1/medias/upload_all",
+            headers=auth_only_headers,
+            data={
+                "file_name": file_name,
+                "parent_type": "bitable_file",
+                "parent_node": app_token,
+                "size": str(len(raw_bytes)),
+            },
+            files={"file": (file_name, raw_bytes, mime_type)},
+        )
+        data = r.json() if r.headers.get("content-type", "").startswith("application/json") else {}
+        if r.status_code < 400 and data.get("code") == 0:
+            ft = str((data.get("data") or {}).get("file_token") or "").strip()
+            if ft:
+                candidate.feishu_file_token = f"{prefix}{ft}"
+                return ft, True
+    except Exception:
+        pass
+    return "", False
+
+
 def _build_bitable_fields(
     db: Session,
     candidate: Candidate,
@@ -1822,8 +1912,9 @@ def _build_bitable_fields(
     interview_coverage_status: str | None = None,
     latest_session: InterviewSession | None = None,
     lookup_session: bool = True,
+    attachment_file_token: str = "",
 ) -> dict[str, Any]:
-    """Build the unified 20-column ATS payload for single & batch in-place Bitable maintenance."""
+    """Build the unified 21-column ATS payload for single & batch in-place Bitable maintenance."""
     from backend.services.lifecycle import compute_candidate_activity
 
     eval_data = json.loads(candidate.evaluation_json or "{}")
@@ -1862,7 +1953,7 @@ def _build_bitable_fields(
     hr_decision_text = (candidate.hr_decision or "").strip() or "待复核"
     hr_note_text = (candidate.hr_note or "").strip() or "—"
 
-    return {
+    row_fields: dict[str, Any] = {
         "候选人姓名": candidate.name,
         "应聘岗位": jd.title if jd else "",
         "工作年限": candidate.years_experience,
@@ -1884,6 +1975,9 @@ def _build_bitable_fields(
         "HR备注": hr_note_text,
         "最近更新时间": _now_cn_str(),
     }
+    if attachment_file_token:
+        row_fields["简历附件"] = [{"file_token": attachment_file_token}]
+    return row_fields
 
 
 def _list_bitable_records(
@@ -2283,6 +2377,11 @@ def sync_candidate_to_bitable(
                     f"{app_token}/tables/{table_id}/records"
                 )
                 with httpx.Client(timeout=25.0, trust_env=False) as client:
+                    ft, _uploaded_now = _ensure_candidate_bitable_attachment(client, headers, app_token, candidate)
+                    if ft:
+                        fields["简历附件"] = [{"file_token": ft}]
+                        payload = {"fields": fields}
+
                     target_rec_id = candidate.feishu_record_id.strip() if _is_real_bitable_record_id(candidate.feishu_record_id) else ""
 
                     # Step A: Try direct in-place PUT if we already hold a real Feishu record_id
@@ -2449,13 +2548,14 @@ def sync_all_candidates_to_bitable(
     ):
         completed_sessions.setdefault(s.candidate_id, s)
 
-    def _build_fields(cand: Candidate) -> dict[str, Any]:
+    def _build_fields(cand: Candidate, attachment_file_token: str = "") -> dict[str, Any]:
         return _build_bitable_fields(
             db,
             cand,
             jds_map.get(cand.jd_id),
             latest_session=completed_sessions.get(cand.id),
             lookup_session=False,
+            attachment_file_token=attachment_file_token,
         )
 
     # Sandbox fallback when Feishu App is not configured
@@ -2518,6 +2618,7 @@ def sync_all_candidates_to_bitable(
     cleaned_blank_count = 0
     deduped_count = 0
     pruned_inactive_count = 0
+    uploaded_attachments_count = 0
     removed_default_fields: list[str] = []
     headers = _feishu_headers()
     base_url = f"https://open.feishu.cn/open-apis/bitable/v1/apps/{app_token}/tables/{table_id}/records"
@@ -2639,12 +2740,24 @@ def sync_all_candidates_to_bitable(
                         client, headers, app_token, table_id, dup_rec_ids
                     )
 
+            # Ensure every active candidate's original resume PDF/DOCX is uploaded once and cached for the attachment column
+            attachment_tokens: dict[str, str] = {}
+            for cand in to_update + to_create:
+                ft, uploaded_now = _ensure_candidate_bitable_attachment(client, headers, app_token, cand)
+                if ft:
+                    attachment_tokens[cand.id] = ft
+                if uploaded_now:
+                    uploaded_attachments_count += 1
+
             # Batch update existing canonical rows in-place (chunks of 100)
             for i in range(0, len(to_update), 100):
                 batch = to_update[i : i + 100]
                 body = {
                     "records": [
-                        {"record_id": c.feishu_record_id, "fields": _build_fields(c)}
+                        {
+                            "record_id": c.feishu_record_id,
+                            "fields": _build_fields(c, attachment_tokens.get(c.id, "")),
+                        }
                         for c in batch
                     ]
                 }
@@ -2657,7 +2770,7 @@ def sync_all_candidates_to_bitable(
             # Batch create ONLY truly new active-JD candidates (chunks of 100)
             for i in range(0, len(to_create), 100):
                 batch = to_create[i : i + 100]
-                body = {"records": [{"fields": _build_fields(c)} for c in batch]}
+                body = {"records": [{"fields": _build_fields(c, attachment_tokens.get(c.id, ""))} for c in batch]}
                 r = client.post(f"{base_url}/batch_create", headers=headers, json=body)
                 data = r.json()
                 if r.status_code >= 400 or data.get("code") != 0:
@@ -2669,6 +2782,8 @@ def sync_all_candidates_to_bitable(
                         created_count += 1
 
         extras: list[str] = []
+        if uploaded_attachments_count:
+            extras.append(f"补传简历附件 {uploaded_attachments_count} 份")
         if pruned_inactive_count:
             extras.append(f"撤下非在招岗位行 {pruned_inactive_count} 条")
         if cleaned_blank_count:
@@ -2691,6 +2806,7 @@ def sync_all_candidates_to_bitable(
                 {
                     "created": created_count,
                     "updated": updated_count,
+                    "uploaded_attachments_count": uploaded_attachments_count,
                     "pruned_inactive_count": pruned_inactive_count,
                     "cleaned_blank_count": cleaned_blank_count,
                     "deduped_count": deduped_count,
@@ -2708,6 +2824,7 @@ def sync_all_candidates_to_bitable(
             "synced_count": created_count + updated_count,
             "created_count": created_count,
             "updated_count": updated_count,
+            "uploaded_attachments_count": uploaded_attachments_count,
             "pruned_inactive_count": pruned_inactive_count,
             "cleaned_blank_count": cleaned_blank_count,
             "deduped_count": deduped_count,
@@ -2715,7 +2832,7 @@ def sync_all_candidates_to_bitable(
             "bitable_url": bitable_url,
             "message": (
                 f"飞书多维表格原地校准完成（仅保留在招岗位）！已更新 {updated_count} 条、补写 {created_count} 条"
-                f"{extra_str}（关闭/暂停岗位自动撤下行，重开自动恢复；在飞书视图点一次「分组 → 应聘岗位」即可永久保持按岗分组）"
+                f"{extra_str}（关闭/暂停岗位自动撤下行，重开自动恢复；最后一列「简历附件」可直接在线预览原简历）"
             ),
         }
     except Exception as exc:
@@ -2830,6 +2947,12 @@ def _upsert_candidates_batch_live(db: Session, candidates: list[Candidate], *, r
             to_update = [c for c in candidates if _is_real_bitable_record_id(c.feishu_record_id)]
             to_create = [c for c in candidates if not _is_real_bitable_record_id(c.feishu_record_id)]
 
+            att_tokens: dict[str, str] = {}
+            for c in to_update + to_create:
+                ft, _ = _ensure_candidate_bitable_attachment(client, headers, app_token, c)
+                if ft:
+                    att_tokens[c.id] = ft
+
             updated_n = 0
             created_n = 0
             if to_update:
@@ -2845,6 +2968,7 @@ def _upsert_candidates_batch_live(db: Session, candidates: list[Candidate], *, r
                                     jds_map.get(c.jd_id),
                                     latest_session=completed_sessions.get(c.id),
                                     lookup_session=False,
+                                    attachment_file_token=att_tokens.get(c.id, ""),
                                 ),
                             }
                             for c in batch
@@ -2874,6 +2998,7 @@ def _upsert_candidates_batch_live(db: Session, candidates: list[Candidate], *, r
                                     jds_map.get(c.jd_id),
                                     latest_session=completed_sessions.get(c.id),
                                     lookup_session=False,
+                                    attachment_file_token=att_tokens.get(c.id, ""),
                                 )
                             }
                             for c in batch

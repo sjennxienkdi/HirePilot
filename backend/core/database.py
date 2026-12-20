@@ -63,6 +63,8 @@ def init_db() -> None:
                 conn.execute(text("ALTER TABLE candidates ADD COLUMN feishu_doc_url VARCHAR(512) DEFAULT ''"))
             if "feishu_doc_token" not in cand_cols:
                 conn.execute(text("ALTER TABLE candidates ADD COLUMN feishu_doc_token VARCHAR(128) DEFAULT ''"))
+            if "feishu_file_token" not in cand_cols:
+                conn.execute(text("ALTER TABLE candidates ADD COLUMN feishu_file_token VARCHAR(256) DEFAULT ''"))
             if "last_contacted_at" not in cand_cols:
                 conn.execute(text("ALTER TABLE candidates ADD COLUMN last_contacted_at DATETIME"))
             if "archived_reason" not in cand_cols:
