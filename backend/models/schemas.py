@@ -195,7 +195,7 @@ class AnswerAnalysis(BaseModel):
     star_completeness: int = Field(..., ge=1, le=10, description="STAR结构或论据完整度")
     detected_gaps: list[str] = Field(default_factory=list, description="回答中含糊、缺乏量化数据或可疑之处")
     key_takeaway: str = Field(..., description="本轮回答核心信号摘要")
-    recommended_action: Literal["follow_up_probe", "pressure_verify", "next_topic", "wrap_up"] = Field(
+    recommended_action: Literal["follow_up_probe", "pressure_verify", "next_topic", "tech_basics", "wrap_up"] = Field(
         ..., description="下一步面试策略路由决策"
     )
     strategy_reason: str = Field(..., description="选择该策略的简短原因")
@@ -205,7 +205,7 @@ class InterviewTurnResponse(BaseModel):
     """Interviewer Agent response alongside structured internal telemetry."""
 
     reply_text: str = Field(..., min_length=5, description="面试官对候选人说的话（自然、符合人设）")
-    strategy_used: Literal["opening", "follow_up_probe", "pressure_verify", "next_topic", "wrap_up"] = Field(...)
+    strategy_used: Literal["opening", "follow_up_probe", "pressure_verify", "next_topic", "tech_basics", "wrap_up"] = Field(...)
     strategy_label: str = Field(..., description="前端展示的策略标签")
     strategy_reason: str = Field(default="", description="本轮提问/追问意图说明")
     topic_covered: str = Field(default="", description="当前考察的主题维度")
@@ -310,7 +310,7 @@ class InterviewStartRequest(BaseModel):
     jd_id: str
     candidate_id: str
     persona_id: Literal["warm_hr", "strict_cto", "sharp_architect", "product_vp", "fusion_lead"] = "warm_hr"
-    max_turns: int = Field(default=6, ge=3, le=12)
+    max_turns: int = Field(default=10, ge=3, le=12)
 
 
 class InterviewMessageRequest(BaseModel):

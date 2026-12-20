@@ -2762,3 +2762,54 @@ def test_jd_lifecycle_close_and_talent_pool_time_expiry_mechanism(client: TestCl
     assert react_cand["pipeline_status"] == "talent_pool"
     assert react_cand["activity_state"] == "active"
     assert react_cand["remaining_days"] >= 89
+
+
+def test_two_phase_10_turn_interview_project_then_foundational_tech(client: TestClient):
+    """Verify the default 10-turn two-phase AI Mock Interviewer (warm_hr default):
+    - Answers 1..4 stay in Phase 1 (Project Experience: 5 Q&A including opening).
+    - Answers 5..9 transition cleanly into Phase 2 (`tech_basics`: 5 foundational tech concept questions like LangGraph/RAG/MCP).
+    - Answer 10 wraps up and produces a complete 5-dimension report.
+    """
+    jds = client.get("/api/jds").json()["items"]
+    cands = client.get("/api/candidates").json()["items"]
+    if not jds or not cands:
+        client.post("/api/demo/load-samples")
+        cands = client.get("/api/candidates").json()["items"]
+    target_cand = cands[0]
+
+    # Start with default persona (warm_hr) and default max_turns (10)
+    r_start = client.post(
+        "/api/interview/sessions",
+        json={"jd_id": target_cand["jd_id"], "candidate_id": target_cand["id"]},
+    )
+    assert r_start.status_code == 200
+    sess = r_start.json()["session"]
+    assert sess["persona_id"] == "warm_hr"
+    assert sess["max_turns"] == 10
+    sid = sess["id"]
+
+    strategies: list[str] = []
+    tech_topics: list[str] = []
+    for turn in range(1, 11):
+        msg = (
+            f"第{turn}轮回答：我在项目中主要负责核心架构设计与 LangGraph 状态机编排，结合 RAG 与 FastAPI 落地，"
+            f"把关键校验和工具调用解耦，团队协作推进非常顺畅。"
+        )
+        r_msg = client.post(f"/api/interview/sessions/{sid}/message", json={"message": msg})
+        assert r_msg.status_code == 200
+        last_ai = r_msg.json()["session"]["transcript"][-1]
+        strategies.append(last_ai["strategy_used"])
+        if last_ai["strategy_used"] == "tech_basics":
+            tech_topics.append(last_ai["topic_covered"])
+
+    # Turns 1..4 replies stay in Phase 1 (project experience, never tech_basics or wrap_up)
+    assert all(st in {"follow_up_probe", "pressure_verify", "next_topic"} for st in strategies[:4])
+    # Turns 5..9 replies are ALL Phase 2 (`tech_basics` — 5 foundational tech questions!)
+    assert strategies[4:9] == ["tech_basics"] * 5
+    # All 5 foundational tech topics are distinct!
+    assert len(set(tech_topics)) == 5
+    # Turn 10 reply wraps up and completes the session
+    assert strategies[9] == "wrap_up"
+    final_sess = r_msg.json()["session"]
+    assert final_sess["status"] == "completed"
+    assert final_sess["report"] is not None

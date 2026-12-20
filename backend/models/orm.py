@@ -94,7 +94,7 @@ class InterviewSession(Base):
     persona_name: Mapped[str] = mapped_column(String(120), default="严肃技术总监")
     status: Mapped[str] = mapped_column(String(32), default="active")  # active | completed
     current_turn: Mapped[int] = mapped_column(Integer, default=0)
-    max_turns: Mapped[int] = mapped_column(Integer, default=8)
+    max_turns: Mapped[int] = mapped_column(Integer, default=10)
 
     transcript_json: Mapped[str] = mapped_column(Text, default="[]")
     state_json: Mapped[str] = mapped_column(Text, default="{}")

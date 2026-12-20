@@ -1607,7 +1607,7 @@ async def quick_upload_and_start_interview(
     jd_file: UploadFile | None = File(None),
     resume_file: UploadFile = File(...),
     persona_id: str = Form("warm_hr"),
-    max_turns: int = Form(6),
+    max_turns: int = Form(10),
     db: Session = Depends(get_db),
 ):
     """Scenario 2 standalone entrypoint: upload 1 JD + 1 Resume directly and start interviewing."""

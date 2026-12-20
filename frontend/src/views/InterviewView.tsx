@@ -52,7 +52,7 @@ export function InterviewView({
     preselectedCandidate?.id || candidates[0]?.id || '',
   );
   const [selectedPersonaId, setSelectedPersonaId] = useState<string>('warm_hr');
-  const [maxTurns, setMaxTurns] = useState(6);
+  const [maxTurns, setMaxTurns] = useState(10);
 
   // Standalone Scenario 2 upload fields
   const [quickJdText, setQuickJdText] = useState('');
@@ -589,11 +589,15 @@ export function InterviewView({
                 <div className="flex items-center gap-4">
                   <label className="text-xs font-semibold text-slate-700">
                     规划对话轮次：<span className="text-brand-600">{maxTurns} 轮</span>
+                    <span className="ml-1.5 font-normal text-slate-500">
+                      （前 {maxTurns <= 5 ? maxTurns - 1 : Math.floor(maxTurns / 2)} 轮项目经历 + 后{' '}
+                      {Math.max(1, maxTurns - (maxTurns <= 5 ? maxTurns - 1 : Math.floor(maxTurns / 2)))} 轮基础技术题）
+                    </span>
                   </label>
                   <input
                     type="range"
                     min={4}
-                    max={10}
+                    max={12}
                     value={maxTurns}
                     onChange={(e) => setMaxTurns(Number(e.target.value))}
                     className="w-32 accent-brand-500"

@@ -994,10 +994,11 @@ def demo_critique_questions(
 # ============================================================
 
 STRATEGY_LABELS = {
-    "opening": "🎯 自然开场 · 了解全局",
-    "follow_up_probe": "🔍 顺势追问 · 了解思路与取舍",
-    "pressure_verify": "⚡ 场景探讨 · 边界与权衡",
-    "next_topic": "📌 推进话题 · 考察下一维度",
+    "opening": "🎯 项目经历 · 自然开场",
+    "follow_up_probe": "🔍 项目经历 · 顺势追问",
+    "pressure_verify": "⚡ 项目经历 · 场景探讨",
+    "next_topic": "📌 项目经历 · 推进维度",
+    "tech_basics": "💡 基础技术题 · 知识点考察",
     "wrap_up": "✅ 面试收尾 · 即将生成评估报告",
 }
 
@@ -1078,9 +1079,15 @@ def demo_analyze_answer(
     if "我们" in msg and "我负责" not in msg and "我主导" not in msg and "我独立" not in msg:
         gaps.append("团队贡献与个人独立职责边界不够清晰")
 
+    tech_start = max_turns if max_turns <= 3 else (max_turns - 1 if max_turns <= 5 else max_turns // 2)
     if turn_index >= max_turns:
         action = "wrap_up"
         reason = f"已完成 {turn_index} 轮交流，信息量已足够生成评估报告，礼貌收尾。"
+    elif turn_index >= tech_start:
+        q_num = turn_index - tech_start + 1
+        q_tot = max(1, max_turns - tech_start)
+        action = "tech_basics"
+        reason = f"项目经历交流完成，进入基础技术知识点考察（第 {q_num}/{q_tot} 题）。"
     elif consecutive_probes >= 1:
         action = "next_topic"
         reason = "当前话题已适度了解，保持真实面试节奏自然切入下一维度。"
@@ -1115,6 +1122,7 @@ def demo_interviewer_reply(
     analysis: AnswerAnalysis,
     topic_index: int,
     turn_index: int,
+    max_turns: int = 10,
 ) -> InterviewTurnResponse:
     action = analysis.recommended_action
     echo_terms = _extract_skills(candidate_message)[:2]
@@ -1127,6 +1135,106 @@ def demo_interviewer_reply(
         ("效果判断与持续迭代", "平时做完一个 AI 工具上线后，你会通过哪些方式判断它到底好不好用、值不值得继续投入优化？"),
         ("跨团队协作与预期对齐", "最后聊一个日常协作的问题：如果业务方对 AI 效果的预期很高、希望很快上线，但你觉得现阶段还有风险，你通常会怎么和他们沟通对齐？"),
     ]
+
+    if action == "tech_basics":
+        tech_start = max_turns if max_turns <= 3 else (max_turns - 1 if max_turns <= 5 else max_turns // 2)
+        tech_idx = max(0, turn_index - tech_start)
+        skill_hay = " ".join([*(jd.must_have_skills or []), *(resume.skills or []), jd.title]).lower()
+
+        # Curated foundational tech concept pool prioritized by JD & Resume relevance
+        candidate_tech_qs: list[tuple[str, str, list[str]]] = []
+        if any(k in skill_hay for k in ("langgraph", "langchain", "agent", "工作流")):
+            candidate_tech_qs.append(
+                (
+                    "基础知识点：LangGraph 与 Agent 编排",
+                    "能简单介绍一下 LangGraph 的核心设计思路吗？它和普通线性 Chain 相比，主要解决什么问题？",
+                    [
+                        "LangGraph 核心是把 Agent 执行建模成带共享 State 的有向状态图（节点 + 条件边），支持循环反思、人工介入和断点续跑，比普通线性 Chain 更适合复杂分支和容错。",
+                        "它把控制流交给确定性图结构，大模型只在单个节点里做推理和决策，这样流程可控、容易追踪和调试。",
+                    ],
+                )
+            )
+        if any(k in skill_hay for k in ("rag", "向量", "检索", "知识库")):
+            candidate_tech_qs.append(
+                (
+                    "基础知识点：RAG 检索增强原理",
+                    "平时用 RAG（检索增强生成）时，从文档切片、召回到重排这套基本链路里，你觉得最容易影响效果的是哪一环？",
+                    [
+                        "最常见的是文档切片破坏了上下文语义，以及纯向量检索对精确专有名词或数字不敏感，一般会配合关键词混合检索加一层精排来缓解。",
+                        "另外召回后给模型加原文引用校验也很关键，能直观看出回答是不是基于检索片段生成的。",
+                    ],
+                )
+            )
+        if any(k in skill_hay for k in ("mcp", "function calling", "tool", "工具", "agent")):
+            candidate_tech_qs.append(
+                (
+                    "基础知识点：Function Calling 与 MCP",
+                    "能聊聊 Function Calling 和 MCP（Model Context Protocol）各自解决什么问题，平时开发里怎么配合使用吗？",
+                    [
+                        "Function Calling 让模型能按 JSON Schema 结构化地调用外部工具，而 MCP 进一步统一了工具和上下文资源的接入协议，相当于给 AI 接外部系统做了一个标准 USB 接口。",
+                        "实际工程里用 MCP 解耦工具服务和 Agent 主体，不同应用就能复用同一套飞书、数据库或业务接口，不用每个项目重复写胶水代码。",
+                    ],
+                )
+            )
+        if any(k in skill_hay for k in ("fastapi", "python", "pydantic", "后端")):
+            candidate_tech_qs.append(
+                (
+                    "基础知识点：FastAPI 与 Pydantic 校验",
+                    "在 Python 后端或 AI 接口开发中，FastAPI 的异步特性和 Pydantic 数据校验分别帮你解决哪些实际问题？",
+                    [
+                        "FastAPI 的异步很适合调用大模型 API、数据库和第三方 HTTP 这类 I/O 密集型场景，能避免单个慢请求卡死整个服务；Pydantic 则在入口和模型输出处做强类型校验。",
+                        "尤其是配合 LLM 结构化输出时，用 Pydantic Schema 可以第一时间拦截缺字段或类型错乱，再决定自动修复还是降级。",
+                    ],
+                )
+            )
+        candidate_tech_qs.append(
+            (
+                "基础知识点：大模型幻觉与结构化输出",
+                "大模型在业务系统里经常出现『一本正经胡说八道』或输出格式不稳定，从基础工程思路看，通常有哪些办法来缓解？",
+                [
+                    "常见思路是把推理和确定性逻辑分开：用 Schema 约束格式、用检索/原文引用约束事实依据，数值计算和状态写入尽量交给代码完成。",
+                    "同时配一小套代表性测试集，改 Prompt 或换模型前跑一遍回归，能提前发现大多数退化问题。",
+                ],
+            )
+        )
+        candidate_tech_qs.append(
+            (
+                "基础知识点：长对话记忆与上下文管理",
+                "多轮对话 Agent 在聊到十几轮以后，很容易出现上下文太长、成本飙升或者前面说过的事忘掉，一般有哪些基础的记忆管理思路？",
+                [
+                    "常见做法是把短期对话滑动窗口（保留最近几轮）和长期结构化记忆（把关键实体、偏好落数据库按需注入）拆开管理。",
+                    "对于特别长的历史，还可以在后台做摘要压缩，只把关键决策和当前状态塞进 System Prompt，既省 Token 又不容易跑偏。",
+                ],
+            )
+        )
+        candidate_tech_qs.append(
+            (
+                "基础知识点：关系型数据库与缓存配合",
+                "在构建高可靠 AI 应用后端时，你一般怎么看 SQLite/PostgreSQL 这类结构化数据库和缓存/向量库各自适合存什么数据？",
+                [
+                    "核心业务状态、主记录、审批流和强条件筛选（比如分数、年限、岗位状态）一定放关系型数据库作为单一事实源，避免双写不一致。",
+                    "缓存适合放高频只读数据或 Token，向量检索则作为语义补充，和结构化过滤配合使用会稳很多。",
+                ],
+            )
+        )
+
+        q_title, q_body, q_hints = candidate_tech_qs[tech_idx % len(candidate_tech_qs)]
+        if tech_idx == 0:
+            intro = (
+                "项目经历这块我听得挺清楚了，接下来帮技术团队顺便聊几道比较基础的技术知识点题，轻松答就行——"
+                if persona_id == "warm_hr"
+                else "项目经历这块我了解得差不多了，接下来我们切到几道比较基础的技术知识点题轻松聊一下——"
+            )
+        else:
+            intro = f"嗯，{echo_phrase}说得挺清楚的。那我们接着聊下一道基础技术题："
+        return InterviewTurnResponse(
+            reply_text=f"{intro}{q_body}",
+            strategy_used="tech_basics",
+            strategy_label=STRATEGY_LABELS["tech_basics"],
+            strategy_reason=analysis.strategy_reason,
+            topic_covered=q_title,
+            suggested_candidate_hints=q_hints,
+        )
 
     if action == "wrap_up":
         closing_map = {

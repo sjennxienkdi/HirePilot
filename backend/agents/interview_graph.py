@@ -63,6 +63,22 @@ class InterviewTurnState(TypedDict, total=False):
     traces: list[dict[str, Any]]
 
 
+def _compute_tech_phase_start(max_turns: int) -> int:
+    """Split an interview cleanly into Phase 1 (Project Experience) + Phase 2 (Foundational Tech Q&A).
+
+    - max_turns=10 (default): tech_start=5 -> Answers 1..5 (5 turns project experience) + Answers 6..10 (5 turns foundational tech Q&A) -> wrap_up!
+    - max_turns=8: tech_start=4 -> 4 project + 4 tech
+    - max_turns=6: tech_start=3 -> 3 project + 3 tech
+    - max_turns=12: tech_start=6 -> 6 project + 6 tech
+    - max_turns=4: tech_start=3 -> 3 project (turns 1..2 project, turn 3 tech, turn 4 wrap_up)
+    """
+    if max_turns <= 3:
+        return max_turns
+    if max_turns <= 5:
+        return max_turns - 1
+    return max_turns // 2
+
+
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -108,17 +124,23 @@ def _node_analyze_answer(state: InterviewTurnState) -> InterviewTurnState:
     transcript = state.get("transcript", [])
     msg = state["candidate_message"]
     turn_index = int(state.get("turn_index", 1))
-    max_turns = int(state.get("max_turns", 6))
+    max_turns = int(state.get("max_turns", 10))
     consecutive_probes = int(state.get("consecutive_probes", 0))
 
     calibration_memory = state.get("calibration_memory") or ""
+    tech_start = _compute_tech_phase_start(max_turns)
+    phase_desc = (
+        f"第二阶段·基础技术知识点考察（第 {turn_index - tech_start + 1}/{max(1, max_turns - tech_start)} 题）"
+        if turn_index >= tech_start and turn_index < max_turns
+        else f"第一阶段·项目经历交流（共 {tech_start} 轮项目问答）"
+    )
     user_prompt = (
         f"<job_title>{jd.title}（必备技能：{', '.join(jd.must_have_skills[:8])}）</job_title>\n"
         f"<candidate_summary>{resume.summary}；核心项目：{[p.name for p in resume.projects]}</candidate_summary>\n"
         + (f"{calibration_memory}\n" if calibration_memory else "")
         + f"<conversation_history>\n{_format_transcript(transcript)}\n</conversation_history>\n"
         f"<latest_candidate_answer>\n{msg}\n</latest_candidate_answer>\n"
-        f"当前第 {turn_index}/{max_turns} 轮，同话题已连续追问 {consecutive_probes} 次。"
+        f"当前第 {turn_index}/{max_turns} 轮（{phase_desc}），同话题已连续追问 {consecutive_probes} 次。"
     )
 
     analysis, trace = llm_gateway.invoke_structured(
@@ -138,9 +160,10 @@ def _node_route_strategy(state: InterviewTurnState) -> InterviewTurnState:
     started = time.perf_counter()
     analysis = AnswerAnalysis.model_validate(state["analysis"])
     turn_index = int(state.get("turn_index", 1))
-    max_turns = int(state.get("max_turns", 6))
+    max_turns = int(state.get("max_turns", 10))
     consecutive_probes = int(state.get("consecutive_probes", 0))
     topic_index = int(state.get("topic_index", 0))
+    tech_start = _compute_tech_phase_start(max_turns)
 
     action = analysis.recommended_action
     override_note = ""
@@ -148,6 +171,18 @@ def _node_route_strategy(state: InterviewTurnState) -> InterviewTurnState:
     if turn_index >= max_turns:
         action = "wrap_up"
         override_note = f"已达最大轮次 {max_turns}，路由强制收尾"
+    elif turn_index >= tech_start:
+        tech_q_num = turn_index - tech_start + 1
+        tech_q_total = max(1, max_turns - tech_start)
+        action = "tech_basics"
+        override_note = (
+            f"项目经历阶段已完成，进入第二阶段「基础技术知识点考察」（第 {tech_q_num}/{tech_q_total} 题）"
+            if tech_q_num == 1
+            else f"继续第二阶段「基础技术知识点考察」（第 {tech_q_num}/{tech_q_total} 题）"
+        )
+    elif action == "tech_basics":
+        action = "next_topic"
+        override_note = "仍在第一阶段项目经历交流中，继续围绕项目经历推进"
     elif action in {"follow_up_probe", "pressure_verify"} and consecutive_probes >= 1:
         action = "next_topic"
         override_note = "同一话题已追问过 1 次，保持真实面试节奏自然切入下一维度"
@@ -155,7 +190,7 @@ def _node_route_strategy(state: InterviewTurnState) -> InterviewTurnState:
     if action in {"follow_up_probe", "pressure_verify"}:
         next_probes = consecutive_probes + 1
         next_topic_idx = topic_index
-    elif action == "next_topic":
+    elif action in {"next_topic", "tech_basics"}:
         next_probes = 0
         next_topic_idx = topic_index + 1
     else:
@@ -194,8 +229,10 @@ def _node_generate_reply(state: InterviewTurnState) -> InterviewTurnState:
     analysis = AnswerAnalysis.model_validate(state["analysis"])
     transcript = state.get("transcript", [])
     turn_index = int(state.get("turn_index", 1))
+    max_turns = int(state.get("max_turns", 10))
     topic_index = int(state.get("topic_index", 0))
     action = analysis.recommended_action
+    tech_start = _compute_tech_phase_start(max_turns)
 
     calibration_memory = state.get("calibration_memory") or ""
     gap_hint_line = (
@@ -203,10 +240,44 @@ def _node_generate_reply(state: InterviewTurnState) -> InterviewTurnState:
         if action in {"follow_up_probe", "pressure_verify"} and analysis.detected_gaps
         else ""
     )
+
+    # Build targeted phase guidance so Phase 1 stays on Project Experience and Phase 2 asks crisp foundational tech concepts
+    merged_skills = list(dict.fromkeys([*(jd.must_have_skills or []), *(resume.skills or [])]))[:10]
+    skills_str = "、".join(merged_skills) or "LangGraph、RAG、Python、FastAPI、Prompt工程"
+    if action == "tech_basics":
+        tech_q_num = max(1, turn_index - tech_start + 1)
+        tech_q_total = max(1, max_turns - tech_start)
+        hr_framing = (
+            "（你作为 HRBP，可以用亲和口吻自然衔接，例如『帮技术团队顺便核对几个基础概念』）"
+            if persona_id == "warm_hr"
+            else ""
+        )
+        if tech_q_num == 1:
+            phase_instruction = (
+                f"【阶段切换：进入第二阶段 · 基础技术知识点考察（第 1/{tech_q_total} 题）】{hr_framing}\n"
+                f"请先自然过渡一句（例如「项目经历这块我了解得差不多了，接下来我们切到几道比较基础的技术知识点题轻松聊一下」），"
+                f"然后从岗位和简历相关技术栈（{skills_str}）里挑 **1 个核心基础概念** 提问"
+                f"（例如「能简单介绍一下 LangGraph 的核心设计思路，和普通线性工作流相比主要解决什么问题？」或 RAG / FastAPI / MCP 等常见知识点），"
+                f"重在考察基础概念理解，不考偏门源码细节，且不要与前文重复。"
+            )
+        else:
+            phase_instruction = (
+                f"【第二阶段 · 基础技术知识点考察（第 {tech_q_num}/{tech_q_total} 题）】{hr_framing}\n"
+                f"请简短自然回应候选人上一题的回答，再从技术栈（{skills_str}）中换 **1 个前面还没问过的基础技术知识点** 提问"
+                f"（如核心概念、工作原理、常见优缺点对比），轻松自然、55-110 字、一次只问 1 题。"
+            )
+    elif action == "wrap_up":
+        phase_instruction = "【收尾阶段】感谢候选人今天的项目分享与基础知识点交流，礼貌收尾并告知即将生成评估报告。"
+    else:
+        phase_instruction = (
+            f"【第一阶段 · 项目经历交流（第 {turn_index + 1}/{tech_start} 轮项目问答）】\n"
+            f"请继续围绕候选人的项目经历自然展开（整体思路、方案取舍、踩坑复盘或跨团队协作），暂不进入纯概念八股题。"
+        )
+
     user_prompt = (
         f"<interviewer_persona>\n{persona.name} ({persona.title})\n{persona.system_instruction}\n</interviewer_persona>\n\n"
-        f"<job_description>{jd.title}，核心方向：{', '.join(jd.must_have_skills[:6])}</job_description>\n"
-        f"<candidate_resume>{resume.summary}；核心项目：{[p.name for p in resume.projects[:3]]}</candidate_resume>\n\n"
+        f"<job_description>{jd.title}，核心方向：{', '.join(jd.must_have_skills[:8])}</job_description>\n"
+        f"<candidate_resume>{resume.summary}；核心项目：{[p.name for p in resume.projects[:3]]}；技术栈：{', '.join(resume.skills[:10])}</candidate_resume>\n\n"
         + (f"{calibration_memory}\n\n" if calibration_memory else "")
         + f"<conversation_history>\n{_format_transcript(transcript)}\n</conversation_history>\n"
         f"<latest_candidate_answer>\n{state['candidate_message']}\n</latest_candidate_answer>\n\n"
@@ -214,9 +285,10 @@ def _node_generate_reply(state: InterviewTurnState) -> InterviewTurnState:
         f"本轮动作：{action}\n"
         f"前端策略标签固定为：{STRATEGY_LABELS.get(action, action)}\n"
         f"{gap_hint_line}"
+        f"{phase_instruction}\n"
         f"策略理由：{analysis.strategy_reason}\n"
         f"</strategy_instruction>\n"
-        "请像真人面试官一样自然承接候选人刚说的内容，再提出 1 个轻松好接话的主干问题（55-110字），重思路与取舍、切忌抠过细的参数或一次塞多个子问题。"
+        "请像真人面试官一样自然承接候选人刚说的内容，再提出 1 个轻松好接话的主干问题（55-110字）。"
     )
 
     reply, trace = llm_gateway.invoke_structured(
@@ -232,6 +304,7 @@ def _node_generate_reply(state: InterviewTurnState) -> InterviewTurnState:
             analysis=analysis,
             topic_index=topic_index,
             turn_index=turn_index,
+            max_turns=max_turns,
         ),
         temperature=0.5,
     )
