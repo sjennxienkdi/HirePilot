@@ -111,7 +111,7 @@ export function FeishuHubView({ jds = [], onRefreshGlobal, onToast }: Props) {
   >([
     {
       sender: 'bot',
-      text: '🤖 你好！我是 **HirePilot 飞书自然语言招聘 Agent**（私聊与本控制台共用同一套 17 工具编排引擎）。直接用大白话吩咐我分析简历、生成综合评审单/汇总报告云文档、改动多维表格、查空档预约面试或管理日程，也继续兼容 `/统计` 等快捷指令！',
+      text: '🤖 你好！我是 **HirePilot 飞书自进化招聘 Agent**（私聊与本控制台共用 30 工具编排引擎）。直接用大白话吩咐我发 JD 建岗、管理岗位招满关闭与人才库活跃度巡检淘汰、按需跨岗捞人、生成云文档报告、维护多维表格或约面管日程！',
       time: '刚刚',
     },
   ]);
@@ -971,11 +971,13 @@ export function FeishuHubView({ jds = [], onRefreshGlobal, onToast }: Props) {
               className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-800 outline-none focus:border-indigo-400"
             >
               <option value="">✨ 智能反问模式（自动计算各岗匹配度并给出选项卡片）</option>
-              {jds.map((j) => (
-                <option key={j.id} value={j.id}>
-                  锁定：{j.title}（{j.department} · {j.candidate_count}人）
-                </option>
-              ))}
+              {jds
+                .filter((j) => (j.status || 'active') === 'active')
+                .map((j) => (
+                  <option key={j.id} value={j.id}>
+                    锁定：{j.title}（{j.department} · 招聘中 · {j.candidate_count}人）
+                  </option>
+                ))}
             </select>
           </div>
 
@@ -1157,9 +1159,9 @@ export function FeishuHubView({ jds = [], onRefreshGlobal, onToast }: Props) {
             {[
               '记住：核聚变岗位重点看确定性校验与物理仿真',
               '查看当前数据飞轮与长期记忆状态',
+              '巡检人才库活跃度并清理超期失效候选人',
               '对比一下赵博和黄骥峥谁更合适',
               '给赵博生成一份综合录用评审单云文档',
-              '现有人才库里有没有适合新岗位的候选人捞一下',
               '查下我明后天哪段时间有空约一面',
             ].map((preset) => (
               <button
@@ -1246,7 +1248,7 @@ export function FeishuHubView({ jds = [], onRefreshGlobal, onToast }: Props) {
             <div>
               <div className="flex flex-wrap items-center gap-2">
                 <h3 className="text-sm font-bold text-slate-900">
-                  飞书多维表格（Bitable）实时状态维护中枢（19 列 ATS 标准 Schema）
+                  飞书多维表格（Bitable）实时状态维护中枢（20 列 ATS 标准 Schema · 含活跃状态）
                 </h3>
                 {statusData?.bitable_live && statusData?.auto_sync_bitable && (
                   <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 ring-1 ring-emerald-200">
@@ -1278,7 +1280,7 @@ export function FeishuHubView({ jds = [], onRefreshGlobal, onToast }: Props) {
               className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-200 bg-white px-3 py-2 text-xs font-semibold text-emerald-800 hover:bg-emerald-50 disabled:opacity-50"
             >
               {bootstrappingBitable ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Database className="h-3.5 w-3.5" />}
-              {statusData?.bitable_live ? '校验/升级 19 列字段' : '一键新建飞书多维表格'}
+              {statusData?.bitable_live ? '校验/升级 20 列字段' : '一键新建飞书多维表格'}
             </button>
             <button
               onClick={handleSyncAllBitable}
@@ -1338,6 +1340,7 @@ export function FeishuHubView({ jds = [], onRefreshGlobal, onToast }: Props) {
                         <option value="advance_interview">推进正式面试</option>
                         <option value="interviewing">面试中</option>
                         <option value="talent_pool">放入人才库</option>
+                        <option value="expired">超时失效归档</option>
                         <option value="offer">建议录用</option>
                         <option value="rejected">淘汰归档</option>
                       </select>

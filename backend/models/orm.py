@@ -28,6 +28,11 @@ class JobDescription(Base):
     parsed_json: Mapped[str] = mapped_column(Text, default="{}")
     custom_weights_json: Mapped[str] = mapped_column(Text, default="{}")
     source_filename: Mapped[str] = mapped_column(String(255), default="手动输入")
+    # Lifecycle status: active (招聘中) | paused (暂停招聘) | closed (已招满/结束)
+    status: Mapped[str] = mapped_column(String(24), default="active", index=True)
+    headcount: Mapped[int] = mapped_column(Integer, default=1)
+    close_reason: Mapped[str] = mapped_column(String(255), default="")
+    closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
     candidates: Mapped[list["Candidate"]] = relationship(
@@ -62,11 +67,13 @@ class Candidate(Base):
     semantic_similarity: Mapped[float] = mapped_column(Float, default=0.0)
     grounding_rate: Mapped[float] = mapped_column(Float, default=1.0)
     recommendation: Mapped[str] = mapped_column(String(64), default="待评估")
-    # Pipeline status: screened | advance_interview | interviewing | talent_pool | rejected | offer
+    # Pipeline status: screened | advance_interview | interviewing | talent_pool | rejected | offer | expired
     pipeline_status: Mapped[str] = mapped_column(String(40), default="screened", index=True)
     feishu_record_id: Mapped[str] = mapped_column(String(128), default="")
     feishu_doc_url: Mapped[str] = mapped_column(String(512), default="")
     feishu_doc_token: Mapped[str] = mapped_column(String(128), default="")
+    last_contacted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    archived_reason: Mapped[str] = mapped_column(String(255), default="")
 
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)

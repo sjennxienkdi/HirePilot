@@ -95,6 +95,7 @@ export function PipelineStatusPill({ status, label }: { status: string; label?: 
     advance_interview: 'bg-blue-50 text-blue-700 ring-blue-200',
     interviewing: 'bg-violet-50 text-violet-700 ring-violet-200',
     talent_pool: 'bg-amber-50 text-amber-700 ring-amber-200',
+    expired: 'bg-zinc-100 text-zinc-600 ring-zinc-300',
     offer: 'bg-emerald-50 text-emerald-700 ring-emerald-200',
     rejected: 'bg-rose-50 text-rose-700 ring-rose-200',
   };
@@ -103,6 +104,7 @@ export function PipelineStatusPill({ status, label }: { status: string; label?: 
     advance_interview: '已推进正式面试',
     interviewing: '面试进行中',
     talent_pool: '已放入人才库',
+    expired: '超时失效归档',
     offer: '建议录用',
     rejected: '已淘汰归档',
   };

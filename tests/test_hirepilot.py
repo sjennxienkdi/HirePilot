@@ -2572,3 +2572,170 @@ def test_feishu_agent_jd_auto_create_multi_jd_disambiguation_memory_and_flywheel
     assert r_out.status_code == 200
     assert any(t["tool"] == "draft_candidate_outreach" and t["ok"] for t in r_out.json()["tools_used"])
     assert "面试邀请函" in r_out.json()["reply"]
+
+
+def test_jd_lifecycle_close_and_talent_pool_time_expiry_mechanism(client: TestClient):
+    """Verify active lifecycle management:
+    1. Creating a JD stays clean — NO unsolicited cross-JD talent rediscovery unless HR asks.
+    2. Offer decision triggers `jd_fill_status.headcount_reached=True` reminder; closing a JD releases
+       `FEISHU_ACTIVE_JD_ID` lock, blocks re-pinning, and excludes the closed JD from `rank_jds_for_resume`.
+    3. Talent pool time-decay (`TALENT_POOL_TTL_DAYS`, default 90d): stale candidates are excluded from
+       on-demand rediscovery, flagged by inspect, archived to `expired` (`超时失效归档`) by sweep,
+       reflected in the 20-column Bitable payload, and restorable via `reactivate`.
+    """
+    from datetime import datetime, timedelta, timezone
+    from backend.agents import feishu_agent as agent_mod
+    from backend.services.lifecycle import compute_candidate_activity
+
+    agent_mod.clear_chat_memory()
+
+    # 1. Create a new JD via natural language -> clean confirmation, NO unsolicited talent mining!
+    jd_text = (
+        "岗位名称：超导磁体热力学仿真工程师\n"
+        "所属部门：聚变磁体工程中心\n"
+        "岗位职责：\n1. 负责低温超导磁体电磁与热力学耦合仿真及确定性校验。\n"
+        "任职要求：\n1. 硕士及以上，3年以上 Python / C++ / ANSYS 仿真研发经验。"
+    )
+    r_create = client.post(
+        "/api/feishu/agent/chat",
+        json={"text": jd_text, "operator": "ou_hr_life", "chat_id": "oc_life_1"},
+    )
+    assert r_create.status_code == 200
+    d_create = r_create.json()
+    assert any(t["tool"] == "create_job_description" and t["ok"] for t in d_create["tools_used"])
+    assert not any(t["tool"] == "recommend_candidates_for_jd" for t in d_create["tools_used"])
+    assert "跨岗捞人推荐" not in d_create["reply"]
+
+    jds = client.get("/api/jds").json()["items"]
+    new_jd = next(j for j in jds if "超导磁体" in j["title"])
+    assert new_jd["status"] == "active"
+    assert new_jd["headcount"] == 1
+
+    # Pin this new JD as default active JD, then add a candidate and move them to offer -> headcount_reached!
+    r_pin = client.put("/api/feishu/active-jd", json={"jd_id": new_jd["id"]})
+    assert r_pin.status_code == 200
+    assert settings.feishu_active_jd_id == new_jd["id"]
+
+    ensure_sample_files_generated()
+    sample_path = Path(feishu_ws_service.settings.upload_dir).parent.parent / "sample_data" / "resumes" / SAMPLE_RESUMES[0]["filename"]
+    with sample_path.open("rb") as fh:
+        r_up = client.post(
+            "/api/screening/upload",
+            data={"jd_id": new_jd["id"], "auto_push_feishu": "false", "generate_questions_mode": "skip"},
+            files=[("files", (sample_path.name, fh.read(), "application/pdf"))],
+        )
+    assert r_up.status_code == 200
+    cand_id = r_up.json()["candidates"][0]["id"]
+
+    r_offer = client.patch(f"/api/candidates/{cand_id}/status", json={"pipeline_status": "offer"})
+    assert r_offer.status_code == 200
+    offer_data = r_offer.json()
+    assert offer_data["jd_fill_status"]["headcount_reached"] is True
+    assert offer_data["jd_fill_status"]["hired_count"] == 1
+
+    # 2. Close the JD via natural language -> releases active lock AND excludes from rank_jds_for_resume!
+    r_close = client.post(
+        "/api/feishu/agent/chat",
+        json={"text": f"把{new_jd['title']}岗位招满关闭，结束招聘", "operator": "ou_hr_life", "chat_id": "oc_life_1"},
+    )
+    assert r_close.status_code == 200
+    assert any(t["tool"] == "update_job_status" and t["ok"] for t in r_close.json()["tools_used"])
+    assert settings.feishu_active_jd_id == ""  # auto-released!
+
+    # Closed JD cannot be locked as Feishu default JD
+    r_pin_closed = client.put("/api/feishu/active-jd", json={"jd_id": new_jd["id"]})
+    assert r_pin_closed.status_code == 400
+
+    # Closed JD MUST NOT appear in multi-JD resume ranking
+    with db_module.SessionLocal() as db:
+        ranked_res = feishu_service.rank_jds_for_resume(
+            db, "王明 硕士 5年 Python C++ ANSYS 低温超导磁体热力学仿真经验", "wangming.pdf", top_k=20
+        )
+        ranked_ids = [item["jd_id"] for item in ranked_res["ranked_jds"]]
+        assert new_jd["id"] not in ranked_ids
+
+    # Reopen via REST API -> back to active!
+    r_reopen = client.patch(f"/api/jds/{new_jd['id']}/status", json={"status": "active", "headcount": 2})
+    assert r_reopen.status_code == 200
+    assert r_reopen.json()["jd"]["status"] == "active"
+    assert r_reopen.json()["jd"]["headcount"] == 2
+
+    # 3. Talent Pool Time-Expiry Mechanism (backdate a talent_pool candidate by 120 days!)
+    stale_cand_id = f"cand_stale_{uuid4().hex[:8]}"
+    other_jd = next(j for j in jds if j["id"] != new_jd["id"])
+    old_ts = datetime.now(timezone.utc) - timedelta(days=120)
+    with db_module.SessionLocal() as db:
+        stale = Candidate(
+            id=stale_cand_id,
+            jd_id=other_jd["id"],
+            name="陈久远",
+            email="stale@example.com",
+            phone="13900001111",
+            years_experience=5.0,
+            education_level="硕士",
+            source_filename="stale_resume.pdf",
+            raw_text="陈久远 硕士 5年 Python C++ ANSYS 超导磁体 热力学仿真 确定性校验",
+            parsed_json=json.dumps({"name": "陈久远", "years_experience": 5, "education_level": "硕士", "skills": ["Python", "C++", "ANSYS"]}),
+            evaluation_json=json.dumps({"overall_score": 8.6, "matched_skills": ["Python", "C++"], "red_flags": []}),
+            questions_json="[]",
+            overall_score=8.6,
+            grounding_rate=1.0,
+            recommendation="建议推进",
+            pipeline_status="talent_pool",
+            created_at=old_ts,
+            updated_at=old_ts,
+            last_contacted_at=old_ts,
+        )
+        db.add(stale)
+        db.commit()
+        db.refresh(stale)
+
+        # Verify activity engine detects expiry (>90 days)
+        act = compute_candidate_activity(stale, ttl_days=90)
+        assert act["activity_state"] == "expired"
+        assert act["is_active_talent"] is False
+
+        # Verify on-demand cross-JD rediscovery strictly skips expired/stale talent!
+        new_jd_row = db.query(JobDescription).filter(JobDescription.id == new_jd["id"]).first()
+        recs = feishu_service.recommend_existing_candidates_for_jd(db, new_jd_row, top_k=10, min_score=0.0)
+        assert all(r["candidate_id"] != stale_cand_id for r in recs)
+
+    # Dry-run inspect via Agent -> flags 陈久远 without mutating status
+    r_insp = client.post(
+        "/api/feishu/agent/chat",
+        json={"text": "帮我做一次人才库活跃度巡检看看哪些人快过期或超期了", "operator": "ou_hr_life", "chat_id": "oc_life_1"},
+    )
+    assert r_insp.status_code == 200
+    assert any(t["tool"] == "manage_talent_lifecycle" and t["ok"] for t in r_insp.json()["tools_used"])
+    assert "陈久远" in r_insp.json()["reply"]
+
+    # Execute sweep via Agent -> archives 陈久远 to `expired` (`超时失效归档`)!
+    r_sweep = client.post(
+        "/api/feishu/agent/chat",
+        json={"text": "清理人才库里超过90天未活跃的失效候选人", "operator": "ou_hr_life", "chat_id": "oc_life_1"},
+    )
+    assert r_sweep.status_code == 200
+    assert any(t["tool"] == "manage_talent_lifecycle" and t["ok"] for t in r_sweep.json()["tools_used"])
+
+    with db_module.SessionLocal() as db:
+        refreshed = db.query(Candidate).filter(Candidate.id == stale_cand_id).first()
+        assert refreshed is not None
+        assert refreshed.pipeline_status == "expired"
+        assert "自动淘汰" in (refreshed.archived_reason or "")
+        # Verify 20-column Bitable payload carries "活跃状态"
+        other_jd_row = db.query(JobDescription).filter(JobDescription.id == other_jd["id"]).first()
+        bt_fields = feishu_service._build_bitable_fields(db, refreshed, other_jd_row)
+        assert len(feishu_service.STANDARD_BITABLE_FIELDS) == 20
+        assert bt_fields["当前流程状态"] == "超时失效归档"
+        assert "超时失效" in bt_fields["活跃状态"]
+
+    # Reactivate via REST API -> restores active talent status with fresh 90-day TTL!
+    r_react = client.post(
+        f"/api/candidates/{stale_cand_id}/reactivate",
+        json={"target_status": "talent_pool", "note": "候选人近期重新看机会"},
+    )
+    assert r_react.status_code == 200
+    react_cand = r_react.json()["candidate"]
+    assert react_cand["pipeline_status"] == "talent_pool"
+    assert react_cand["activity_state"] == "active"
+    assert react_cand["remaining_days"] >= 89

@@ -74,6 +74,14 @@ from backend.services.flywheel import (
     record_question_feedback,
     save_agent_memory,
 )
+from backend.services.lifecycle import (
+    JD_STATUS_LABELS,
+    check_jd_fill_status,
+    compute_candidate_activity,
+    reactivate_candidate_talent,
+    sweep_expired_talent_pool,
+    update_jd_lifecycle_status,
+)
 
 logger = logging.getLogger("hirepilot.feishu_agent")
 
@@ -109,6 +117,11 @@ _STATUS_ALIAS_MAP: dict[str, str] = {
     "已放入人才库": "talent_pool",
     "储备": "talent_pool",
     "待定": "talent_pool",
+    "expired": "expired",
+    "超时失效": "expired",
+    "超时失效归档": "expired",
+    "已失效": "expired",
+    "过期": "expired",
     "rejected": "rejected",
     "淘汰": "rejected",
     "不合适": "rejected",
@@ -296,7 +309,7 @@ def _resolve_jd_by_keyword(db: Session, jd_keyword: str = "", jd_id: str = "") -
 
 
 # ============================================================
-# 3. OpenAI Function-Calling Tool Specifications (17 Tools)
+# 3. OpenAI Function-Calling Tool Specifications (30 Tools)
 # ============================================================
 
 AGENT_TOOL_SPECS: list[dict[str, Any]] = [
@@ -304,7 +317,7 @@ AGENT_TOOL_SPECS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "get_recruiting_overview",
-            "description": "获取当前 HirePilot 招聘漏斗总览：在招岗位数、总候选人数、平均分、各流程状态分布、当前默认筛岗 JD 和飞书多维表格直链。",
+            "description": "获取当前 HirePilot 招聘漏斗总览：活跃/已关闭岗位数、总候选人数、平均分、各流程状态与人才库活跃度（即将过期/超时失效人数）、当前默认筛岗 JD 和飞书多维表格直链。",
             "parameters": {"type": "object", "properties": {}},
         },
     },
@@ -312,8 +325,13 @@ AGENT_TOOL_SPECS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "list_jobs",
-            "description": "列出所有在招岗位 JD（含 ID、岗位名、部门、候选人数及是否为当前默认筛岗）。",
-            "parameters": {"type": "object", "properties": {}},
+            "description": "列出岗位 JD（含 ID、岗位名、部门、活跃状态[招聘中/暂停招聘/已招满结束]、录用进度 hired/headcount、候选人数及是否为当前默认筛岗）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "only_active": {"type": "boolean", "description": "是否仅列出「招聘中」的活跃岗位，默认 false"},
+                },
+            },
         },
     },
     {
@@ -341,9 +359,10 @@ AGENT_TOOL_SPECS: list[dict[str, Any]] = [
                     "query": {"type": "string", "description": "自然语言检索词或技能关键词（可选）"},
                     "name": {"type": "string", "description": "候选人姓名关键词（可选）"},
                     "jd_keyword": {"type": "string", "description": "岗位关键词过滤（可选）"},
-                    "pipeline_status": {"type": "string", "description": "状态过滤：screened/advance_interview/interviewing/talent_pool/rejected/offer 或中文状态名"},
+                    "pipeline_status": {"type": "string", "description": "状态过滤：screened/advance_interview/interviewing/talent_pool/expired/rejected/offer 或中文状态名"},
                     "min_score": {"type": "number", "description": "最低匹配分（0-10）"},
                     "max_score": {"type": "number", "description": "最高匹配分（0-10）"},
+                    "include_expired": {"type": "boolean", "description": "是否包含已超时失效归档的历史候选人，默认 false"},
                     "limit": {"type": "integer", "description": "最多返回条数，默认 10"},
                 },
             },
@@ -462,7 +481,7 @@ AGENT_TOOL_SPECS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "sync_and_clean_bitable",
-            "description": "执行飞书多维表格全量原地校准同步：补齐 19 列 ATS 字段、清理默认空白行和重复行、并同步所有候选人最新状态。",
+            "description": "执行飞书多维表格全量原地校准同步：补齐 20 列 ATS 标准字段（含活跃状态）、清理默认空白行和重复行、并同步所有候选人最新状态。",
             "parameters": {"type": "object", "properties": {}},
         },
     },
@@ -576,16 +595,66 @@ AGENT_TOOL_SPECS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "create_job_description",
-            "description": "当用户发来一段岗位 JD 要求或要求建立新岗位时调用：自动结构化解析岗位名称、部门、必备技能与加分项，存入岗位库，同时扫描现有人才库推荐跨岗匹配候选人，并推送建岗卡片。",
+            "description": "当用户发来一段岗位 JD 要求或要求建立新岗位时调用：自动结构化解析岗位名称、部门、必备技能与加分项，存入岗位库并推送建岗卡片。注意：建岗后不要自动去人才库捞人，除非用户明确提出捞人需求。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "raw_text": {"type": "string", "description": "完整的岗位 JD 描述文本（职责、任职要求、加分项等）"},
                     "title": {"type": "string", "description": "可选：明确指定的岗位名称"},
                     "department": {"type": "string", "description": "可选：所属部门名称"},
-                    "set_as_active": {"type": "boolean", "description": "是否将该新岗位设为当前默认筛岗 JD，默认 false（不锁定时发简历会自动匹配多岗并反问确认）"},
+                    "headcount": {"type": "integer", "description": "计划招聘人数（默认 1）"},
+                    "set_as_active": {"type": "boolean", "description": "是否将该新岗位设为当前默认筛岗 JD，默认 false（不锁定时发简历会自动匹配活跃多岗并反问确认）"},
                 },
                 "required": ["raw_text"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "update_job_status",
+            "description": "管理岗位 JD 活跃生命周期状态：招满结束招聘(closed)、暂停招聘(paused)或重新开启招聘(active)，并可调整计划招聘人数 headcount。关闭或暂停后该岗位将不再参与自动筛岗与简历多岗匹配推荐。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "jd_keyword": {"type": "string", "description": "岗位名称或部门关键词（留空则尝试操作上文提及或当前默认岗位）"},
+                    "jd_id": {"type": "string", "description": "可选：精确岗位 ID"},
+                    "status": {
+                        "type": "string",
+                        "enum": ["active", "paused", "closed"],
+                        "description": "目标状态：active(招聘中) / paused(暂停招聘) / closed(已招满结束)",
+                    },
+                    "close_reason": {"type": "string", "description": "关闭或暂停原因（如 '已录用赵博招满结束' / '需求暂缓'）"},
+                    "headcount": {"type": "integer", "description": "可选：更新计划招聘人数"},
+                },
+                "required": ["status"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "manage_talent_lifecycle",
+            "description": "人才库活跃状态与时间淘汰管理：巡检哪些人才库/待评审候选人已超期或即将过期(inspect)、立即将超时未活跃候选人归档为「超时失效归档」并同步多维表格(sweep)、或重新激活某位已过期/休眠候选人刷新其活跃有效期(reactivate)。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["inspect", "sweep", "reactivate"],
+                        "description": "inspect(巡检预演，不改数据) / sweep(执行超期淘汰归档) / reactivate(重新激活候选人)",
+                    },
+                    "ttl_days": {"type": "integer", "description": "可选：自定义人才库淘汰阈值天数（默认使用系统配置的 TALENT_POOL_TTL_DAYS，通常 90 天）"},
+                    "name": {"type": "string", "description": "当 action=reactivate 时，要重新激活的候选人姓名"},
+                    "candidate_id": {"type": "string", "description": "可选：候选人 ID"},
+                    "target_status": {
+                        "type": "string",
+                        "enum": ["talent_pool", "screened", "advance_interview"],
+                        "description": "重新激活后的目标流程状态，默认 talent_pool",
+                    },
+                    "note": {"type": "string", "description": "重新激活时的备注说明（可选）"},
+                },
+                "required": ["action"],
             },
         },
     },
@@ -748,7 +817,7 @@ AGENT_TOOL_SPECS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "recommend_candidates_for_jd",
-            "description": "跨岗位人才库主动捞人：扫描其他岗位/人才库中的历史候选人，推荐与目标新岗位最匹配的 Top 候选人（附预估匹配分与命中技能）。",
+            "description": "按需跨岗位人才库捞人（仅在用户主动提出需要从人才库捞人时调用）：扫描其他岗位中处于活跃有效期内（自动排除已超时失效、已淘汰、已录用）的候选人，推荐与目标岗位最匹配的 Top 候选人（附预估匹配分与剩余有效期）。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -806,18 +875,36 @@ def _execute_tool(
         active_jd = resolve_feishu_active_jd(db)
         dist = {
             PIPELINE_STATUS_LABELS[k]: sum(1 for c in cands if c.pipeline_status == k)
-            for k in ("screened", "advance_interview", "interviewing", "offer", "talent_pool", "rejected")
+            for k in ("screened", "advance_interview", "interviewing", "offer", "talent_pool", "expired", "rejected")
             if any(c.pipeline_status == k for c in cands)
         }
+        active_jobs = sum(1 for j in jds if (j.status or "active") == "active")
+        paused_jobs = sum(1 for j in jds if (j.status or "active") == "paused")
+        closed_jobs = sum(1 for j in jds if (j.status or "active") == "closed")
+        expiring_soon_n = 0
+        expired_n = 0
+        for c in cands:
+            act = compute_candidate_activity(c)
+            if act["activity_state"] == "expiring_soon":
+                expiring_soon_n += 1
+            elif act["activity_state"] == "expired":
+                expired_n += 1
         bt_url = (
             f"https://feishu.cn/base/{settings.feishu_bitable_app_token.strip()}?table={settings.feishu_bitable_table_id.strip()}"
             if settings.is_feishu_bitable_configured
             else ""
         )
+        active_top = [c for c in cands if (c.pipeline_status or "screened") not in ("expired", "rejected")][:5]
         return {
             "ok": True,
             "total_jobs": len(jds),
+            "active_jobs": active_jobs,
+            "paused_jobs": paused_jobs,
+            "closed_jobs": closed_jobs,
             "total_candidates": len(cands),
+            "expired_candidates": expired_n,
+            "expiring_soon_candidates": expiring_soon_n,
+            "talent_pool_ttl_days": settings.talent_pool_ttl_days,
             "avg_score": round(sum(c.overall_score for c in cands) / max(1, len(cands)), 1),
             "interview_sessions": len(sessions),
             "active_jd": {"id": active_jd.id, "title": active_jd.title, "department": active_jd.department} if active_jd else None,
@@ -829,14 +916,18 @@ def _execute_tool(
                     "overall_score": round(c.overall_score, 1),
                     "recommendation": c.recommendation,
                     "pipeline_status_label": PIPELINE_STATUS_LABELS.get(c.pipeline_status, c.pipeline_status),
+                    "activity_label": compute_candidate_activity(c)["activity_label"],
                 }
-                for c in cands[:5]
+                for c in active_top
             ],
             "bitable_url": bt_url,
         }
 
     if tool_name == "list_jobs":
+        only_active = bool(args.get("only_active", False))
         jds = db.query(JobDescription).order_by(JobDescription.created_at.desc()).all()
+        if only_active:
+            jds = [j for j in jds if (j.status or "active") == "active"]
         cands = db.query(Candidate).all()
         active_jd = resolve_feishu_active_jd(db)
         return {
@@ -847,8 +938,13 @@ def _execute_tool(
                     "jd_id": j.id,
                     "title": j.title,
                     "department": j.department,
+                    "status": j.status or "active",
+                    "status_label": JD_STATUS_LABELS.get(j.status or "active", "招聘中"),
+                    "headcount": j.headcount or 1,
+                    "hired_count": sum(1 for c in cands if c.jd_id == j.id and c.pipeline_status == "offer"),
+                    "close_reason": j.close_reason or "",
                     "candidate_count": sum(1 for c in cands if c.jd_id == j.id),
-                    "is_active": bool(active_jd and active_jd.id == j.id),
+                    "is_active": bool(settings.feishu_active_jd_id.strip() == j.id and (j.status or "active") == "active"),
                 }
                 for j in jds
             ],
@@ -857,7 +953,12 @@ def _execute_tool(
     if tool_name == "switch_active_job":
         jd = _resolve_jd_by_keyword(db, str(args.get("jd_keyword") or ""), str(args.get("jd_id") or ""))
         if not jd:
-            return {"ok": False, "error": "未找到匹配的岗位 JD，请先查看在招岗位列表。"}
+            return {"ok": False, "error": "未找到匹配的岗位 JD，请先查看岗位列表。"}
+        if (jd.status or "active") != "active":
+            return {
+                "ok": False,
+                "error": f"岗位「{jd.title}」当前状态为「{JD_STATUS_LABELS.get(jd.status or 'closed', jd.status)}」，请先重新开启招聘后再设为默认筛岗岗位。",
+            }
         settings.feishu_active_jd_id = jd.id
         try:
             persist_env_values({"FEISHU_ACTIVE_JD_ID": jd.id})
@@ -879,14 +980,17 @@ def _execute_tool(
         status_filter = _normalize_pipeline_status(str(args.get("pipeline_status") or ""))
         min_score = args.get("min_score")
         max_score = args.get("max_score")
+        include_expired = bool(args.get("include_expired", False)) or status_filter == "expired"
         limit = max(1, min(30, int(args.get("limit") or 10)))
 
         jds_map = {j.id: j.title for j in db.query(JobDescription).all()}
         if query_str and not name_kw and not status_filter and min_score is None and max_score is None:
-            res = talent_index.search_candidates(db, query=query_str, top_k=limit)
+            res = talent_index.search_candidates(db, query=query_str, top_k=limit * 2)
             hits = res.get("results") or []
             if jd_kw:
                 hits = [h for h in hits if jd_kw in str(h.get("jd_title") or "").lower()]
+            if not include_expired:
+                hits = [h for h in hits if h.get("pipeline_status") != "expired"]
             if len(hits) == 1:
                 remember_chat_context(chat_key, candidate_id=hits[0]["candidate_id"], candidate_name=hits[0]["name"])
             return {
@@ -909,6 +1013,8 @@ def _execute_tool(
         rows = db.query(Candidate).order_by(Candidate.overall_score.desc()).all()
         matched: list[Candidate] = []
         for c in rows:
+            if not include_expired and c.pipeline_status == "expired":
+                continue
             jd_title = jds_map.get(c.jd_id, "")
             if name_kw and name_kw not in c.name.lower():
                 continue
@@ -944,6 +1050,8 @@ def _execute_tool(
                     "recommendation": c.recommendation,
                     "pipeline_status": c.pipeline_status,
                     "pipeline_status_label": PIPELINE_STATUS_LABELS.get(c.pipeline_status, c.pipeline_status),
+                    "activity_label": compute_candidate_activity(c)["activity_label"],
+                    "remaining_days": compute_candidate_activity(c)["remaining_days"],
                     "feishu_doc_url": c.feishu_doc_url or "",
                 }
                 for c in matched[:limit]
@@ -970,6 +1078,7 @@ def _execute_tool(
             .first()
         )
         remember_chat_context(chat_key, candidate_id=cand.id, candidate_name=cand.name, jd_id=cand.jd_id)
+        act = compute_candidate_activity(cand)
         return {
             "ok": True,
             "candidate_id": cand.id,
@@ -982,6 +1091,11 @@ def _execute_tool(
             "recommendation": cand.recommendation,
             "pipeline_status": cand.pipeline_status,
             "pipeline_status_label": PIPELINE_STATUS_LABELS.get(cand.pipeline_status, cand.pipeline_status),
+            "activity_state": act["activity_state"],
+            "activity_label": act["activity_label"],
+            "inactive_days": act["inactive_days"],
+            "remaining_days": act["remaining_days"],
+            "archived_reason": cand.archived_reason or "",
             "hr_calibrated_score": cand.hr_calibrated_score,
             "hr_decision": cand.hr_decision or "",
             "hr_note": cand.hr_note or "",
@@ -1022,9 +1136,20 @@ def _execute_tool(
         if not all_jds:
             return {"ok": False, "error": "当前系统暂无岗位 JD，请先把岗位 JD 发给我建立岗位后再分析简历。"}
 
-        # Smart multi-JD disambiguation: if no JD was specified AND no active JD is locked AND >= 2 JDs exist,
-        # pre-match all JDs, stage pending resume, push interactive JD selection Card 2.0, and ask HR!
-        if not jd_kw and not settings.feishu_active_jd_id.strip() and len(all_jds) >= 2:
+        active_jds = [j for j in all_jds if (j.status or "active") == "active"]
+        if not jd_kw and not active_jds:
+            return {
+                "ok": False,
+                "error": "当前没有处于「招聘中」的活跃岗位 JD（已有岗位均已招满结束或暂停），请先发一份新岗位 JD 或重新开启对应岗位！",
+            }
+
+        # Smart multi-JD disambiguation: if no JD was specified AND no active JD is locked AND >= 2 ACTIVE JDs exist,
+        # pre-match active JDs only, stage pending resume, push interactive JD selection Card 2.0, and ask HR!
+        locked_active = (
+            settings.feishu_active_jd_id.strip()
+            and any(j.id == settings.feishu_active_jd_id.strip() for j in active_jds)
+        )
+        if not jd_kw and not locked_active and len(active_jds) >= 2:
             from backend.services.feishu_ws import stage_pending_resume_for_jd_selection
 
             return stage_pending_resume_for_jd_selection(
@@ -1155,6 +1280,8 @@ def _execute_tool(
         cand.semantic_similarity = float(result["evaluation"].get("semantic_similarity", 0.0))
         cand.grounding_rate = float(result["evaluation"].get("grounding_rate", 1.0))
         cand.recommendation = result["evaluation"].get("recommendation", "待评估")
+        cand.last_contacted_at = datetime.now(timezone.utc)
+        cand.archived_reason = ""
         db.commit()
         db.refresh(cand)
         remember_chat_context(chat_key, candidate_id=cand.id, candidate_name=cand.name, jd_id=jd.id)
@@ -1228,10 +1355,15 @@ def _execute_tool(
             cand.hr_note = hr_note
             changes.append(f"HR备注：{hr_note}")
 
+        cand.last_contacted_at = datetime.now(timezone.utc)
+        if cand.pipeline_status not in ("rejected", "expired"):
+            cand.archived_reason = ""
+
         db.commit()
         db.refresh(cand)
         remember_chat_context(chat_key, candidate_id=cand.id, candidate_name=cand.name, jd_id=cand.jd_id)
 
+        fill_status = check_jd_fill_status(db, jd) if cand.pipeline_status == "offer" and jd else None
         bitable_synced = False
         bitable_record_id = cand.feishu_record_id or ""
         if jd and settings.feishu_auto_sync_bitable and settings.is_feishu_bitable_configured:
@@ -1239,7 +1371,7 @@ def _execute_tool(
             bitable_synced = bt_log.status == "success"
             bitable_record_id = cand.feishu_record_id or ""
 
-        return {
+        resp: dict[str, Any] = {
             "ok": True,
             "candidate_id": cand.id,
             "name": cand.name,
@@ -1253,6 +1385,9 @@ def _execute_tool(
             "bitable_synced": bitable_synced,
             "bitable_record_id": bitable_record_id,
         }
+        if fill_status is not None:
+            resp["jd_fill_status"] = fill_status
+        return resp
 
     if tool_name == "batch_update_candidates":
         new_status = _normalize_pipeline_status(str(args.get("new_pipeline_status") or ""))
@@ -1285,8 +1420,12 @@ def _execute_tool(
         if not targets:
             return {"ok": True, "updated_count": 0, "message": "未找到符合条件的候选人，未改动任何记录。"}
 
+        now_utc = datetime.now(timezone.utc)
         for c in targets:
             c.pipeline_status = new_status
+            c.last_contacted_at = now_utc
+            if new_status not in ("rejected", "expired"):
+                c.archived_reason = ""
         db.commit()
 
         new_lbl = PIPELINE_STATUS_LABELS.get(new_status, new_status)
@@ -1540,10 +1679,13 @@ def _execute_tool(
             return {"ok": False, "error": "岗位 JD 内容过短（少于 20 字），请提供岗位职责或任职要求。"}
         title_hint = str(args.get("title") or "").strip() or None
         dept_hint = str(args.get("department") or "").strip() or None
+        headcount = max(1, int(args.get("headcount") or 1))
         parsed, _trace = parse_job_description(raw_jd, title_hint, dept_hint)
         jd = JobDescription(
             title=title_hint or parsed.title,
             department=dept_hint or parsed.department,
+            status="active",
+            headcount=headcount,
             raw_text=raw_jd,
             parsed_json=json.dumps(parsed.model_dump(), ensure_ascii=False),
             source_filename="飞书对话识别建岗",
@@ -1560,9 +1702,9 @@ def _execute_tool(
             except Exception:
                 pass
 
-        top_talent = recommend_existing_candidates_for_jd(db, jd, top_k=3)
+        # Clean JD creation: do NOT auto-mine the talent pool unless HR explicitly asks!
         card = build_jd_created_card(
-            jd, parsed.model_dump(), top_talent, is_active=(settings.feishu_active_jd_id == jd.id)
+            jd, parsed.model_dump(), top_talent=None, is_active=(settings.feishu_active_jd_id == jd.id)
         )
         push_interactive_card(
             db,
@@ -1578,14 +1720,63 @@ def _execute_tool(
             "jd_id": jd.id,
             "title": jd.title,
             "department": jd.department,
+            "status": jd.status,
+            "status_label": JD_STATUS_LABELS.get(jd.status, "招聘中"),
+            "headcount": jd.headcount,
             "must_have_skills": parsed.must_have_skills[:8],
             "nice_to_have_skills": parsed.nice_to_have_skills[:5],
             "min_years": parsed.min_years,
             "education_requirement": parsed.education_requirement,
             "set_as_active": set_active,
-            "top_talent_rediscovery": top_talent,
-            "message": f"已成功识别并建立新岗位 JD「{jd.title}」（{jd.department}），并从现有人才库发现 {len(top_talent)} 位跨岗匹配人选。",
+            "message": f"已成功识别并建立新岗位 JD「{jd.title}」（{jd.department} · 状态：招聘中 · 计划招 {headcount} 人）。如需从活跃人才库按需捞人，直接告诉我即可。",
         }
+
+    if tool_name == "update_job_status":
+        jd_kw = str(args.get("jd_keyword") or "").strip()
+        jd_id_arg = str(args.get("jd_id") or "").strip() or ("" if jd_kw else str(bucket.get("last_jd_id") or ""))
+        jd = _resolve_jd_by_keyword(db, jd_kw, jd_id_arg)
+        if not jd:
+            return {"ok": False, "error": "未找到目标岗位 JD，请先提供岗位名称关键词或查看岗位列表。"}
+        target_st = str(args.get("status") or "closed").strip().lower()
+        hc_arg = args.get("headcount")
+        res = update_jd_lifecycle_status(
+            db,
+            jd,
+            status=target_st,
+            close_reason=str(args.get("close_reason") or ""),
+            headcount=int(hc_arg) if hc_arg is not None else None,
+        )
+        remember_chat_context(chat_key, jd_id=jd.id)
+        lock_note = "（已自动解除默认筛岗锁定，不再接收新简历直筛）" if res.get("released_active_lock") else ""
+        reason_note = f" · 原因：{res['close_reason']}" if res.get("close_reason") else ""
+        res["message"] = (
+            f"已将岗位「{res['title']}」状态更新为「{res['status_label']}」"
+            f"（录用进度 {res['hired_count']}/{res['headcount']}）{reason_note}{lock_note}。"
+        )
+        return res
+
+    if tool_name == "manage_talent_lifecycle":
+        act_name = str(args.get("action") or "inspect").strip().lower()
+        ttl_arg = args.get("ttl_days")
+        ttl_val = int(ttl_arg) if ttl_arg is not None else None
+        if act_name == "reactivate":
+            cand, err = _resolve_candidate(
+                db,
+                candidate_id=str(args.get("candidate_id") or ""),
+                name=str(args.get("name") or ""),
+                fallback_candidate_id=fallback_cid,
+            )
+            if err or not cand:
+                return err or {"ok": False, "error": "请指明需要重新激活的候选人姓名或 ID。"}
+            res = reactivate_candidate_talent(
+                db,
+                cand,
+                target_status=str(args.get("target_status") or "talent_pool"),
+                note=str(args.get("note") or ""),
+            )
+            remember_chat_context(chat_key, candidate_id=cand.id, candidate_name=cand.name, jd_id=cand.jd_id)
+            return res
+        return sweep_expired_talent_pool(db, ttl_days=ttl_val, dry_run=(act_name != "sweep"))
 
     if tool_name == "clear_active_job":
         settings.feishu_active_jd_id = ""
@@ -2108,6 +2299,55 @@ def _run_deterministic_agent_fallback(
         res = _call("clear_active_job", {})
         return f"✅ {res['message']}", tools_used
 
+    # 0c-2. Active Lifecycle Management: JD close/pause/reopen & Talent Pool TTL inspect/sweep/reactivate
+    if any(k in text for k in ("重新激活", "激活候选人", "恢复活跃")) or (mentioned_name and "激活" in text):
+        res = _call("manage_talent_lifecycle", {"action": "reactivate", "name": mentioned_name, "target_status": "talent_pool"})
+        return (f"✅ {res['message']}" if res.get("ok") else f"⚠️ {res.get('error')}"), tools_used
+
+    if any(k in text for k in ("人才库巡检", "活跃度巡检", "快过期", "即将失效", "超时失效", "过期人才", "清理人才库", "淘汰机制", "时间淘汰", "失效候选人")) or (
+        any(k in text for k in ("清理", "淘汰", "巡检")) and any(k in text for k in ("人才库", "过期", "超期", "半年", "90天", "失效"))
+    ):
+        ttl_override = None
+        m_days = re.search(r"(\d+)\s*天", text)
+        if m_days:
+            ttl_override = int(m_days.group(1))
+        elif "半年" in text or "6个月" in text or "六个月" in text:
+            ttl_override = 180
+        elif "3个月" in text or "三个月" in text:
+            ttl_override = 90
+        is_sweep = any(k in text for k in ("清理", "执行淘汰", "归档", "自动淘汰", "清掉")) and "预演" not in text
+        call_args: dict[str, Any] = {"action": "sweep" if is_sweep else "inspect"}
+        if ttl_override is not None:
+            call_args["ttl_days"] = ttl_override
+        res = _call("manage_talent_lifecycle", call_args)
+        if res.get("ok"):
+            exp_lines = ""
+            if res.get("expired_candidates"):
+                exp_lines += "\n• 超期清单：" + "、".join(
+                    f"{c['name']}({c['inactive_days']}天未动)" for c in res["expired_candidates"][:6]
+                )
+            if res.get("expiring_soon_candidates"):
+                exp_lines += "\n• 即将过期：" + "、".join(
+                    f"{c['name']}(剩{c['remaining_days']}天)" for c in res["expiring_soon_candidates"][:6]
+                )
+            return f"🧹 {res['message']}{exp_lines}", tools_used
+        return f"⚠️ {res.get('error') or '人才库巡检失败'}", tools_used
+
+    if any(k in text for k in ("关闭岗位", "结束招聘", "招满了", "招到人了", "已招满", "暂停招聘", "暂停岗位", "重新开启", "重启招聘", "恢复招聘")) or (
+        any(k in text for k in ("关闭", "结束", "暂停", "重启", "开启")) and any(k in text for k in ("岗位", "jd", "JD", "招聘"))
+    ):
+        if any(k in text for k in ("重新开启", "重启", "恢复招聘", "开启")):
+            target_jd_st = "active"
+            reason = "重新开启招聘"
+        elif "暂停" in text:
+            target_jd_st = "paused"
+            reason = "暂停招聘"
+        else:
+            target_jd_st = "closed"
+            reason = "已招满结束"
+        res = _call("update_job_status", {"jd_keyword": mentioned_jd_kw, "status": target_jd_st, "close_reason": reason})
+        return (f"✅ {res['message']}" if res.get("ok") else f"⚠️ {res.get('error')}"), tools_used
+
     # 0d. Candidate comparison
     if any(k in text for k in ("对比", "比较", "PK", "pk")):
         all_names = [c.name for c in db.query(Candidate).order_by(Candidate.overall_score.desc()).all() if c.name and c.name in text]
@@ -2144,21 +2384,14 @@ def _run_deterministic_agent_fallback(
         res = _call("draft_candidate_outreach", {"name": mentioned_name, "outreach_type": otype, "jd_keyword": mentioned_jd_kw})
         return (res["draft_text"] if res.get("ok") else f"⚠️ {res.get('error')}"), tools_used
 
-    # 1a. Auto-detect pasted JD text -> create new JobDescription!
+    # 1a. Auto-detect pasted JD text -> create new JobDescription cleanly (no unsolicited talent mining)!
     if len(text) >= 40 and classify_uploaded_document("", text)["doc_type"] == "jd":
         res = _call("create_job_description", {"raw_text": text, "set_as_active": False})
         if res.get("ok"):
-            talent_lines = ""
-            if res.get("top_talent_rediscovery"):
-                talent_lines = "\n🔍 **现有人才库跨岗捞人推荐**：\n" + "\n".join(
-                    f"• **{t['name']}**（原投「{t['source_jd_title']}」）— 预估 **{t['estimated_score']:.1f}/10（{t['match_pct']}%）**"
-                    for t in res["top_talent_rediscovery"]
-                )
             return (
                 f"📋 {res['message']}\n"
                 f"• 必备技能：{', '.join(res.get('must_have_skills') or []) or '已解析'}\n"
-                f"• 经验/学历：{res.get('min_years', 0)}年+ / {res.get('education_requirement') or '不限'}"
-                f"{talent_lines}",
+                f"• 经验/学历：{res.get('min_years', 0)}年+ / {res.get('education_requirement') or '不限'}",
                 tools_used,
             )
         return f"⚠️ 建岗失败：{res.get('error')}", tools_used
@@ -2311,7 +2544,11 @@ def _run_deterministic_agent_fallback(
         res = _call("update_candidate_record", upd_args)
         if res.get("ok"):
             bt_str = "（已原地回写飞书多维表格）" if res.get("bitable_synced") else ""
-            replies.append(f"✅ 已更新 **{res['name']}**：{'；'.join(res['changes'])}{bt_str}")
+            fill_hint = ""
+            fill = res.get("jd_fill_status")
+            if isinstance(fill, dict) and fill.get("headcount_reached"):
+                fill_hint = f"\n🎉 提醒：岗位「**{fill['jd_title']}**」已达计划录用人数（{fill['hired_count']}/{fill['headcount']}），如需结束招聘可直接回复「关闭 {fill['jd_title']}」！"
+            replies.append(f"✅ 已更新 **{res['name']}**：{'；'.join(res['changes'])}{bt_str}{fill_hint}")
         else:
             replies.append(f"⚠️ {res.get('error')}")
 
@@ -2381,9 +2618,14 @@ def _build_agent_system_prompt(db: Session, chat_key: str, operator_open_id: str
         .first()
     )
 
+    all_jds = db.query(JobDescription).all()
+    active_jd_cnt = sum(1 for j in all_jds if (j.status or "active") == "active")
+    closed_jd_cnt = sum(1 for j in all_jds if (j.status or "active") == "closed")
     ctx_lines = [
         f"- 当前北京时间：{now.strftime('%Y-%m-%d %H:%M')}（{weekday_cn}，Asia/Shanghai）",
-        f"- 筛岗模式：{'已锁定默认岗位「' + active_jd.title + '」' if (locked_jd and active_jd) else '智能多岗匹配反问模式（未锁定默认岗位，收简历会反问选岗）'}",
+        f"- 岗位活跃状态：招聘中 {active_jd_cnt} 个 / 已招满结束 {closed_jd_cnt} 个（共 {len(all_jds)} 个）",
+        f"- 人才库时间淘汰机制：默认有效期 {settings.talent_pool_ttl_days} 天（超时自动归档为「超时失效归档」，按需捞人自动跳过失效候选人）",
+        f"- 筛岗模式：{'已锁定默认岗位「' + active_jd.title + '」' if (locked_jd and active_jd) else '智能多岗匹配反问模式（未锁定默认岗位，仅对照招聘中的活跃岗位反问选岗）'}",
         f"- 飞书实时多维表格：{'已绑定开启自动原地维护' if settings.is_feishu_bitable_configured else '未绑定'}",
         f"- 飞书企业应用状态：{'Live 在线' if settings.is_feishu_app_configured else '演示沙盒模式'}",
         f"- 当前对话用户 open_id：{operator_open_id or '未知'}",
@@ -2408,20 +2650,22 @@ def _build_agent_system_prompt(db: Session, chat_key: str, operator_open_id: str
 
     return (
         "你是 **HirePilot AI 飞书自进化智能招聘 Agent**，正在飞书私聊/群聊中直接为 HR 与面试官服务。\n"
-        "你可以调用工具完成：自动识别岗位 JD 建岗并跨岗捞人、未定岗简历多岗预匹配反问、完整简历解析打分、"
-        "生成 3 类飞书云文档报告（题本/综合录用评审单/招聘汇总报告）、实时原地维护飞书多维表格、"
+        "你可以调用工具完成：自动识别岗位 JD 建岗、管理岗位活跃生命周期（招聘中/暂停/招满关闭）、"
+        "未定岗简历多活跃岗预匹配反问、完整简历解析打分、人才库时间淘汰巡检与重新激活（及按需跨岗捞人）、"
+        "生成 3 类飞书云文档报告（题本/综合录用评审单/招聘汇总报告）、实时原地维护 20 列飞书多维表格、"
         "飞书日历忙闲查询/约面/改期/取消、沉淀与检索长期组织记忆、驱动数据飞轮（校准/好题点赞踩/五维权重重算）、"
         "候选人横向对比与起草面试邀约/拒信话术。\n\n"
         "【当前实时上下文】\n"
         + "\n".join(ctx_lines)
         + mem_block
         + "\n\n【严格工作原则】\n"
-        "1. **绝不编造数据**：任何候选人分数、状态、云文档链接、视频会议链接、空闲时段、飞轮数据都必须通过调用工具获取真实结果。\n"
-        "2. **自动识别 JD 与简历**：用户发来一段岗位职责/任职要求时调用 `create_job_description` 建岗并回报人才库跨岗捞人结果；用户发来简历且未指明岗位时，若当前处于未锁定默认岗位模式，调用 `analyze_resume_text` 或 `match_resume_to_jds` 列出 Top 匹配岗位及匹配度反问用户；若用户接着回复“选第1个/用XX岗”，立即调用 `confirm_pending_resume_jd` 完成深度评估。\n"
-        "3. **主动沉淀长期记忆与驱动飞轮**：当用户表达长期用人偏好（如“以后重点看…”）、面试习惯（如“周三下午不约面”）时，主动调用 `save_org_memory` 持久化保存；修改 HR 校准分/点赞踩题目/调整岗位权重后，告知用户数据飞轮已同步更新。\n"
-        "4. **多步自主编排**：如果用户一句话包含多个动作，请依次调用所有对应工具把事情一步办妥。\n"
-        "5. **时间精确换算与约面**：依据「当前北京时间」将相对时间准确换算为 `YYYY-MM-DD HH:MM`；若用户未定具体时间先查 `check_calendar_freebusy`；若日历工具返回 `permission_missing=true`，如实提示需在飞书后台开通 `calendar:calendar` 权限。\n"
-        "6. **回复风格**：简洁清晰、面向飞书聊天阅读，关键链接完整贴出，统一使用 0–10 分制。"
+        "1. **绝不编造数据**：任何候选人分数、状态、活跃度天数、云文档链接、视频会议链接、空闲时段、飞轮数据都必须通过调用工具获取真实结果。\n"
+        "2. **干净建岗 & 按需捞人**：用户发来岗位职责/任职要求时调用 `create_job_description` 建岗即可，**绝不要**主动顺带调用 `recommend_candidates_for_jd` 捞人；仅当用户明确提出「从人才库捞人」时才按需调用（且只推荐活跃有效期内的人才）。\n"
+        "3. **岗位与人才库活跃生命周期管理**：仅「招聘中」的活跃岗位参与简历多岗反问与自动筛岗；当某位候选人状态更新为 `offer` 且工具返回 `jd_fill_status.headcount_reached=true` 时，主动提示 HR 岗位已招满并询问是否调用 `update_job_status` 关闭结束招聘；用户查询人才库过期/巡检/清理/激活时调用 `manage_talent_lifecycle`。\n"
+        "4. **未定岗简历智能反问**：用户发来简历且未指明岗位、未锁定默认岗位时，调用 `analyze_resume_text` 或 `match_resume_to_jds` 列出最匹配的活跃岗位及匹配度反问用户；用户回复“选第1个/用XX岗”时立即调用 `confirm_pending_resume_jd` 完成深度评估。\n"
+        "5. **主动沉淀长期记忆与驱动飞轮**：用户表达长期用人偏好或约面习惯时调用 `save_org_memory` 持久化保存；修改 HR 校准分/点赞踩题目/调整岗位权重后，告知用户数据飞轮已同步更新。\n"
+        "6. **多步自主编排与精确约面**：一句话包含多个动作时依次调用所有工具；依据「当前北京时间」将相对时间准确换算为 `YYYY-MM-DD HH:MM`；若用户未定具体时间先查 `check_calendar_freebusy`。\n"
+        "7. **回复风格**：简洁清晰、面向飞书聊天阅读，关键链接完整贴出，统一使用 0–10 分制。"
     )
 
 

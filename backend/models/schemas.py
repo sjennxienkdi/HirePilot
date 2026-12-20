@@ -269,23 +269,41 @@ class HarnessStepTrace(BaseModel):
 class JDCreateRequest(BaseModel):
     title: Optional[str] = None
     department: Optional[str] = None
+    headcount: int = Field(default=1, ge=1, le=500)
     raw_text: str = Field(..., min_length=20)
 
 
 class JDUpdateRequest(BaseModel):
     title: Optional[str] = None
     department: Optional[str] = None
+    headcount: Optional[int] = Field(default=None, ge=1, le=500)
     raw_text: str = Field(..., min_length=20)
 
 
+class JDStatusUpdateRequest(BaseModel):
+    status: Literal["active", "paused", "closed"]
+    headcount: Optional[int] = Field(default=None, ge=1, le=500)
+    close_reason: str = Field(default="", max_length=200)
+
+
+class TalentSweepRequest(BaseModel):
+    ttl_days: Optional[int] = Field(default=None, ge=7, le=365)
+    dry_run: bool = False
+
+
+class CandidateReactivateRequest(BaseModel):
+    target_status: Literal["screened", "talent_pool", "advance_interview"] = "talent_pool"
+    note: str = Field(default="", max_length=300)
+
+
 class CandidateStatusUpdate(BaseModel):
-    pipeline_status: Literal["screened", "advance_interview", "interviewing", "talent_pool", "rejected", "offer"]
+    pipeline_status: Literal["screened", "advance_interview", "interviewing", "talent_pool", "expired", "rejected", "offer"]
     note: Optional[str] = ""
 
 
 class CandidateBatchStatusUpdate(BaseModel):
     candidate_ids: list[str] = Field(..., min_length=1, max_length=100)
-    pipeline_status: Literal["screened", "advance_interview", "interviewing", "talent_pool", "rejected", "offer"]
+    pipeline_status: Literal["screened", "advance_interview", "interviewing", "talent_pool", "expired", "rejected", "offer"]
 
 
 class InterviewStartRequest(BaseModel):

@@ -126,11 +126,13 @@ def process_incoming_feishu_jd_file(
     event_id: str = "",
     set_as_active: bool = False,
 ) -> dict[str, Any]:
-    """Parse an uploaded JD file/text in Feishu, persist a new JobDescription, rediscover talent, and reply Card 2.0."""
+    """Parse an uploaded JD file/text in Feishu, persist a new active JobDescription, and reply Card 2.0 cleanly."""
     parsed, _trace = parse_job_description(doc_text)
     jd = JobDescription(
         title=parsed.title,
         department=parsed.department,
+        status="active",
+        headcount=1,
         raw_text=doc_text.strip(),
         parsed_json=json.dumps(parsed.model_dump(), ensure_ascii=False),
         source_filename=filename or "飞书发送JD",
@@ -146,9 +148,9 @@ def process_incoming_feishu_jd_file(
         except Exception:
             pass
 
-    top_talent = recommend_existing_candidates_for_jd(db, jd, top_k=3)
+    # Clean JD creation: do NOT auto-mine the talent pool unless HR explicitly asks!
     card_payload = build_jd_created_card(
-        jd, parsed.model_dump(), top_talent, is_active=(settings.feishu_active_jd_id == jd.id)
+        jd, parsed.model_dump(), top_talent=None, is_active=(settings.feishu_active_jd_id == jd.id)
     )
 
     if mode == "live" and settings.is_feishu_app_configured:
@@ -182,15 +184,10 @@ def process_incoming_feishu_jd_file(
         )
 
     if chat_id or operator:
-        talent_summary = (
-            "；现有人才库匹配 Top 候选人：" + "、".join(f"{t['name']}({t['estimated_score']:.1f}/10)" for t in top_talent)
-            if top_talent
-            else ""
-        )
         remember_chat_context(
             chat_id or f"op:{operator}",
             jd_id=jd.id,
-            system_note=f"已自动识别并新建岗位 JD「{jd.title}」（ID: {jd.id}，部门：{jd.department}）{talent_summary}。",
+            system_note=f"已自动识别并新建岗位 JD「{jd.title}」（ID: {jd.id}，部门：{jd.department}，状态：招聘中）。",
         )
 
     return {
@@ -199,7 +196,8 @@ def process_incoming_feishu_jd_file(
         "jd_id": jd.id,
         "jd_title": jd.title,
         "department": jd.department,
-        "top_talent_matches": top_talent,
+        "status": jd.status,
+        "headcount": jd.headcount,
         "card_log_id": card_log.id,
     }
 
@@ -408,8 +406,19 @@ def process_incoming_feishu_resume_file(
             reply_im_message(reply_message_id, text=f"⚠️ {err}")
         return {"ok": False, "error": err}
 
-    # Step 2: If no default JD is explicitly locked AND >= 2 JDs exist -> pre-match & ask HR with options!
-    if not force_direct_screen and not jd_id.strip() and not settings.feishu_active_jd_id.strip() and len(all_jds) >= 2:
+    active_jds = [j for j in all_jds if (j.status or "active") == "active"]
+    if not force_direct_screen and not jd_id.strip() and not active_jds:
+        err = "当前没有处于「招聘中」的活跃岗位 JD（已有岗位均已招满结束或暂停），请先发送新岗位 JD 或让我重新开启对应岗位！"
+        if mode == "live" and reply_message_id:
+            reply_im_message(reply_message_id, text=f"⚠️ {err}")
+        return {"ok": False, "error": err}
+
+    # Step 2: If no active default JD is explicitly locked AND >= 2 ACTIVE JDs exist -> pre-match & ask HR with options!
+    locked_active = (
+        settings.feishu_active_jd_id.strip()
+        and any(j.id == settings.feishu_active_jd_id.strip() for j in active_jds)
+    )
+    if not force_direct_screen and not jd_id.strip() and not locked_active and len(active_jds) >= 2:
         return stage_pending_resume_for_jd_selection(
             db,
             filename=doc.filename,
@@ -422,9 +431,9 @@ def process_incoming_feishu_resume_file(
             event_id=event_id,
         )
 
-    jd = resolve_feishu_active_jd(db, jd_id_override=jd_id)
+    jd = resolve_feishu_active_jd(db, jd_id_override=jd_id, active_only=not bool(jd_id.strip()))
     if not jd:
-        jd = all_jds[0]
+        jd = active_jds[0] if active_jds else all_jds[0]
 
     candidate_id = f"cand_{uuid.uuid4().hex[:10]}"
     _save_resume_bytes(candidate_id, doc.filename, raw_bytes)
@@ -644,13 +653,18 @@ def dispatch_feishu_im_message_payload(
                 try:
                     peek_doc = extract_document(file_name, raw_bytes)
                     peek_cls = classify_uploaded_document(peek_doc.filename, peek_doc.text)
-                    jd_count = db.query(JobDescription).count()
+                    all_peek_jds = db.query(JobDescription).all()
+                    active_peek_jds = [j for j in all_peek_jds if (j.status or "active") == "active"]
+                    locked_active = (
+                        settings.feishu_active_jd_id.strip()
+                        and any(j.id == settings.feishu_active_jd_id.strip() for j in active_peek_jds)
+                    )
                     if peek_cls["doc_type"] == "jd":
                         reply_im_message(
                             message_id,
-                            text=f"📋 识别到你发送的是**岗位 JD 文件**「{file_name}」，正在结构化建岗并扫描现有人才库匹配人选...",
+                            text=f"📋 识别到你发送的是**岗位 JD 文件**「{file_name}」，正在结构化解析并建立新岗位 JD...",
                         )
-                    elif settings.feishu_active_jd_id.strip() or jd_count <= 1:
+                    elif locked_active or len(active_peek_jds) == 1:
                         active_jd = resolve_feishu_active_jd(db)
                         jd_hint = f"「{active_jd.title}」" if active_jd else "当前岗位"
                         reply_im_message(

@@ -15,6 +15,12 @@ export interface JobDescriptionItem {
   id: string;
   title: string;
   department: string;
+  status?: 'active' | 'paused' | 'closed' | string;
+  status_label?: string;
+  headcount?: number;
+  hired_count?: number;
+  close_reason?: string;
+  closed_at?: string;
   raw_text: string;
   parsed: ParsedJD;
   custom_weights?: Record<string, number>;
@@ -126,6 +132,13 @@ export interface CandidateItem {
   recommendation: string;
   pipeline_status: string;
   pipeline_status_label: string;
+  activity_state?: 'active' | 'expiring_soon' | 'expired' | 'hired' | 'archived' | string;
+  activity_label?: string;
+  inactive_days?: number;
+  remaining_days?: number;
+  ttl_days?: number;
+  archived_reason?: string;
+  last_contacted_at?: string;
   feishu_record_id: string;
   feishu_doc_url?: string;
   feishu_doc_token?: string;

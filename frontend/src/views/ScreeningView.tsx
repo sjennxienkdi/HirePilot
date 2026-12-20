@@ -101,6 +101,9 @@ export function ScreeningView({
   const [expandedQ, setExpandedQ] = useState<number | null>(1);
   const [pushingFeishu, setPushingFeishu] = useState(false);
   const [creatingDoc, setCreatingDoc] = useState(false);
+  const [updatingJdStatus, setUpdatingJdStatus] = useState(false);
+  const [sweepingTalent, setSweepingTalent] = useState(false);
+  const [reactivatingCandId, setReactivatingCandId] = useState('');
 
   // Candidate list search/filter & batch ops
   const [candSearch, setCandSearch] = useState('');
@@ -691,11 +694,64 @@ export function ScreeningView({
 
   const handleStatusChange = async (cand: CandidateItem, status: string) => {
     try {
-      await api.updateCandidateStatus(cand.id, status);
+      const res: any = await api.updateCandidateStatus(cand.id, status);
       await onRefresh();
-      onToast(`已更新「${cand.name}」的招聘流程状态`, 'success');
+      if (res?.jd_fill_status?.headcount_reached) {
+        onToast(
+          `已更新「${cand.name}」为录用！岗位「${res.jd_fill_status.jd_title}」已招满（${res.jd_fill_status.hired_count}/${res.jd_fill_status.headcount}），可点击上方「结束招聘」关闭岗位`,
+          'success',
+        );
+      } else {
+        onToast(`已更新「${cand.name}」的招聘流程状态`, 'success');
+      }
     } catch (err: any) {
       onToast(err.message, 'error');
+    }
+  };
+
+  const handleUpdateJdStatus = async (status: 'active' | 'paused' | 'closed') => {
+    if (!activeJd) return;
+    setUpdatingJdStatus(true);
+    try {
+      const reason = status === 'closed' ? '已招满结束' : status === 'paused' ? '暂缓招聘' : '';
+      const res = await api.updateJdStatus(activeJd.id, { status, close_reason: reason });
+      await onRefresh();
+      onToast(
+        `已将岗位「${activeJd.title}」设为「${res.status_label}」${
+          res.released_active_lock ? '（已自动解除飞书默认筛岗锁定）' : ''
+        }`,
+        'success',
+      );
+    } catch (err: any) {
+      onToast(err.message || '更新岗位状态失败', 'error');
+    } finally {
+      setUpdatingJdStatus(false);
+    }
+  };
+
+  const handleSweepExpiredTalent = async () => {
+    setSweepingTalent(true);
+    try {
+      const res = await api.sweepExpiredTalent({ dry_run: false });
+      await onRefresh();
+      onToast(res.message, res.archived_now_count > 0 ? 'success' : 'info');
+    } catch (err: any) {
+      onToast(err.message || '人才库活跃度巡检失败', 'error');
+    } finally {
+      setSweepingTalent(false);
+    }
+  };
+
+  const handleReactivateCandidate = async (cand: CandidateItem) => {
+    setReactivatingCandId(cand.id);
+    try {
+      const res = await api.reactivateCandidate(cand.id, { target_status: 'talent_pool' });
+      await onRefresh();
+      onToast(res.message || `已重新激活「${cand.name}」并重置活跃期`, 'success');
+    } catch (err: any) {
+      onToast(err.message || '重新激活候选人失败', 'error');
+    } finally {
+      setReactivatingCandId('');
     }
   };
 
@@ -786,6 +842,7 @@ export function ScreeningView({
                 {jds.length === 0 && <option value="">暂无岗位 JD（请新建或加载演示包）</option>}
                 {jds.map((j) => (
                   <option key={j.id} value={j.id}>
+                    {j.status === 'closed' ? '[已招满结束] ' : j.status === 'paused' ? '[暂停] ' : '[招聘中] '}
                     {j.title}（{j.candidate_count} 份简历）
                   </option>
                 ))}
@@ -877,6 +934,66 @@ export function ScreeningView({
         {/* Parsed JD Requirements Ribbon */}
         {activeJd && (
           <div className="mt-4 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200/80 bg-slate-50/90 px-3.5 py-2 text-xs">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-semibold text-slate-700">岗位活跃状态：</span>
+                <span
+                  className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-[11px] font-semibold ring-1 ${
+                    activeJd.status === 'closed'
+                      ? 'bg-zinc-100 text-zinc-700 ring-zinc-300'
+                      : activeJd.status === 'paused'
+                      ? 'bg-amber-50 text-amber-800 ring-amber-200'
+                      : 'bg-emerald-50 text-emerald-700 ring-emerald-200'
+                  }`}
+                >
+                  {activeJd.status_label || (activeJd.status === 'closed' ? '已招满结束' : activeJd.status === 'paused' ? '暂停招聘' : '招聘中')}
+                </span>
+                <span className="text-[11px] text-slate-500">
+                  录用进度 {activeJd.hired_count ?? 0} / {activeJd.headcount ?? 1} 人
+                  {activeJd.status === 'closed' ? '（已自动退出飞书简历路由与多岗反问）' : ''}
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {(activeJd.status || 'active') === 'active' ? (
+                  <>
+                    <button
+                      type="button"
+                      disabled={updatingJdStatus}
+                      onClick={() => handleUpdateJdStatus('paused')}
+                      className="rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1 text-[11px] font-semibold text-amber-800 hover:bg-amber-100 disabled:opacity-50"
+                    >
+                      暂停招聘
+                    </button>
+                    <button
+                      type="button"
+                      disabled={updatingJdStatus}
+                      onClick={() => handleUpdateJdStatus('closed')}
+                      className="rounded-lg bg-slate-800 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-slate-900 disabled:opacity-50"
+                    >
+                      招满结束招聘
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={updatingJdStatus}
+                    onClick={() => handleUpdateJdStatus('active')}
+                    className="rounded-lg bg-emerald-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
+                  >
+                    重新开启招聘
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={sweepingTalent}
+                  onClick={handleSweepExpiredTalent}
+                  title="清理人才库/待评审中超过活跃有效期（默认90天）的候选人并同步飞书多维表格"
+                  className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-100 disabled:opacity-50"
+                >
+                  {sweepingTalent ? '巡检清理中...' : '清理超时失效人才'}
+                </button>
+              </div>
+            </div>
             <div className="flex flex-wrap items-center gap-2 rounded-xl bg-slate-50/80 px-3.5 py-2.5 text-xs">
               <span className="font-semibold text-slate-700">JD 结构化基线：</span>
               <span className="rounded bg-white px-2 py-0.5 text-slate-600 ring-1 ring-slate-200">
@@ -1085,6 +1202,7 @@ export function ScreeningView({
                 <option value="interviewing">面试中</option>
                 <option value="offer">建议录用</option>
                 <option value="talent_pool">人才库</option>
+                <option value="expired">超时失效归档</option>
                 <option value="rejected">暂不合适</option>
               </select>
             </div>
@@ -1222,6 +1340,19 @@ export function ScreeningView({
                           <span className="rounded-md bg-indigo-50 px-1.5 py-0.5 text-indigo-700">
                             {cand.questions.length > 0 ? `${cand.questions.length} 题` : '按需出题'}
                           </span>
+                          {cand.activity_label && (
+                            <span
+                              className={`rounded-md px-1.5 py-0.5 font-medium ${
+                                cand.activity_state === 'expired'
+                                  ? 'bg-zinc-100 text-zinc-600'
+                                  : cand.activity_state === 'expiring_soon'
+                                  ? 'bg-amber-100 text-amber-800'
+                                  : 'bg-emerald-50 text-emerald-700'
+                              }`}
+                            >
+                              {cand.activity_label}
+                            </span>
+                          )}
                         </div>
                       </div>
                     </div>
@@ -1252,6 +1383,29 @@ export function ScreeningView({
                           status={activeCandidate.pipeline_status}
                           label={activeCandidate.pipeline_status_label}
                         />
+                        {activeCandidate.activity_label && (
+                          <span
+                            className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-medium ring-1 ${
+                              activeCandidate.activity_state === 'expired'
+                                ? 'bg-zinc-100 text-zinc-600 ring-zinc-300'
+                                : activeCandidate.activity_state === 'expiring_soon'
+                                ? 'bg-amber-50 text-amber-800 ring-amber-200'
+                                : 'bg-emerald-50 text-emerald-700 ring-emerald-200'
+                            }`}
+                          >
+                            {activeCandidate.activity_label}
+                          </span>
+                        )}
+                        {(activeCandidate.pipeline_status === 'expired' || activeCandidate.activity_state === 'expiring_soon') && (
+                          <button
+                            type="button"
+                            disabled={reactivatingCandId === activeCandidate.id}
+                            onClick={() => handleReactivateCandidate(activeCandidate)}
+                            className="rounded-full bg-brand-50 px-2.5 py-0.5 text-xs font-semibold text-brand-700 ring-1 ring-brand-200 hover:bg-brand-100 disabled:opacity-50"
+                          >
+                            {reactivatingCandId === activeCandidate.id ? '激活中...' : '🔄 重新激活'}
+                          </button>
+                        )}
                         <span className="inline-flex items-center gap-1 rounded-full bg-violet-50 px-2.5 py-0.5 text-xs font-medium text-violet-700">
                           <ShieldCheck className="h-3.5 w-3.5" />
                           评分引文核验 {Math.round(activeCandidate.grounding_rate * 100)}%

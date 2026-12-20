@@ -62,6 +62,7 @@ from backend.models.orm import Candidate, FeishuEventLog, HiringFeedback, Interv
 from backend.models.schemas import (
     CandidateBatchStatusUpdate,
     CandidateCalibrationRequest,
+    CandidateReactivateRequest,
     CandidateStatusUpdate,
     FeishuActiveJDRequest,
     FeishuAgentChatRequest,
@@ -75,6 +76,7 @@ from backend.models.schemas import (
     InterviewMessageRequest,
     InterviewStartRequest,
     JDCreateRequest,
+    JDStatusUpdateRequest,
     JDUpdateRequest,
     JDWeightsUpdateRequest,
     LarkCLIAgendaRequest,
@@ -86,6 +88,7 @@ from backend.models.schemas import (
     QuestionFeedbackRequest,
     TTSRequest,
     TalentSearchRequest,
+    TalentSweepRequest,
     VectorSearchRequest,
 )
 from backend.prompts.templates import INTERVIEWER_PERSONAS, list_personas_public, list_prompts_public
@@ -130,6 +133,14 @@ from backend.services.lark_cli import (
     schedule_interview_via_cli,
     send_im_summary_via_cli,
 )
+from backend.services.lifecycle import (
+    JD_STATUS_LABELS,
+    check_jd_fill_status,
+    compute_candidate_activity,
+    reactivate_candidate_talent,
+    sweep_expired_talent_pool,
+    update_jd_lifecycle_status,
+)
 from backend.services.sample_data import (
     SAMPLE_DIR,
     SAMPLE_JDS,
@@ -147,6 +158,14 @@ async def lifespan(_app: FastAPI):
     # Pre-generate real PDF/DOCX sample resumes under sample_data/ on startup
     try:
         ensure_sample_files_generated()
+    except Exception:
+        pass
+    # Run lightweight startup talent-pool TTL hygiene sweep (archives candidates untouched > TALENT_POOL_TTL_DAYS)
+    try:
+        from backend.core import database as db_module
+
+        with db_module.SessionLocal() as startup_db:
+            sweep_expired_talent_pool(startup_db, dry_run=False)
     except Exception:
         pass
     # Auto-connect official Feishu WebSocket Long Connection when App credentials are present
@@ -270,12 +289,19 @@ def _recalculate_jd_candidates_with_weights(
     return len(updated_ids)
 
 
-def _serialize_jd(jd: JobDescription, candidate_count: int = 0) -> dict[str, Any]:
+def _serialize_jd(jd: JobDescription, candidate_count: int = 0, hired_count: int = 0) -> dict[str, Any]:
     active_weights, has_custom_weights = get_jd_active_weights(jd)
+    st = jd.status or "active"
     return {
         "id": jd.id,
         "title": jd.title,
         "department": jd.department,
+        "status": st,
+        "status_label": JD_STATUS_LABELS.get(st, "招聘中"),
+        "headcount": max(1, int(jd.headcount or 1)),
+        "hired_count": hired_count,
+        "close_reason": jd.close_reason or "",
+        "closed_at": _iso_utc(jd.closed_at) if jd.closed_at else "",
         "raw_text": jd.raw_text,
         "parsed": json.loads(jd.parsed_json or "{}"),
         "custom_weights": active_weights,
@@ -287,6 +313,7 @@ def _serialize_jd(jd: JobDescription, candidate_count: int = 0) -> dict[str, Any
 
 
 def _serialize_candidate(c: Candidate, include_raw: bool = False) -> dict[str, Any]:
+    act = compute_candidate_activity(c)
     data: dict[str, Any] = {
         "id": c.id,
         "jd_id": c.jd_id,
@@ -312,6 +339,13 @@ def _serialize_candidate(c: Candidate, include_raw: bool = False) -> dict[str, A
         "recommendation": c.recommendation,
         "pipeline_status": c.pipeline_status,
         "pipeline_status_label": PIPELINE_STATUS_LABELS.get(c.pipeline_status, c.pipeline_status),
+        "activity_state": act["activity_state"],
+        "activity_label": act["activity_label"],
+        "inactive_days": act["inactive_days"],
+        "remaining_days": act["remaining_days"],
+        "ttl_days": act["ttl_days"],
+        "archived_reason": c.archived_reason or "",
+        "last_contacted_at": _iso_utc(c.last_contacted_at) if c.last_contacted_at else "",
         "feishu_record_id": c.feishu_record_id,
         "feishu_doc_url": c.feishu_doc_url or "",
         "feishu_doc_token": c.feishu_doc_token or "",
@@ -648,7 +682,8 @@ def list_jds(db: Session = Depends(get_db)):
     items = []
     for jd in jds:
         cnt = db.query(Candidate).filter(Candidate.jd_id == jd.id).count()
-        items.append(_serialize_jd(jd, candidate_count=cnt))
+        hired = db.query(Candidate).filter(Candidate.jd_id == jd.id, Candidate.pipeline_status == "offer").count()
+        items.append(_serialize_jd(jd, candidate_count=cnt, hired_count=hired))
     return {"items": items}
 
 
@@ -658,6 +693,8 @@ def create_jd(req: JDCreateRequest, db: Session = Depends(get_db)):
     jd = JobDescription(
         title=req.title.strip() if req.title and req.title.strip() else parsed.title,
         department=req.department or parsed.department,
+        status="active",
+        headcount=req.headcount,
         raw_text=req.raw_text.strip(),
         parsed_json=json.dumps(parsed.model_dump(), ensure_ascii=False),
         source_filename="手动粘贴 / 编辑",
@@ -665,7 +702,7 @@ def create_jd(req: JDCreateRequest, db: Session = Depends(get_db)):
     db.add(jd)
     db.commit()
     db.refresh(jd)
-    return {"jd": _serialize_jd(jd, 0), "trace": trace.model_dump()}
+    return {"jd": _serialize_jd(jd, 0, 0), "trace": trace.model_dump()}
 
 
 @app.post("/api/jds/upload", dependencies=[Depends(require_api_auth)])
@@ -704,14 +741,34 @@ def update_jd(jd_id: str, req: JDUpdateRequest, db: Session = Depends(get_db)):
     parsed, trace = parse_job_description(req.raw_text, req.title, req.department)
     jd.title = req.title.strip() if req.title and req.title.strip() else parsed.title
     jd.department = (req.department or "").strip() or parsed.department
+    if req.headcount is not None:
+        jd.headcount = req.headcount
     jd.raw_text = req.raw_text.strip()
     jd.parsed_json = json.dumps(parsed.model_dump(), ensure_ascii=False)
     db.commit()
     db.refresh(jd)
     jd_cands = db.query(Candidate).filter(Candidate.jd_id == jd.id).all()
+    hired_cnt = sum(1 for c in jd_cands if c.pipeline_status == "offer")
     if jd.title != old_title and jd_cands:
         schedule_live_bitable_upsert([c.id for c in jd_cands], reason="岗位名称变更")
-    return {"ok": True, "jd": _serialize_jd(jd, len(jd_cands)), "trace": trace.model_dump()}
+    return {"ok": True, "jd": _serialize_jd(jd, len(jd_cands), hired_cnt), "trace": trace.model_dump()}
+
+
+@app.patch("/api/jds/{jd_id}/status", dependencies=[Depends(require_api_auth)])
+def update_jd_status(jd_id: str, req: JDStatusUpdateRequest, db: Session = Depends(get_db)):
+    """Transition a JobDescription between active (招聘中), paused (暂停招聘), and closed (已招满结束)."""
+    jd = db.query(JobDescription).filter(JobDescription.id == jd_id).first()
+    if not jd:
+        raise HTTPException(status_code=404, detail="指定的岗位 JD 不存在")
+    res = update_jd_lifecycle_status(
+        db,
+        jd,
+        status=req.status,
+        close_reason=req.close_reason,
+        headcount=req.headcount,
+    )
+    cnt = db.query(Candidate).filter(Candidate.jd_id == jd.id).count()
+    return {**res, "jd": _serialize_jd(jd, cnt, res["hired_count"])}
 
 
 @app.delete("/api/jds/{jd_id}", dependencies=[Depends(require_api_auth)])
@@ -1029,8 +1086,12 @@ def batch_update_candidate_status(
     rows = db.query(Candidate).filter(Candidate.id.in_(req.candidate_ids)).all()
     if not rows:
         raise HTTPException(status_code=404, detail="未找到可更新的候选人")
+    now_utc = datetime.now(timezone.utc)
     for cand in rows:
         cand.pipeline_status = req.pipeline_status
+        cand.last_contacted_at = now_utc
+        if req.pipeline_status not in ("rejected", "expired"):
+            cand.archived_reason = ""
     db.commit()
     status_label = PIPELINE_STATUS_LABELS.get(req.pipeline_status, req.pipeline_status)
     schedule_live_bitable_upsert([c.id for c in rows], reason=f"批量状态->{status_label}")
@@ -1052,11 +1113,39 @@ def update_candidate_status(
     if not cand:
         raise HTTPException(status_code=404, detail="未找到该候选人")
     cand.pipeline_status = req.pipeline_status
+    cand.last_contacted_at = datetime.now(timezone.utc)
+    if req.pipeline_status not in ("rejected", "expired"):
+        cand.archived_reason = ""
     db.commit()
     db.refresh(cand)
+    jd = db.query(JobDescription).filter(JobDescription.id == cand.jd_id).first()
+    fill_status = check_jd_fill_status(db, jd) if req.pipeline_status == "offer" and jd else None
     status_label = PIPELINE_STATUS_LABELS.get(req.pipeline_status, req.pipeline_status)
     schedule_live_bitable_upsert([cand.id], reason=f"流程推进->{status_label}")
-    return {"candidate": _serialize_candidate(cand)}
+    resp: dict[str, Any] = {"candidate": _serialize_candidate(cand)}
+    if fill_status is not None:
+        resp["jd_fill_status"] = fill_status
+    return resp
+
+
+@app.post("/api/lifecycle/sweep-talent", dependencies=[Depends(require_api_auth)])
+def sweep_talent_pool_endpoint(req: TalentSweepRequest, db: Session = Depends(get_db)):
+    """Inspect or archive candidates sitting untouched in `talent_pool`/`screened` past TTL days."""
+    return sweep_expired_talent_pool(db, ttl_days=req.ttl_days, dry_run=req.dry_run)
+
+
+@app.post("/api/candidates/{candidate_id}/reactivate", dependencies=[Depends(require_api_auth)])
+def reactivate_candidate_endpoint(
+    candidate_id: str,
+    req: CandidateReactivateRequest,
+    db: Session = Depends(get_db),
+):
+    """Reactivate an expired or dormant candidate and reset their activity TTL window."""
+    cand = db.query(Candidate).filter(Candidate.id == candidate_id).first()
+    if not cand:
+        raise HTTPException(status_code=404, detail="未找到该候选人")
+    res = reactivate_candidate_talent(db, cand, target_status=req.target_status, note=req.note)
+    return {**res, "candidate": _serialize_candidate(cand)}
 
 
 @app.delete("/api/candidates/{candidate_id}", dependencies=[Depends(require_api_auth)])
@@ -1779,6 +1868,7 @@ def feishu_status(db: Session = Depends(get_db)):
     bitable_rows = []
     for c in candidates:
         ev = json.loads(c.evaluation_json or "{}")
+        act = compute_candidate_activity(c)
         bitable_rows.append(
             {
                 "candidate_id": c.id,
@@ -1794,6 +1884,9 @@ def feishu_status(db: Session = Depends(get_db)):
                 "recommendation": c.recommendation,
                 "pipeline_status": c.pipeline_status,
                 "pipeline_status_label": PIPELINE_STATUS_LABELS.get(c.pipeline_status, c.pipeline_status),
+                "activity_state": act["activity_state"],
+                "activity_label": act["activity_label"],
+                "remaining_days": act["remaining_days"],
                 "matched_skills": ev.get("matched_skills", [])[:5],
                 "synced": bool(c.feishu_record_id),
             }
@@ -1891,6 +1984,8 @@ def feishu_set_active_jd(req: FeishuActiveJDRequest, db: Session = Depends(get_d
         jd = db.query(JobDescription).filter(JobDescription.id == req.jd_id.strip()).first()
         if not jd:
             raise HTTPException(status_code=404, detail="指定的岗位 JD 不存在")
+        if (jd.status or "active") != "active":
+            raise HTTPException(status_code=400, detail="该岗位当前已暂停或已招满结束，请先重新开启招聘后再设为默认筛岗岗位")
         settings.feishu_active_jd_id = jd.id
         try:
             persist_env_values({"FEISHU_ACTIVE_JD_ID": jd.id})
@@ -2279,6 +2374,7 @@ def get_settings_view(db: Session = Depends(get_db)):
         "feishu_enable_ws": settings.feishu_enable_ws,
         "feishu_auto_doc_on_advance": settings.feishu_auto_doc_on_advance,
         "feishu_auto_sync_bitable": settings.feishu_auto_sync_bitable,
+        "talent_pool_ttl_days": settings.talent_pool_ttl_days,
         "feishu_ws_status": feishu_ws_manager.get_status(),
         "feishu_webhook_configured": settings.is_feishu_webhook_configured,
         "feishu_bitable_configured": settings.is_feishu_bitable_configured,

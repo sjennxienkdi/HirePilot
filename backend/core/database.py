@@ -43,6 +43,14 @@ def init_db() -> None:
             jd_cols = {row[1] for row in conn.execute(text("PRAGMA table_info(job_descriptions)")).fetchall()}
             if "custom_weights_json" not in jd_cols:
                 conn.execute(text("ALTER TABLE job_descriptions ADD COLUMN custom_weights_json TEXT DEFAULT '{}'"))
+            if "status" not in jd_cols:
+                conn.execute(text("ALTER TABLE job_descriptions ADD COLUMN status VARCHAR(24) DEFAULT 'active'"))
+            if "headcount" not in jd_cols:
+                conn.execute(text("ALTER TABLE job_descriptions ADD COLUMN headcount INTEGER DEFAULT 1"))
+            if "close_reason" not in jd_cols:
+                conn.execute(text("ALTER TABLE job_descriptions ADD COLUMN close_reason VARCHAR(255) DEFAULT ''"))
+            if "closed_at" not in jd_cols:
+                conn.execute(text("ALTER TABLE job_descriptions ADD COLUMN closed_at DATETIME"))
 
             cand_cols = {row[1] for row in conn.execute(text("PRAGMA table_info(candidates)")).fetchall()}
             if "hr_calibrated_score" not in cand_cols:
@@ -55,6 +63,10 @@ def init_db() -> None:
                 conn.execute(text("ALTER TABLE candidates ADD COLUMN feishu_doc_url VARCHAR(512) DEFAULT ''"))
             if "feishu_doc_token" not in cand_cols:
                 conn.execute(text("ALTER TABLE candidates ADD COLUMN feishu_doc_token VARCHAR(128) DEFAULT ''"))
+            if "last_contacted_at" not in cand_cols:
+                conn.execute(text("ALTER TABLE candidates ADD COLUMN last_contacted_at DATETIME"))
+            if "archived_reason" not in cand_cols:
+                conn.execute(text("ALTER TABLE candidates ADD COLUMN archived_reason VARCHAR(255) DEFAULT ''"))
 
 
 def get_db() -> Generator[Session, None, None]:

@@ -143,6 +143,53 @@ export const api = {
       method: 'DELETE',
     }),
 
+  updateJdStatus: (
+    jdId: string,
+    payload: { status: 'active' | 'paused' | 'closed'; headcount?: number; close_reason?: string },
+  ) =>
+    request<{
+      ok: boolean;
+      jd_id: string;
+      status: string;
+      status_label: string;
+      headcount: number;
+      hired_count: number;
+      released_active_lock?: boolean;
+      jd: JobDescriptionItem;
+    }>(`/api/jds/${jdId}/status`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
+  sweepExpiredTalent: (payload: { ttl_days?: number; dry_run?: boolean } = {}) =>
+    request<{
+      ok: boolean;
+      dry_run: boolean;
+      ttl_days: number;
+      expired_count: number;
+      archived_now_count: number;
+      expiring_soon_count: number;
+      message: string;
+    }>('/api/lifecycle/sweep-talent', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
+  reactivateCandidate: (
+    candidateId: string,
+    payload: { target_status?: 'screened' | 'talent_pool' | 'advance_interview'; note?: string } = {},
+  ) =>
+    request<{ ok: boolean; message: string; candidate: CandidateItem }>(
+      `/api/candidates/${candidateId}/reactivate`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      },
+    ),
+
   // Scenario 1: Screening
   uploadResumes: (
     jdId: string,
