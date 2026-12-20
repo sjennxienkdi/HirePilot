@@ -835,6 +835,51 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
+  // Feishu Open API Direct Video Meeting Booking (Web UI <-> Feishu Calendar & VC)
+  getFeishuMeetingSlots: (durationMinutes = 60, maxSlots = 4) =>
+    request<{
+      ok: boolean;
+      mode: string;
+      slots: Array<{ start: string; end: string; label: string }>;
+      duration_minutes: number;
+    }>(`/api/feishu/meetings/slots?duration_minutes=${durationMinutes}&max_slots=${maxSlots}`),
+
+  bookFeishuMeeting: (payload: {
+    candidate_id: string;
+    start_time: string;
+    end_time?: string;
+    duration_minutes?: number;
+    interviewer_name?: string;
+    notes?: string;
+    notify_feishu_chat?: boolean;
+    check_conflict?: boolean;
+  }) =>
+    request<{
+      ok: boolean;
+      mode: string;
+      executed_live: boolean;
+      event_id: string;
+      summary: string;
+      start_time: string;
+      end_time: string;
+      vc_url: string;
+      meeting_no: string;
+      app_link: string;
+      doc_url: string;
+      resume_url: string;
+      invited_ok?: boolean;
+      feishu_card_sent: boolean;
+      invitation_text: string;
+      pipeline_status: string;
+      pipeline_status_label: string;
+      message: string;
+      candidate?: CandidateItem;
+    }>('/api/feishu/meetings/book', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
   // Settings & Prompts
   getSettings: () => request<any>('/api/settings'),
   updateSettings: (patch: Record<string, any>) =>

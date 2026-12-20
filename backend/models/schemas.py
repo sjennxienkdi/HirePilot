@@ -386,6 +386,18 @@ class FeishuDocCreateRequest(BaseModel):
     chat_id: str = ""
 
 
+class FeishuBookMeetingRequest(BaseModel):
+    candidate_id: str
+    start_time: str = Field(..., min_length=8, max_length=64)
+    end_time: str = Field(default="", max_length=64)
+    duration_minutes: int = Field(default=60, ge=15, le=240)
+    interviewer_name: str = Field(default="面试官", max_length=80)
+    notes: str = Field(default="", max_length=500)
+    notify_feishu_chat: bool = True
+    chat_id: str = ""
+    check_conflict: bool = True
+
+
 class FeishuBitableBootstrapRequest(BaseModel):
     app_token: str = ""
     table_id: str = ""

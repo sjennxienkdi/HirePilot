@@ -3081,3 +3081,29 @@ def test_advance_interview_schedule_card_and_feishu_vc_booking(client: TestClien
         )
         assert res_quick["ok"] is True
         assert res_quick["booking_result"]["vc_url"] == "https://vc.feishu.cn/j/141160024"
+
+        # 4. Web UI REST endpoints (`/api/feishu/meetings/slots` & `/api/feishu/meetings/book`)
+        from backend import main as main_mod
+
+        monkeypatch.setattr(main_mod, "create_feishu_interview_event", _fake_book)
+        r_slots = client.get("/api/feishu/meetings/slots?duration_minutes=60&max_slots=4")
+        assert r_slots.status_code == 200
+        assert len(r_slots.json()["slots"]) == 4
+
+        r_book = client.post(
+            "/api/feishu/meetings/book",
+            json={
+                "candidate_id": cand.id,
+                "start_time": "2027-02-20T10:00",
+                "duration_minutes": 60,
+                "interviewer_name": "林婉",
+                "notify_feishu_chat": False,
+            },
+        )
+        assert r_book.status_code == 200
+        bdata = r_book.json()
+        assert bdata["ok"] is True
+        assert bdata["vc_url"] == "https://vc.feishu.cn/j/141160024"
+        assert bdata["meeting_no"] == "141 160 024"
+        assert "141 160 024" in bdata["invitation_text"]
+        assert "https://vc.feishu.cn/j/141160024" in bdata["invitation_text"]

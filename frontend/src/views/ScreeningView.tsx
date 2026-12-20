@@ -28,6 +28,7 @@ import {
   Search,
   FileCheck2,
   ExternalLink,
+  Video,
 } from 'lucide-react';
 import { api } from '../api';
 import type { CandidateItem, FlywheelInsights, JobDescriptionItem, ScreeningStreamEvent } from '../types';
@@ -37,6 +38,7 @@ import {
   ScoreRing,
   VerificationBadge,
 } from '../components/ScoreBadge';
+import { ScheduleMeetingModal } from '../components/ScheduleMeetingModal';
 
 interface Props {
   jds: JobDescriptionItem[];
@@ -75,6 +77,7 @@ export function ScreeningView({
   const [deletingJd, setDeletingJd] = useState(false);
 
   const [confirmDeleteCandidate, setConfirmDeleteCandidate] = useState<CandidateItem | null>(null);
+  const [meetingTarget, setMeetingTarget] = useState<CandidateItem | null>(null);
   const [deletingCandidate, setDeletingCandidate] = useState(false);
 
   const [uploading, setUploading] = useState(false);
@@ -701,6 +704,9 @@ export function ScreeningView({
           `已更新「${cand.name}」为录用！岗位「${res.jd_fill_status.jd_title}」已招满（${res.jd_fill_status.hired_count}/${res.jd_fill_status.headcount}），可点击上方「结束招聘」关闭岗位`,
           'success',
         );
+      } else if (status === 'advance_interview') {
+        onToast(`已将「${cand.name}」推进正式面试，可直接选时间预定飞书视频会议！`, 'success');
+        setMeetingTarget(cand);
       } else {
         onToast(`已更新「${cand.name}」的招聘流程状态`, 'success');
       }
@@ -1463,6 +1469,14 @@ export function ScreeningView({
                       生成飞书云文档题本
                     </button>
                   )}
+                  <button
+                    type="button"
+                    onClick={() => setMeetingTarget(activeCandidate)}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3 py-2 text-xs font-semibold text-white shadow-sm transition hover:bg-indigo-700"
+                  >
+                    <Video className="h-3.5 w-3.5" />
+                    预约飞书会议
+                  </button>
                   <button
                     type="button"
                     onClick={() => handleOpenResumePreview(activeCandidate)}
@@ -2466,6 +2480,13 @@ export function ScreeningView({
           </div>
         </div>
       )}
+      <ScheduleMeetingModal
+        candidate={meetingTarget}
+        jdTitle={activeJd?.title}
+        onClose={() => setMeetingTarget(null)}
+        onBooked={onRefresh}
+        onToast={onToast}
+      />
     </div>
   );
 }

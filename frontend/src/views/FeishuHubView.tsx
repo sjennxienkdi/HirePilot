@@ -25,10 +25,12 @@ import {
   Zap,
   Database,
   KeyRound,
+  Video,
 } from 'lucide-react';
 import { api } from '../api';
 import type { FeishuChatItem, FeishuEventLogItem, FeishuWsStatus, JobDescriptionItem } from '../types';
 import { PipelineStatusPill } from '../components/ScoreBadge';
+import { ScheduleMeetingModal } from '../components/ScheduleMeetingModal';
 
 interface Props {
   jds?: JobDescriptionItem[];
@@ -78,6 +80,10 @@ export function FeishuHubView({ jds = [], onRefreshGlobal, onToast }: Props) {
   const [clickingAction, setClickingAction] = useState<string>('');
   const [syncingAll, setSyncingAll] = useState(false);
   const [updatingRowId, setUpdatingRowId] = useState<string>('');
+  const [meetingTarget, setMeetingTarget] = useState<{
+    candidate: { id: string; jd_id: string; name: string; overall_score: number };
+    jdTitle: string;
+  } | null>(null);
   const [updatingJdId, setUpdatingJdId] = useState<string>('');
   const [showClosedBitableRows, setShowClosedBitableRows] = useState<boolean>(false);
   const [collapsedJdGroups, setCollapsedJdGroups] = useState<Record<string, boolean>>({});
@@ -407,12 +413,28 @@ export function FeishuHubView({ jds = [], onRefreshGlobal, onToast }: Props) {
     }
   };
 
-  const handleInlineRowStatusChange = async (candidateId: string, candidateName: string, newStatus: string) => {
+  const handleInlineRowStatusChange = async (
+    row: { candidate_id: string; jd_id?: string; name: string; overall_score?: number; job_title?: string },
+    newStatus: string,
+  ) => {
+    const candidateId = row.candidate_id;
+    const candidateName = row.name;
     setUpdatingRowId(candidateId);
     try {
       const res = await api.updateCandidateStatus(candidateId, newStatus);
       await Promise.all([loadFeishu(), onRefreshGlobal()]);
-      if (statusData?.bitable_live && statusData?.auto_sync_bitable) {
+      if (newStatus === 'advance_interview') {
+        onToast(`已将「${candidateName}」推进正式面试，可直接选择时间预定飞书视频会议！`, 'success');
+        setMeetingTarget({
+          candidate: {
+            id: candidateId,
+            jd_id: row.jd_id || '',
+            name: candidateName,
+            overall_score: Number(row.overall_score || 0),
+          },
+          jdTitle: row.job_title || '',
+        });
+      } else if (statusData?.bitable_live && statusData?.auto_sync_bitable) {
         onToast(
           `已将「${candidateName}」更新为「${res.candidate.pipeline_status_label}」，正在原地回写飞书多维表格对应行！`,
           'success',
@@ -1525,7 +1547,7 @@ export function FeishuHubView({ jds = [], onRefreshGlobal, onToast }: Props) {
                               <select
                                 value={row.pipeline_status}
                                 disabled={updatingRowId === row.candidate_id}
-                                onChange={(e) => handleInlineRowStatusChange(row.candidate_id, row.name, e.target.value)}
+                                onChange={(e) => handleInlineRowStatusChange(row, e.target.value)}
                                 title="直接变更流程状态并自动原地回写飞书多维表格"
                                 className="rounded-md border border-slate-200 bg-white px-1.5 py-0.5 text-[10px] font-medium text-slate-600 outline-none hover:border-emerald-400 focus:border-emerald-500 disabled:opacity-50"
                               >
@@ -1537,6 +1559,25 @@ export function FeishuHubView({ jds = [], onRefreshGlobal, onToast }: Props) {
                                 <option value="offer">建议录用</option>
                                 <option value="rejected">淘汰归档</option>
                               </select>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setMeetingTarget({
+                                    candidate: {
+                                      id: row.candidate_id,
+                                      jd_id: row.jd_id || '',
+                                      name: row.name,
+                                      overall_score: Number(row.overall_score || 0),
+                                    },
+                                    jdTitle: row.job_title || '',
+                                  })
+                                }
+                                title="预定飞书视频面试会议并生成入会链接"
+                                className="inline-flex items-center gap-1 rounded-md bg-indigo-50 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-700 hover:bg-indigo-100"
+                              >
+                                <Video className="h-3 w-3" />
+                                约会议
+                              </button>
                             </div>
                           </td>
                           <td className="whitespace-nowrap px-2.5 py-3">
@@ -1923,6 +1964,15 @@ export function FeishuHubView({ jds = [], onRefreshGlobal, onToast }: Props) {
           ))}
         </div>
       </div>
+      <ScheduleMeetingModal
+        candidate={meetingTarget?.candidate || null}
+        jdTitle={meetingTarget?.jdTitle}
+        onClose={() => setMeetingTarget(null)}
+        onBooked={async () => {
+          await Promise.all([loadFeishu(), onRefreshGlobal()]);
+        }}
+        onToast={onToast}
+      />
     </div>
   );
 }

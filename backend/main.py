@@ -22,7 +22,7 @@ from typing import Any
 
 from urllib.parse import quote
 
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -68,6 +68,7 @@ from backend.models.schemas import (
     FeishuActiveJDRequest,
     FeishuAgentChatRequest,
     FeishuBitableBootstrapRequest,
+    FeishuBookMeetingRequest,
     FeishuChatOpsRequest,
     FeishuDocCreateRequest,
     FeishuPushRequest,
@@ -95,11 +96,15 @@ from backend.models.schemas import (
 from backend.prompts.templates import INTERVIEWER_PERSONAS, list_personas_public, list_prompts_public
 from backend.services.feishu import (
     PIPELINE_STATUS_LABELS,
+    _compute_quick_interview_slots,
+    _format_vc_meeting_no,
     bootstrap_bitable_table,
+    build_interview_booked_card,
     build_interview_report_card,
     build_screening_card,
-    ensure_candidate_feishu_resume_url,
     create_feishu_doc_via_openapi,
+    create_feishu_interview_event,
+    ensure_candidate_feishu_resume_url,
     handle_card_callback,
     handle_chatops_command,
     list_bot_chats,
@@ -109,6 +114,7 @@ from backend.services.feishu import (
     resolve_feishu_active_jd,
     schedule_live_bitable_delete,
     schedule_live_bitable_upsert,
+    send_im_message,
     sync_all_candidates_to_bitable,
     sync_candidate_to_bitable,
     test_feishu_app_connection,
@@ -2069,6 +2075,110 @@ def feishu_push_screening(req: FeishuPushRequest, db: Session = Depends(get_db))
         "mode": card_log.mode,
         "card_log": _serialize_feishu_log(card_log),
         "bitable_log": _serialize_feishu_log(bitable_log) if bitable_log else None,
+    }
+
+
+def _resolve_default_hr_open_id(db: Session) -> str:
+    """Best-effort lookup of HR's Feishu open_id from recent callbacks/agent logs so Web UI bookings invite HR's calendar."""
+    recent = (
+        db.query(FeishuEventLog)
+        .filter(FeishuEventLog.event_type.in_(["card_callback", "feishu_agent", "im_chatops"]))
+        .order_by(FeishuEventLog.created_at.desc())
+        .limit(15)
+        .all()
+    )
+    for row in recent:
+        for blob in (row.payload_json or "", row.response_json or ""):
+            m = re.search(r"ou_[a-zA-Z0-9]{10,}", blob)
+            if m:
+                return m.group(0)
+    return ""
+
+
+@app.get("/api/feishu/meetings/slots", dependencies=[Depends(require_api_auth)])
+def feishu_meeting_slots(
+    duration_minutes: int = Query(default=60, ge=15, le=240),
+    max_slots: int = Query(default=4, ge=1, le=8),
+    db: Session = Depends(get_db),
+):
+    """Query recommended conflict-free Feishu interview slots for the Web UI booking modal."""
+    hr_open_id = _resolve_default_hr_open_id(db) if settings.is_feishu_app_configured else ""
+    slots = _compute_quick_interview_slots(
+        db,
+        user_open_id=hr_open_id,
+        duration_minutes=duration_minutes,
+        max_slots=max_slots,
+    )
+    return {
+        "ok": True,
+        "mode": "live" if settings.is_feishu_app_configured else "simulated",
+        "slots": slots,
+        "duration_minutes": duration_minutes,
+    }
+
+
+@app.post("/api/feishu/meetings/book", dependencies=[Depends(require_api_auth)])
+def feishu_book_meeting(req: FeishuBookMeetingRequest, db: Session = Depends(get_db)):
+    """Create a real Feishu Calendar + Video Meeting (`https://vc.feishu.cn/j/...`) from the Web UI,
+    advance candidate status, sync Bitable, and optionally push the confirmation card to Feishu DM."""
+    cand = db.query(Candidate).filter(Candidate.id == req.candidate_id).first()
+    if not cand:
+        raise HTTPException(status_code=404, detail="候选人不存在")
+    jd = db.query(JobDescription).filter(JobDescription.id == cand.jd_id).first()
+    if not jd:
+        raise HTTPException(status_code=404, detail="关联岗位 JD 不存在")
+
+    hr_open_id = _resolve_default_hr_open_id(db) if settings.is_feishu_app_configured else ""
+    normalized_start = req.start_time.strip().replace("T", " ")[:16]
+    normalized_end = req.end_time.strip().replace("T", " ")[:16] if req.end_time.strip() else ""
+
+    res = create_feishu_interview_event(
+        db,
+        candidate=cand,
+        jd=jd,
+        start_str=normalized_start,
+        end_str=normalized_end,
+        duration_minutes=req.duration_minutes,
+        organizer_open_id=hr_open_id,
+        interviewer_name=req.interviewer_name.strip() or "面试官",
+        auto_create_doc=True,
+        notes=req.notes.strip(),
+        check_conflict=req.check_conflict,
+    )
+    if not res.get("ok"):
+        raise HTTPException(status_code=400, detail=str(res.get("message") or "预约飞书面试会议失败"))
+
+    vc_url = str(res.get("vc_url") or "").strip()
+    meeting_no = _format_vc_meeting_no(vc_url)
+    start_fmt = str(res.get("start_time") or normalized_start)
+    end_fmt = str(res.get("end_time") or normalized_end)
+
+    invite_lines = [
+        f"【面试邀请】{cand.name} 您好！诚邀您参加「{jd.title}」线上面试。",
+        f"• 面试时间：{start_fmt} ~ {end_fmt}（北京时间）",
+        "• 面试方式：飞书视频会议",
+    ]
+    if vc_url:
+        invite_lines.append(f"• 入会链接：{vc_url}" + (f"（会议号：{meeting_no}）" if meeting_no else ""))
+    invite_lines.append("请提前 5 分钟点击链接入会，期待与您交流！")
+    invitation_text = "\n".join(invite_lines)
+
+    feishu_card_sent = False
+    target_chat = (req.chat_id or settings.feishu_default_chat_id or "").strip()
+    if req.notify_feishu_chat and settings.is_feishu_app_configured and target_chat:
+        try:
+            booked_card = build_interview_booked_card(cand, jd, res)
+            send_res = send_im_message(target_chat, card=booked_card)
+            feishu_card_sent = bool(send_res.get("ok"))
+        except Exception:
+            feishu_card_sent = False
+
+    return {
+        **res,
+        "meeting_no": meeting_no,
+        "invitation_text": invitation_text,
+        "feishu_card_sent": feishu_card_sent,
+        "candidate": _serialize_candidate(cand),
     }
 
 
