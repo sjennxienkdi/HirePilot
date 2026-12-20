@@ -256,8 +256,30 @@ def _question_stage_bucket(q: dict[str, Any], idx: int, total: int) -> tuple[str
     return ("stage4", "阶段四：岗位 JD 必备技能问答（按技能大类去重 · 温和摸底）")
 
 
+def _md_table_cell(text: str, max_len: int = 68) -> str:
+    """Sanitize and clip text for crisp, single-screen Feishu Markdown tables."""
+    clean = _clip_card_text(text, max_len).replace("|", "／").replace("\n", " ")
+    return clean or "-"
+
+
+def _extract_concise_interview_focus(rationale: str) -> str:
+    """Extract a crisp 1-sentence positioning/interview-focus takeaway without dumping a 600-char wall of text."""
+    text = re.sub(r"^【Harness 确定性校准】[^。]*。", "", (rationale or "").strip()).strip()
+    if not text:
+        return ""
+    sentences = [s.strip() for s in re.split(r"(?<=[。！？])", text) if s.strip()]
+    if not sentences:
+        return _clip_card_text(text, 110)
+    # Prefer a positioning sentence + a suggestion sentence if available
+    pos_s = sentences[0]
+    adv_s = next((s for s in sentences[1:] if any(k in s for k in ("建议面试", "重点考察", "重点核验", "面试需", "复试"))), "")
+    if adv_s:
+        return _clip_card_text(f"{pos_s} {adv_s}", 135)
+    return _clip_card_text(pos_s, 110)
+
+
 def build_interview_guide_markdown(candidate: Candidate, jd: JobDescription) -> str:
-    """Compile a 5-stage first-round screening interview workbook on unified 0–10 scale for Feishu Cloud Docs."""
+    """Compile a scannable 5-stage first-round screening interview workbook on unified 0–10 scale for Feishu Cloud Docs."""
     eval_data = json.loads(candidate.evaluation_json or "{}")
     questions = json.loads(candidate.questions_json or "[]")
     grounding_pct = int(round(candidate.grounding_rate * 100))
@@ -265,37 +287,64 @@ def build_interview_guide_markdown(candidate: Candidate, jd: JobDescription) -> 
     resume_url = (getattr(candidate, "feishu_resume_url", "") or "").strip()
     resume_fname = (candidate.source_filename or f"{candidate.name}_简历原件").strip()
 
+    matched_skills = " / ".join((eval_data.get("matched_skills") or [])[:8]) or "暂无"
+    missing_skills = " / ".join((eval_data.get("missing_skills") or [])[:5]) or "无明显核心缺口"
+    strengths = eval_data.get("strengths") or []
+    red_flags = eval_data.get("red_flags") or []
+    concise_takeaway = _extract_concise_interview_focus(str(eval_data.get("detailed_rationale") or ""))
+    sem_sim = int(round(float(eval_data.get("semantic_similarity", candidate.semantic_similarity or 0))))
+
     lines = [
         f"# 五段式初面面试官题本 · {candidate.name}",
         "",
         f"> **应聘岗位**：{jd.title}（{jd.department}）",
-        f"> **AI 初筛匹配度**：**{candidate.overall_score:.1f} / 10** ｜ **推进建议**：{candidate.recommendation} ｜ **原文核验率**：{grounding_pct}%",
+        f"> **AI 初筛结论**：**{candidate.overall_score:.1f} / 10（{candidate.recommendation}）** ｜ 结构化契合 {sem_sim}% ｜ 原文核验率 {grounding_pct}%",
         *[f"> {pl}" for pl in profile_lines],
     ]
     if resume_url:
         lines.append(f"> **📎 简历原件**：[{resume_fname}（点击直接在飞书预览）]({resume_url})")
-    lines.extend(
-        [
-            "",
-            "## 一、AI 简历初筛评估与原文证据链",
-            eval_data.get("detailed_rationale", ""),
-            "",
-            "### 简历五维匹配与原文摘录（0–10 分制）",
-        ]
-    )
-    for dim in eval_data.get("dimensions", []):
-        badge = "✓原文核验" if dim.get("verification_status") == "verified" else "≈部分匹配"
-        lines.append(
-            f"- **{dim.get('dimension')}（{float(dim.get('score', 0)):.1f} / 10 · 权重{int(round(dim.get('weight', 0)*100))}% · {badge}）**：{dim.get('reasoning')}"
-        )
-        if dim.get("evidence_quote"):
-            lines.append(f"  - 原文摘录：「{dim.get('evidence_quote')}」")
 
-    red_flags = eval_data.get("red_flags", [])
+    lines.extend(["", "## 一、AI 初筛核心速览（30 秒掌握候选人）", ""])
+    if concise_takeaway:
+        lines.append(f"> **🎯 一句话定位**：{concise_takeaway}")
+        lines.append("")
+
+    lines.append(f"- **✅ 命中核心技能**：{matched_skills}")
+    lines.append(f"- **🔎 建议初面核验**：{missing_skills}")
+
+    if strengths:
+        lines.extend(["", "### ✨ 核心亮点"])
+        for st in strengths[:3]:
+            lines.append(f"- {_clip_card_text(str(st), 88)}")
+
     if red_flags:
-        lines.extend(["", "### 重点关注与初面核验清单"])
-        for rf in red_flags:
-            lines.append(f"- **[{rf.get('severity', 'medium').upper()}] {rf.get('category')}**：{rf.get('description')}")
+        lines.extend(["", "### ⚠️ 重点关注与初面核验清单"])
+        for rf in red_flags[:3]:
+            lines.append(
+                f"- **[{str(rf.get('severity', 'medium')).upper()}] {rf.get('category', '')}**："
+                f"{_clip_card_text(str(rf.get('description', '')), 96)}"
+            )
+
+    dims = eval_data.get("dimensions") or []
+    if dims:
+        lines.extend(
+            [
+                "",
+                "### 📊 简历五维匹配表（0–10 分制 · 原文溯源）",
+                "",
+                "| 评估维度 | 得分（权重） | 核验 | 核心依据简评 | 简历原文摘录 |",
+                "| :--- | :---: | :---: | :--- | :--- |",
+            ]
+        )
+        for dim in dims:
+            badge = "✓已核验" if dim.get("verification_status") == "verified" else "≈部分"
+            weight_pct = int(round(float(dim.get("weight", 0)) * 100))
+            quote_raw = str(dim.get("evidence_quote") or "").strip()
+            quote_cell = f"「{_md_table_cell(quote_raw, 42)}」" if quote_raw else "-"
+            lines.append(
+                f"| **{dim.get('dimension', '')}** | **{float(dim.get('score', 0)):.1f}** ({weight_pct}%) | {badge} "
+                f"| {_md_table_cell(str(dim.get('reasoning') or ''), 64)} | {quote_cell} |"
+            )
 
     lines.extend(
         [
@@ -391,28 +440,35 @@ def build_decision_packet_markdown(
             else []
         ),
         "",
-        "## 一、AI 简历初筛与原文证据链（0–10 分制）",
+        "## 一、AI 简历初筛核心速览（0–10 分制）",
         f"- **综合匹配分**：**{candidate.overall_score:.1f} / 10**（推荐结论：{candidate.recommendation} · 原文引文核验率：{int(round(candidate.grounding_rate * 100))}%）",
-        f"- **命中核心技能**：{', '.join(eval_data.get('matched_skills') or []) or '无'}",
-        f"- **缺失技能项**：{', '.join(eval_data.get('missing_skills') or []) or '无明显硬性缺口'}",
-        f"- **综合评语**：{eval_data.get('detailed_rationale', '')}",
+        f"- **命中核心技能**：{' / '.join((eval_data.get('matched_skills') or [])[:8]) or '无'}",
+        f"- **建议核验项**：{' / '.join((eval_data.get('missing_skills') or [])[:5]) or '无明显硬性缺口'}",
+        f"- **一句话定位**：{_extract_concise_interview_focus(str(eval_data.get('detailed_rationale') or ''))}",
         "",
-        "### 核心维度证据评估",
+        "### 📊 简历五维匹配表",
+        "",
+        "| 评估维度 | 得分（权重） | 核验 | 核心依据简评 | 简历原文摘录 |",
+        "| :--- | :---: | :---: | :--- | :--- |",
     ]
     for dim in eval_data.get("dimensions", []):
-        v_map = {"verified": "原文精确核验", "partial": "语义部分匹配", "unverified": "待人工复核"}
-        quote_clean = str(dim.get("evidence_quote", "")).replace("\n", " ")
+        v_map = {"verified": "✓已核验", "partial": "≈部分", "unverified": "待复核"}
+        quote_raw = str(dim.get("evidence_quote") or "").strip()
+        quote_cell = f"「{_md_table_cell(quote_raw, 42)}」" if quote_raw else "-"
         lines.append(
-            f"- **{dim.get('dimension')}（{float(dim.get('score', 0)):.1f} / 10 · 权重 {int(round(float(dim.get('weight', 0)) * 100))}% · {v_map.get(dim.get('verification_status', ''), '待核验')}）**：{dim.get('reasoning', '')}"
+            f"| **{dim.get('dimension', '')}** | **{float(dim.get('score', 0)):.1f}** ({int(round(float(dim.get('weight', 0)) * 100))}%) "
+            f"| {v_map.get(dim.get('verification_status', ''), '待核验')} "
+            f"| {_md_table_cell(str(dim.get('reasoning') or ''), 64)} | {quote_cell} |"
         )
-        if quote_clean:
-            lines.append(f"  - 原文摘录：「{quote_clean}」")
 
     red_flags = eval_data.get("red_flags", [])
     if red_flags:
-        lines.extend(["", "### 重点风险排查项（RedFlags）"])
-        for rf in red_flags:
-            lines.append(f"- **[{str(rf.get('severity', 'medium')).upper()}] {rf.get('category')}**：{rf.get('description')}")
+        lines.extend(["", "### ⚠️ 重点关注与风险核验"])
+        for rf in red_flags[:3]:
+            lines.append(
+                f"- **[{str(rf.get('severity', 'medium')).upper()}] {rf.get('category', '')}**："
+                f"{_clip_card_text(str(rf.get('description', '')), 96)}"
+            )
 
     if candidate.hr_calibrated_score is not None or candidate.hr_note or candidate.hr_decision:
         lines.extend(
