@@ -2214,13 +2214,36 @@ def sync_candidate_to_bitable(
     *,
     reason: str = "",
 ) -> FeishuEventLog:
-    """True in-place Upsert into Feishu Bitable (多维表格).
+    """True in-place Upsert into Feishu Bitable (多维表格) — Active Open JDs Only.
 
-    Matches each candidate to a single canonical row via:
-      1. Stored real `candidate.feishu_record_id` (`PUT /records/{record_id}`), self-healing if deleted remotely.
-      2. Remote lookup by `候选人ID` or `(候选人姓名, 应聘岗位)` -> binds `record_id` and updates in-place (`PUT`).
-      3. Inserts a new row (`POST`) ONLY when no matching row exists in Feishu Bitable.
+    Only candidates belonging to `active` (招聘中) JDs are maintained in the live Bitable.
+    If the candidate's JD is paused/closed, any existing Bitable row is cleanly removed while
+    retaining all data locally in SQLite.
     """
+    if (jd.status or "active") != "active":
+        old_rid = (candidate.feishu_record_id or "").strip()
+        deleted_remote = False
+        if _is_real_bitable_record_id(old_rid) and settings.is_feishu_bitable_configured:
+            del_res = delete_bitable_records([old_rid])
+            deleted_remote = bool(del_res.get("ok"))
+        if old_rid:
+            candidate.feishu_record_id = ""
+        log = FeishuEventLog(
+            event_type="bitable_sync",
+            direction="outbound",
+            mode="live" if settings.is_feishu_bitable_configured else "simulated",
+            candidate_id=candidate.id,
+            external_id="",
+            title=f"跳过非在招岗位写入 · {candidate.name}（岗位「{jd.title}」已暂停/关闭）",
+            status="success",
+            payload_json=json.dumps({"jd_id": jd.id, "jd_status": jd.status}, ensure_ascii=False),
+            response_json=json.dumps({"skipped_inactive_jd": True, "deleted_remote": deleted_remote}, ensure_ascii=False),
+        )
+        db.add(log)
+        db.commit()
+        db.refresh(log)
+        return log
+
     fields = _build_bitable_fields(
         db,
         candidate,
@@ -2383,14 +2406,16 @@ def sync_all_candidates_to_bitable(
     *,
     clean_blank_and_duplicates: bool = True,
 ) -> dict[str, Any]:
-    """Reconcile, deduplicate, clean blank rows, and in-place batch-upsert all candidates into Feishu Bitable.
+    """Reconcile, prune closed/paused JD rows, clean blank/duplicate rows, and in-place upsert ONLY active-JD candidates.
 
-    Guarantees 1 canonical row per candidate (matched by `record_id` -> `候选人ID` -> `(候选人姓名, 应聘岗位)`),
-    deletes Feishu's empty starter rows & accidental duplicate rows, removes unused default placeholder columns,
-    and updates every existing row in-place via `records/batch_update`.
+    Guarantees:
+    - Live Feishu Bitable displays ONLY currently open (`active` 招聘中) Job Descriptions.
+    - Rows belonging to paused/closed JDs are pruned from Bitable while preserved intact in SQLite.
+    - Newly inserted rows are clustered by `(应聘岗位, -简历匹配分)` so they stay cleanly organized even before grouping.
+    - Empty Feishu starter rows, duplicate rows, and unused placeholder columns (单选/日期/附件) are cleaned automatically.
     """
-    candidates = db.query(Candidate).order_by(Candidate.overall_score.desc()).all()
-    if not candidates:
+    all_candidates = db.query(Candidate).order_by(Candidate.overall_score.desc()).all()
+    if not all_candidates:
         return {
             "ok": True,
             "mode": "simulated",
@@ -2399,10 +2424,22 @@ def sync_all_candidates_to_bitable(
             "updated_count": 0,
             "cleaned_blank_count": 0,
             "deduped_count": 0,
+            "pruned_inactive_count": 0,
             "message": "暂无候选人需要同步",
         }
 
     jds_map = {j.id: j for j in db.query(JobDescription).all()}
+    active_jd_ids = {j.id for j in jds_map.values() if (j.status or "active") == "active"}
+    active_jd_titles = {j.title for j in jds_map.values() if j.id in active_jd_ids}
+    inactive_jd_titles = {j.title for j in jds_map.values() if j.id not in active_jd_ids} - active_jd_titles
+
+    candidates = [c for c in all_candidates if c.jd_id in active_jd_ids]
+    inactive_candidates = [c for c in all_candidates if c.jd_id not in active_jd_ids]
+    # Cluster rows by Job Description title, then descending match score
+    candidates.sort(
+        key=lambda c: (jds_map[c.jd_id].title if c.jd_id in jds_map else "", -float(c.overall_score or 0.0))
+    )
+
     completed_sessions: dict[str, InterviewSession] = {}
     for s in (
         db.query(InterviewSession)
@@ -2425,6 +2462,11 @@ def sync_all_candidates_to_bitable(
     if not settings.is_feishu_app_configured and not settings.is_feishu_bitable_configured:
         created_sim = 0
         updated_sim = 0
+        pruned_sim = 0
+        for ic in inactive_candidates:
+            if ic.feishu_record_id:
+                ic.feishu_record_id = ""
+                pruned_sim += 1
         for cand in candidates:
             if not cand.feishu_record_id:
                 cand.feishu_record_id = f"sim_rec_{cand.id[-6:]}"
@@ -2432,6 +2474,7 @@ def sync_all_candidates_to_bitable(
             else:
                 updated_sim += 1
         db.commit()
+        prune_note = f" · 撤下非在招岗位 {pruned_sim} 条" if pruned_sim else ""
         return {
             "ok": True,
             "mode": "simulated",
@@ -2440,8 +2483,9 @@ def sync_all_candidates_to_bitable(
             "updated_count": updated_sim,
             "cleaned_blank_count": 0,
             "deduped_count": 0,
+            "pruned_inactive_count": pruned_sim,
             "bitable_url": "",
-            "message": f"未配置飞书应用凭证，已原地同步 {len(candidates)} 条记录至沙盒演示表（新增 {created_sim} · 更新 {updated_sim}）",
+            "message": f"未配置飞书应用凭证，已仅同步在招岗位 {len(candidates)} 条记录至沙盒演示表（新增 {created_sim} · 更新 {updated_sim}{prune_note}）",
         }
 
     if settings.is_feishu_app_configured and not settings.is_feishu_bitable_configured:
@@ -2455,6 +2499,7 @@ def sync_all_candidates_to_bitable(
                 "updated_count": 0,
                 "cleaned_blank_count": 0,
                 "deduped_count": 0,
+                "pruned_inactive_count": 0,
                 "message": boot.get("message") or "自动新建飞书多维表格失败",
             }
 
@@ -2472,6 +2517,7 @@ def sync_all_candidates_to_bitable(
     updated_count = 0
     cleaned_blank_count = 0
     deduped_count = 0
+    pruned_inactive_count = 0
     removed_default_fields: list[str] = []
     headers = _feishu_headers()
     base_url = f"https://open.feishu.cn/open-apis/bitable/v1/apps/{app_token}/tables/{table_id}/records"
@@ -2511,6 +2557,7 @@ def sync_all_candidates_to_bitable(
             to_update: list[Candidate] = []
             to_create: list[Candidate] = []
             local_cand_ids = {c.id for c in candidates}
+            inactive_cand_ids = {c.id for c in inactive_candidates}
             local_name_jd_keys: set[tuple[str, str]] = set()
 
             for cand in candidates:
@@ -2547,11 +2594,29 @@ def sync_all_candidates_to_bitable(
                         cand.feishu_record_id = ""
                     to_create.append(cand)
 
-            # Identify duplicate remote rows belonging to already-matched local candidates
+            # Identify remote rows belonging to closed/paused JDs and withdraw them from the active Bitable
+            inactive_rec_ids: list[str] = []
+            for ic in inactive_candidates:
+                if _is_real_bitable_record_id(ic.feishu_record_id):
+                    if not remote_recs or ic.feishu_record_id in remote_by_rec_id:
+                        inactive_rec_ids.append(ic.feishu_record_id)
+                ic.feishu_record_id = ""
+            if remote_by_rec_id:
+                for rid, rec in remote_by_rec_id.items():
+                    if rid in claimed_rec_ids or rid in inactive_rec_ids:
+                        continue
+                    rf = rec.get("fields") or {}
+                    cid_val = _bitable_text_val(rf.get("候选人ID"))
+                    jd_val = _bitable_text_val(rf.get("应聘岗位"))
+                    if (cid_val and cid_val in inactive_cand_ids) or (jd_val and jd_val in inactive_jd_titles):
+                        inactive_rec_ids.append(rid)
+
+            # Identify duplicate remote rows belonging to already-matched active candidates
             dup_rec_ids: list[str] = []
             if clean_blank_and_duplicates and remote_by_rec_id:
+                inactive_set = set(inactive_rec_ids)
                 for rid, rec in remote_by_rec_id.items():
-                    if rid in claimed_rec_ids:
+                    if rid in claimed_rec_ids or rid in inactive_set:
                         continue
                     rf = rec.get("fields") or {}
                     cid_val = _bitable_text_val(rf.get("候选人ID"))
@@ -2560,6 +2625,10 @@ def sync_all_candidates_to_bitable(
                     if (cid_val and cid_val in local_cand_ids) or (name_val and (name_val, jd_val) in local_name_jd_keys):
                         dup_rec_ids.append(rid)
 
+            if inactive_rec_ids:
+                pruned_inactive_count = _delete_bitable_records_with_client(
+                    client, headers, app_token, table_id, inactive_rec_ids
+                )
             if clean_blank_and_duplicates:
                 if blank_rec_ids:
                     cleaned_blank_count = _delete_bitable_records_with_client(
@@ -2585,7 +2654,7 @@ def sync_all_candidates_to_bitable(
                     raise RuntimeError(f"批量原地更新记录失败: {data}")
                 updated_count += len(batch)
 
-            # Batch create ONLY truly new candidates (chunks of 100)
+            # Batch create ONLY truly new active-JD candidates (chunks of 100)
             for i in range(0, len(to_create), 100):
                 batch = to_create[i : i + 100]
                 body = {"records": [{"fields": _build_fields(c)} for c in batch]}
@@ -2600,6 +2669,8 @@ def sync_all_candidates_to_bitable(
                         created_count += 1
 
         extras: list[str] = []
+        if pruned_inactive_count:
+            extras.append(f"撤下非在招岗位行 {pruned_inactive_count} 条")
         if cleaned_blank_count:
             extras.append(f"清理空白行 {cleaned_blank_count} 条")
         if deduped_count:
@@ -2613,13 +2684,14 @@ def sync_all_candidates_to_bitable(
             direction="outbound",
             mode="live",
             external_id=app_token,
-            title=f"全量原地校准飞书多维表格 · 更新 {updated_count} / 新增 {created_count}{extra_str}",
+            title=f"全量原地校准飞书多维表格（仅在招岗位）· 更新 {updated_count} / 新增 {created_count}{extra_str}",
             status="success",
-            payload_json=json.dumps({"total": len(candidates)}, ensure_ascii=False),
+            payload_json=json.dumps({"active_total": len(candidates), "inactive_total": len(inactive_candidates)}, ensure_ascii=False),
             response_json=json.dumps(
                 {
                     "created": created_count,
                     "updated": updated_count,
+                    "pruned_inactive_count": pruned_inactive_count,
                     "cleaned_blank_count": cleaned_blank_count,
                     "deduped_count": deduped_count,
                     "removed_default_fields": removed_default_fields,
@@ -2636,13 +2708,14 @@ def sync_all_candidates_to_bitable(
             "synced_count": created_count + updated_count,
             "created_count": created_count,
             "updated_count": updated_count,
+            "pruned_inactive_count": pruned_inactive_count,
             "cleaned_blank_count": cleaned_blank_count,
             "deduped_count": deduped_count,
             "removed_default_fields": removed_default_fields,
             "bitable_url": bitable_url,
             "message": (
-                f"飞书多维表格原地校准同步完成！已原地更新 {updated_count} 条、补写 {created_count} 条"
-                f"{extra_str}（后续每次推进/面试/校准/删除均自动原地实时更新）"
+                f"飞书多维表格原地校准完成（仅保留在招岗位）！已更新 {updated_count} 条、补写 {created_count} 条"
+                f"{extra_str}（关闭/暂停岗位自动撤下行，重开自动恢复；在飞书视图点一次「分组 → 应聘岗位」即可永久保持按岗分组）"
             ),
         }
     except Exception as exc:
@@ -2664,6 +2737,7 @@ def sync_all_candidates_to_bitable(
             "synced_count": created_count + updated_count,
             "created_count": created_count,
             "updated_count": updated_count,
+            "pruned_inactive_count": pruned_inactive_count,
             "cleaned_blank_count": cleaned_blank_count,
             "deduped_count": deduped_count,
             "bitable_url": bitable_url,
@@ -2672,10 +2746,34 @@ def sync_all_candidates_to_bitable(
 
 
 def _upsert_candidates_batch_live(db: Session, candidates: list[Candidate], *, reason: str = "") -> None:
-    """Fast serialized batch in-place upsert for multi-candidate mutations (batch-status, weight recalc, JD rename)."""
+    """Fast serialized batch in-place upsert for active-JD candidates (pruning any inactive-JD rows)."""
     if not candidates or not settings.is_feishu_bitable_configured:
         return
     jds_map = {j.id: j for j in db.query(JobDescription).all()}
+    active_cands: list[Candidate] = []
+    inactive_rids: list[str] = []
+    cleared_any = False
+    for c in candidates:
+        jd_obj = jds_map.get(c.jd_id)
+        if jd_obj and (jd_obj.status or "active") == "active":
+            active_cands.append(c)
+        else:
+            if _is_real_bitable_record_id(c.feishu_record_id):
+                inactive_rids.append(c.feishu_record_id)
+            if c.feishu_record_id:
+                c.feishu_record_id = ""
+                cleared_any = True
+    if inactive_rids:
+        delete_bitable_records(inactive_rids)
+    if cleared_any:
+        db.commit()
+    if not active_cands:
+        return
+
+    candidates = sorted(
+        active_cands,
+        key=lambda c: (jds_map[c.jd_id].title if c.jd_id in jds_map else "", -float(c.overall_score or 0.0)),
+    )
     if len(candidates) == 1:
         cand = candidates[0]
         jd = jds_map.get(cand.jd_id)

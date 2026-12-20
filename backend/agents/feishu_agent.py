@@ -352,18 +352,18 @@ AGENT_TOOL_SPECS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "search_candidates",
-            "description": "结构化搜索或筛选候选人名单。支持自然语言条件（如 '8分以上 核聚变 LangGraph'）、按姓名/岗位/状态/分数区间查询。",
+            "description": "结构化搜索或筛选候选人/人才库名单。注意：当用户口语问「人才库有哪些人 / 看看人才库」时，指的是全库所有活跃候选人，请不要传 pipeline_status='talent_pool'（留空即可返回全部活跃候选人，仅在用户明确问「暂存储备池/待定储备」时才传 pipeline_status='talent_pool'）。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "query": {"type": "string", "description": "自然语言检索词或技能关键词（可选）"},
                     "name": {"type": "string", "description": "候选人姓名关键词（可选）"},
                     "jd_keyword": {"type": "string", "description": "岗位关键词过滤（可选）"},
-                    "pipeline_status": {"type": "string", "description": "状态过滤：screened/advance_interview/interviewing/talent_pool/expired/rejected/offer 或中文状态名"},
+                    "pipeline_status": {"type": "string", "description": "精确流程状态过滤（留空查全部活跃候选人）：screened(待评审)/advance_interview(推进面试)/interviewing(面试中)/talent_pool(暂存储备池)/expired(超时失效)/rejected(已淘汰)/offer(建议录用)"},
                     "min_score": {"type": "number", "description": "最低匹配分（0-10）"},
                     "max_score": {"type": "number", "description": "最高匹配分（0-10）"},
                     "include_expired": {"type": "boolean", "description": "是否包含已超时失效归档的历史候选人，默认 false"},
-                    "limit": {"type": "integer", "description": "最多返回条数，默认 10"},
+                    "limit": {"type": "integer", "description": "最多返回条数，默认 15"},
                 },
             },
         },
@@ -481,7 +481,7 @@ AGENT_TOOL_SPECS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "sync_and_clean_bitable",
-            "description": "执行飞书多维表格全量原地校准同步：补齐 20 列 ATS 标准字段（含活跃状态）、清理默认空白行和重复行、并同步所有候选人最新状态。",
+            "description": "执行飞书多维表格全量原地校准同步：仅保留当前开放（招聘中）岗位的候选人（自动撤下已关闭/暂停岗位的行）、补齐 20 列 ATS 标准字段（含活跃状态）、清理空白行/重复行与空默认列（单选/日期/附件）。",
             "parameters": {"type": "object", "properties": {}},
         },
     },
@@ -1747,11 +1747,20 @@ def _execute_tool(
             headcount=int(hc_arg) if hc_arg is not None else None,
         )
         remember_chat_context(chat_key, jd_id=jd.id)
-        lock_note = "（已自动解除默认筛岗锁定，不再接收新简历直筛）" if res.get("released_active_lock") else ""
+        lock_note = "（已自动解除默认筛岗锁定）" if res.get("released_active_lock") else ""
+        bt_note = (
+            f"；已自动从飞书多维表格撤下该岗位 {res['bitable_affected_count']} 条记录（本地历史完整保留）"
+            if res.get("bitable_action") == "pruned"
+            else (
+                f"；已自动将该岗位 {res['bitable_affected_count']} 条候选人恢复同步至飞书多维表格"
+                if res.get("bitable_action") == "restored"
+                else ""
+            )
+        )
         reason_note = f" · 原因：{res['close_reason']}" if res.get("close_reason") else ""
         res["message"] = (
             f"已将岗位「{res['title']}」状态更新为「{res['status_label']}」"
-            f"（录用进度 {res['hired_count']}/{res['headcount']}）{reason_note}{lock_note}。"
+            f"（录用进度 {res['hired_count']}/{res['headcount']}）{reason_note}{lock_note}{bt_note}。"
         )
         return res
 
@@ -2661,11 +2670,12 @@ def _build_agent_system_prompt(db: Session, chat_key: str, operator_open_id: str
         + "\n\n【严格工作原则】\n"
         "1. **绝不编造数据**：任何候选人分数、状态、活跃度天数、云文档链接、视频会议链接、空闲时段、飞轮数据都必须通过调用工具获取真实结果。\n"
         "2. **干净建岗 & 按需捞人**：用户发来岗位职责/任职要求时调用 `create_job_description` 建岗即可，**绝不要**主动顺带调用 `recommend_candidates_for_jd` 捞人；仅当用户明确提出「从人才库捞人」时才按需调用（且只推荐活跃有效期内的人才）。\n"
-        "3. **岗位与人才库活跃生命周期管理**：仅「招聘中」的活跃岗位参与简历多岗反问与自动筛岗；当某位候选人状态更新为 `offer` 且工具返回 `jd_fill_status.headcount_reached=true` 时，主动提示 HR 岗位已招满并询问是否调用 `update_job_status` 关闭结束招聘；用户查询人才库过期/巡检/清理/激活时调用 `manage_talent_lifecycle`。\n"
-        "4. **未定岗简历智能反问**：用户发来简历且未指明岗位、未锁定默认岗位时，调用 `analyze_resume_text` 或 `match_resume_to_jds` 列出最匹配的活跃岗位及匹配度反问用户；用户回复“选第1个/用XX岗”时立即调用 `confirm_pending_resume_jd` 完成深度评估。\n"
-        "5. **主动沉淀长期记忆与驱动飞轮**：用户表达长期用人偏好或约面习惯时调用 `save_org_memory` 持久化保存；修改 HR 校准分/点赞踩题目/调整岗位权重后，告知用户数据飞轮已同步更新。\n"
-        "6. **多步自主编排与精确约面**：一句话包含多个动作时依次调用所有工具；依据「当前北京时间」将相对时间准确换算为 `YYYY-MM-DD HH:MM`；若用户未定具体时间先查 `check_calendar_freebusy`。\n"
-        "7. **回复风格**：简洁清晰、面向飞书聊天阅读，关键链接完整贴出，统一使用 0–10 分制。"
+        "3. **岗位与人才库活跃生命周期管理**：仅「招聘中」的活跃岗位参与简历多岗反问与飞书多维表格实时维护（关闭/暂停岗位会自动把该岗位行从飞书多维表格撤下、重开自动恢复）；当某位候选人状态更新为 `offer` 且工具返回 `jd_fill_status.headcount_reached=true` 时，主动提示 HR 岗位已招满并询问是否调用 `update_job_status` 关闭结束招聘；用户查询人才库过期/巡检/清理/激活时调用 `manage_talent_lifecycle`。\n"
+        "4. **准确理解「人才库」语义**：当用户问「现在人才库有哪些人 / 看看人才库」时，指的是系统全库所有活跃候选人（所有未淘汰、未超期失效的简历），调用 `search_candidates` 时请**不要**传 `pipeline_status='talent_pool'`（仅当用户明确问「储备池/待定池/已放入人才库状态」时才按 `talent_pool` 过滤），避免误报 0 人。\n"
+        "5. **未定岗简历智能反问**：用户发来简历且未指明岗位、未锁定默认岗位时，调用 `analyze_resume_text` 或 `match_resume_to_jds` 列出最匹配的活跃岗位及匹配度反问用户；用户回复“选第1个/用XX岗”时立即调用 `confirm_pending_resume_jd` 完成深度评估。\n"
+        "6. **主动沉淀长期记忆与驱动飞轮**：用户表达长期用人偏好或约面习惯时调用 `save_org_memory` 持久化保存；修改 HR 校准分/点赞踩题目/调整岗位权重后，告知用户数据飞轮已同步更新。\n"
+        "7. **多步自主编排与精确约面**：一句话包含多个动作时依次调用所有工具；依据「当前北京时间」将相对时间准确换算为 `YYYY-MM-DD HH:MM`；若用户未定具体时间先查 `check_calendar_freebusy`。\n"
+        "8. **回复风格**：简洁清晰、面向飞书聊天阅读，关键链接完整贴出，统一使用 0–10 分制。"
     )
 
 

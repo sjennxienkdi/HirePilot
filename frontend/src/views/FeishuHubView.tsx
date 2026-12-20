@@ -78,6 +78,9 @@ export function FeishuHubView({ jds = [], onRefreshGlobal, onToast }: Props) {
   const [clickingAction, setClickingAction] = useState<string>('');
   const [syncingAll, setSyncingAll] = useState(false);
   const [updatingRowId, setUpdatingRowId] = useState<string>('');
+  const [updatingJdId, setUpdatingJdId] = useState<string>('');
+  const [showClosedBitableRows, setShowClosedBitableRows] = useState<boolean>(false);
+  const [collapsedJdGroups, setCollapsedJdGroups] = useState<Record<string, boolean>>({});
   const [bootstrappingBitable, setBootstrappingBitable] = useState(false);
   const [testingConn, setTestingConn] = useState(false);
   const [restartingWs, setRestartingWs] = useState(false);
@@ -426,6 +429,54 @@ export function FeishuHubView({ jds = [], onRefreshGlobal, onToast }: Props) {
       setUpdatingRowId('');
     }
   };
+
+  const handleToggleJdStatus = async (jd: JobDescriptionItem, status: 'active' | 'paused' | 'closed') => {
+    setUpdatingJdId(jd.id);
+    try {
+      const closeReason = status === 'closed' ? '已招满结束' : status === 'paused' ? '暂缓招聘' : '';
+      const res: any = await api.updateJdStatus(jd.id, { status, close_reason: closeReason });
+      await Promise.all([loadFeishu(), onRefreshGlobal()]);
+      const btMsg =
+        res?.bitable_action === 'pruned'
+          ? `，并已自动从飞书多维表格撤下 ${res.bitable_affected_count} 条记录（本地保留历史）`
+          : res?.bitable_action === 'restored'
+          ? `，并已自动恢复同步 ${res.bitable_affected_count} 条候选人至飞书多维表格`
+          : '';
+      onToast(`已将「${jd.title}」设为「${res.status_label}」${btMsg}`, 'success');
+    } catch (err: any) {
+      onToast(err.message || '更新岗位状态失败', 'error');
+    } finally {
+      setUpdatingJdId('');
+    }
+  };
+
+  const groupedBitableRows = useMemo(() => {
+    const allRows = statusData?.bitable_rows || [];
+    const filtered = showClosedBitableRows
+      ? allRows
+      : allRows.filter((r) => (r.jd_status || 'active') === 'active');
+    const groups = new Map<string, { jobTitle: string; jdStatus: string; jdStatusLabel: string; rows: any[] }>();
+    for (const row of filtered) {
+      const title = row.job_title || '未关联岗位';
+      const existing = groups.get(title);
+      if (existing) {
+        existing.rows.push(row);
+      } else {
+        groups.set(title, {
+          jobTitle: title,
+          jdStatus: row.jd_status || 'active',
+          jdStatusLabel: row.jd_status_label || '招聘中',
+          rows: [row],
+        });
+      }
+    }
+    return Array.from(groups.values())
+      .map((g) => ({
+        ...g,
+        rows: [...g.rows].sort((a, b) => Number(b.overall_score || 0) - Number(a.overall_score || 0)),
+      }))
+      .sort((a, b) => a.jobTitle.localeCompare(b.jobTitle, 'zh-CN'));
+  }, [statusData?.bitable_rows, showClosedBitableRows]);
 
   const handleCreateDoc = async () => {
     if (!cliCandidateId) {
@@ -1044,6 +1095,95 @@ export function FeishuHubView({ jds = [], onRefreshGlobal, onToast }: Props) {
           </div>
         </div>
 
+        {/* All-JD Active Lifecycle Control Bar (synced live to Feishu Bitable & Resume Routing) */}
+        {jds.length > 0 && (
+          <div className="mt-3 rounded-xl border border-slate-200/80 bg-slate-50/60 p-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <span className="text-[11px] font-bold text-slate-700">
+                  全部岗位活跃开关（仅「招聘中」岗位显示在飞书多维表格与多岗反问中）
+                </span>
+                <span className="rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-700">
+                  招聘中 {jds.filter((j) => (j.status || 'active') === 'active').length} / 共 {jds.length} 个
+                </span>
+              </div>
+              <span className="text-[10px] text-slate-400">
+                关闭或暂停自动从多维表格撤下对应行（本地历史保留），重新开启自动恢复同步
+              </span>
+            </div>
+            <div className="mt-2 grid grid-cols-1 gap-2 md:grid-cols-2">
+              {jds.map((jd) => {
+                const st = jd.status || 'active';
+                const busy = updatingJdId === jd.id;
+                return (
+                  <div
+                    key={jd.id}
+                    className={`flex items-center justify-between gap-2 rounded-lg border px-2.5 py-2 text-xs ${
+                      st === 'active'
+                        ? 'border-emerald-200/80 bg-white'
+                        : st === 'paused'
+                        ? 'border-amber-200/80 bg-amber-50/40'
+                        : 'border-slate-200 bg-slate-100/70'
+                    }`}
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5">
+                        <span
+                          className={`inline-block h-2 w-2 shrink-0 rounded-full ${
+                            st === 'active'
+                              ? 'bg-emerald-500'
+                              : st === 'paused'
+                              ? 'bg-amber-400'
+                              : 'bg-slate-400'
+                          }`}
+                        />
+                        <p className="truncate font-semibold text-slate-800" title={jd.title}>
+                          {jd.title}
+                        </p>
+                      </div>
+                      <p className="mt-0.5 truncate text-[10px] text-slate-500">
+                        {jd.status_label || (st === 'closed' ? '已招满结束' : st === 'paused' ? '暂停招聘' : '招聘中')} · 录用{' '}
+                        {jd.hired_count ?? 0}/{jd.headcount ?? 1} · 简历 {jd.candidate_count} 份
+                      </p>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1">
+                      {st === 'active' ? (
+                        <>
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => handleToggleJdStatus(jd, 'paused')}
+                            className="rounded-md border border-amber-200 bg-amber-50 px-2 py-1 text-[10px] font-semibold text-amber-800 hover:bg-amber-100 disabled:opacity-50"
+                          >
+                            暂停
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => handleToggleJdStatus(jd, 'closed')}
+                            className="rounded-md bg-slate-800 px-2 py-1 text-[10px] font-semibold text-white hover:bg-slate-900 disabled:opacity-50"
+                          >
+                            招满关闭
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => handleToggleJdStatus(jd, 'active')}
+                          className="rounded-md bg-emerald-600 px-2.5 py-1 text-[10px] font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
+                        >
+                          {busy ? '同步中...' : '重新开启'}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
         {/* Open API Doc Result Banner */}
         {openApiDocResult && (
           <div className="mt-3 rounded-xl border border-emerald-200 bg-emerald-50/60 p-3.5 text-xs">
@@ -1258,11 +1398,20 @@ export function FeishuHubView({ jds = [], onRefreshGlobal, onToast }: Props) {
                 )}
               </div>
               <p className="text-xs text-slate-500">
-                以「候选人ID」为主键维护单行记录：每次初筛入库、流程推进/淘汰、模拟面试出分、HR 校准、云文档生成或删除都会自动原地回写飞书对应行，不重复插行
+                仅实时保留当前开放（招聘中）岗位 · 按「应聘岗位」分组展示：关闭/暂停岗位自动撤下飞书行，重开自动恢复；飞书端视图点一次「分组 → 应聘岗位」即永久生效
               </p>
             </div>
           </div>
           <div className="flex flex-wrap items-center gap-2">
+            <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-[11px] font-medium text-slate-600">
+              <input
+                type="checkbox"
+                checked={showClosedBitableRows}
+                onChange={(e) => setShowClosedBitableRows(e.target.checked)}
+                className="rounded border-slate-300 text-emerald-600 focus:ring-emerald-500"
+              />
+              显示已关闭/暂停岗位
+            </label>
             {statusData?.bitable_url && (
               <a
                 href={statusData.bitable_url}
@@ -1308,81 +1457,128 @@ export function FeishuHubView({ jds = [], onRefreshGlobal, onToast }: Props) {
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
-              {(statusData?.bitable_rows || []).map((row) => (
-                <tr key={row.candidate_id} className="hover:bg-slate-50/70">
-                  <td className="whitespace-nowrap px-2.5 py-3">
-                    <p className="font-semibold text-slate-900">{row.name}</p>
-                    {row.source_filename && (
-                      <p className="max-w-[140px] truncate text-[10px] text-slate-400" title={row.source_filename}>
-                        {row.source_filename}
-                      </p>
-                    )}
-                  </td>
-                  <td className="max-w-[190px] truncate px-2.5 py-3 text-slate-600" title={row.job_title}>
-                    {row.job_title}
-                  </td>
-                  <td className="whitespace-nowrap px-2.5 py-3 font-bold tabular-nums text-brand-600">
-                    {Number(row.overall_score).toFixed(1)} / 10
-                  </td>
-                  <td className="whitespace-nowrap px-2.5 py-3 text-emerald-700">{row.grounding_rate}%</td>
-                  <td className="whitespace-nowrap px-2.5 py-3 text-slate-700">{row.recommendation}</td>
-                  <td className="whitespace-nowrap px-2.5 py-3">
-                    <div className="flex items-center gap-1.5">
-                      <PipelineStatusPill status={row.pipeline_status} label={row.pipeline_status_label} />
-                      <select
-                        value={row.pipeline_status}
-                        disabled={updatingRowId === row.candidate_id}
-                        onChange={(e) => handleInlineRowStatusChange(row.candidate_id, row.name, e.target.value)}
-                        title="直接变更流程状态并自动原地回写飞书多维表格"
-                        className="rounded-md border border-slate-200 bg-white px-1.5 py-0.5 text-[10px] font-medium text-slate-600 outline-none hover:border-emerald-400 focus:border-emerald-500 disabled:opacity-50"
-                      >
-                        <option value="screened">待评审</option>
-                        <option value="advance_interview">推进正式面试</option>
-                        <option value="interviewing">面试中</option>
-                        <option value="talent_pool">放入人才库</option>
-                        <option value="expired">超时失效归档</option>
-                        <option value="offer">建议录用</option>
-                        <option value="rejected">淘汰归档</option>
-                      </select>
-                    </div>
-                  </td>
-                  <td className="whitespace-nowrap px-2.5 py-3">
-                    {row.feishu_doc_url ? (
-                      <a
-                        href={row.feishu_doc_url}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="inline-flex items-center gap-1 rounded bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-700 hover:bg-emerald-100"
-                      >
-                        <ExternalLink className="h-3 w-3" />
-                        打开题本
-                      </a>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => handleCreateDocOpenAPI(row.candidate_id, false)}
-                        className="text-[11px] font-medium text-indigo-600 hover:underline"
-                      >
-                        + 生成云文档
-                      </button>
-                    )}
-                  </td>
-                  <td className="whitespace-nowrap px-2.5 py-3 font-mono text-[11px] text-slate-500">
-                    {row.synced ? (
-                      <span className="inline-flex items-center gap-1 rounded bg-emerald-50 px-2 py-0.5 text-emerald-700">
-                        <ExternalLink className="h-3 w-3 shrink-0" />
-                        {row.record_id}
-                      </span>
-                    ) : (
-                      <span className="text-slate-400">未同步</span>
-                    )}
-                  </td>
-                </tr>
-              ))}
-              {(!statusData || statusData.bitable_rows.length === 0) && (
+              {groupedBitableRows.map((group) => {
+                const isCollapsed = Boolean(collapsedJdGroups[group.jobTitle]);
+                return (
+                  <React.Fragment key={group.jobTitle}>
+                    <tr
+                      onClick={() =>
+                        setCollapsedJdGroups((prev) => ({
+                          ...prev,
+                          [group.jobTitle]: !prev[group.jobTitle],
+                        }))
+                      }
+                      className="cursor-pointer bg-slate-100/80 hover:bg-slate-100"
+                    >
+                      <td colSpan={8} className="px-3 py-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-2">
+                            {isCollapsed ? (
+                              <ChevronDown className="h-3.5 w-3.5 text-slate-500" />
+                            ) : (
+                              <ChevronUp className="h-3.5 w-3.5 text-slate-500" />
+                            )}
+                            <span className="font-bold text-slate-800">{group.jobTitle}</span>
+                            <span
+                              className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                                group.jdStatus === 'active'
+                                  ? 'bg-emerald-100 text-emerald-800'
+                                  : group.jdStatus === 'paused'
+                                  ? 'bg-amber-100 text-amber-800'
+                                  : 'bg-zinc-200 text-zinc-700'
+                              }`}
+                            >
+                              {group.jdStatusLabel}
+                            </span>
+                            <span className="text-[11px] font-medium text-slate-500">
+                              {group.rows.length} 条记录
+                            </span>
+                          </div>
+                        </div>
+                      </td>
+                    </tr>
+                    {!isCollapsed &&
+                      group.rows.map((row) => (
+                        <tr key={row.candidate_id} className="hover:bg-slate-50/70">
+                          <td className="whitespace-nowrap px-2.5 py-3 pl-6">
+                            <p className="font-semibold text-slate-900">{row.name}</p>
+                            {row.source_filename && (
+                              <p
+                                className="max-w-[140px] truncate text-[10px] text-slate-400"
+                                title={row.source_filename}
+                              >
+                                {row.source_filename}
+                              </p>
+                            )}
+                          </td>
+                          <td className="max-w-[190px] truncate px-2.5 py-3 text-slate-600" title={row.job_title}>
+                            {row.job_title}
+                          </td>
+                          <td className="whitespace-nowrap px-2.5 py-3 font-bold tabular-nums text-brand-600">
+                            {Number(row.overall_score).toFixed(1)} / 10
+                          </td>
+                          <td className="whitespace-nowrap px-2.5 py-3 text-emerald-700">{row.grounding_rate}%</td>
+                          <td className="whitespace-nowrap px-2.5 py-3 text-slate-700">{row.recommendation}</td>
+                          <td className="whitespace-nowrap px-2.5 py-3">
+                            <div className="flex items-center gap-1.5">
+                              <PipelineStatusPill status={row.pipeline_status} label={row.pipeline_status_label} />
+                              <select
+                                value={row.pipeline_status}
+                                disabled={updatingRowId === row.candidate_id}
+                                onChange={(e) => handleInlineRowStatusChange(row.candidate_id, row.name, e.target.value)}
+                                title="直接变更流程状态并自动原地回写飞书多维表格"
+                                className="rounded-md border border-slate-200 bg-white px-1.5 py-0.5 text-[10px] font-medium text-slate-600 outline-none hover:border-emerald-400 focus:border-emerald-500 disabled:opacity-50"
+                              >
+                                <option value="screened">待评审</option>
+                                <option value="advance_interview">推进正式面试</option>
+                                <option value="interviewing">面试中</option>
+                                <option value="talent_pool">放入人才库</option>
+                                <option value="expired">超时失效归档</option>
+                                <option value="offer">建议录用</option>
+                                <option value="rejected">淘汰归档</option>
+                              </select>
+                            </div>
+                          </td>
+                          <td className="whitespace-nowrap px-2.5 py-3">
+                            {row.feishu_doc_url ? (
+                              <a
+                                href={row.feishu_doc_url}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="inline-flex items-center gap-1 rounded bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-700 hover:bg-emerald-100"
+                              >
+                                <ExternalLink className="h-3 w-3" />
+                                打开题本
+                              </a>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => handleCreateDocOpenAPI(row.candidate_id, false)}
+                                className="text-[11px] font-medium text-indigo-600 hover:underline"
+                              >
+                                + 生成云文档
+                              </button>
+                            )}
+                          </td>
+                          <td className="whitespace-nowrap px-2.5 py-3 font-mono text-[11px] text-slate-500">
+                            {row.synced ? (
+                              <span className="inline-flex items-center gap-1 rounded bg-emerald-50 px-2 py-0.5 text-emerald-700">
+                                <ExternalLink className="h-3 w-3 shrink-0" />
+                                {row.record_id}
+                              </span>
+                            ) : (
+                              <span className="text-slate-400">未同步</span>
+                            )}
+                          </td>
+                        </tr>
+                      ))}
+                  </React.Fragment>
+                );
+              })}
+              {groupedBitableRows.length === 0 && (
                 <tr>
                   <td colSpan={8} className="py-8 text-center text-slate-400">
-                    暂无候选人数据
+                    当前无在招岗位候选人记录（可开启岗位或勾选右上角「显示已关闭/暂停岗位」）
                   </td>
                 </tr>
               )}

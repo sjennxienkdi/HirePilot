@@ -132,13 +132,46 @@ def update_jd_lifecycle_status(
         except Exception:
             pass
 
+    # Live Feishu Bitable reflects ONLY currently open/active JDs:
+    # - Pausing/closing a JD withdraws its rows from the active Bitable (SQLite retains 100% history).
+    # - Reopening a JD restores its candidates back into the active Bitable automatically.
+    jd_cands = db.query(Candidate).filter(Candidate.jd_id == jd.id).all()
+    bitable_action = "none"
+    bitable_affected_count = 0
+    rec_ids_to_delete: list[str] = []
+    cand_ids_to_restore: list[str] = []
+
+    if clean_status != "active":
+        for c in jd_cands:
+            if c.feishu_record_id:
+                rec_ids_to_delete.append(c.feishu_record_id)
+                c.feishu_record_id = ""
+        if rec_ids_to_delete:
+            bitable_action = "pruned"
+            bitable_affected_count = len(rec_ids_to_delete)
+    elif old_status != "active" and jd_cands:
+        cand_ids_to_restore = [c.id for c in jd_cands]
+        bitable_action = "restored"
+        bitable_affected_count = len(cand_ids_to_restore)
+
     db.commit()
     db.refresh(jd)
-    hired_count = (
-        db.query(Candidate)
-        .filter(Candidate.jd_id == jd.id, Candidate.pipeline_status == "offer")
-        .count()
-    )
+
+    if rec_ids_to_delete or cand_ids_to_restore:
+        from backend.services.feishu import schedule_live_bitable_delete, schedule_live_bitable_upsert
+
+        if rec_ids_to_delete:
+            schedule_live_bitable_delete(
+                rec_ids_to_delete,
+                reason=f"岗位{JD_STATUS_LABELS.get(clean_status, clean_status)}撤下:{jd.title}",
+            )
+        if cand_ids_to_restore:
+            schedule_live_bitable_upsert(
+                cand_ids_to_restore,
+                reason=f"岗位重新开启恢复:{jd.title}",
+            )
+
+    hired_count = sum(1 for c in jd_cands if c.pipeline_status == "offer")
     return {
         "ok": True,
         "jd_id": jd.id,
@@ -150,6 +183,8 @@ def update_jd_lifecycle_status(
         "hired_count": hired_count,
         "close_reason": jd.close_reason or "",
         "released_active_lock": released_active_lock,
+        "bitable_action": bitable_action,
+        "bitable_affected_count": bitable_affected_count,
     }
 
 

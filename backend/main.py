@@ -1862,13 +1862,15 @@ async def tts_synthesize(req: TTSRequest):
 def feishu_status(db: Session = Depends(get_db)):
     logs = db.query(FeishuEventLog).order_by(FeishuEventLog.created_at.desc()).limit(30).all()
     candidates = db.query(Candidate).order_by(Candidate.overall_score.desc()).all()
-    jds_map = {j.id: j.title for j in db.query(JobDescription).all()}
+    jds_obj_map = {j.id: j for j in db.query(JobDescription).all()}
     active_jd = resolve_feishu_active_jd(db)
 
     bitable_rows = []
     for c in candidates:
         ev = json.loads(c.evaluation_json or "{}")
         act = compute_candidate_activity(c)
+        jd_obj = jds_obj_map.get(c.jd_id)
+        jd_st = (jd_obj.status or "active") if jd_obj else "active"
         bitable_rows.append(
             {
                 "candidate_id": c.id,
@@ -1877,7 +1879,10 @@ def feishu_status(db: Session = Depends(get_db)):
                 "feishu_doc_token": c.feishu_doc_token or "",
                 "name": c.name,
                 "source_filename": c.source_filename,
-                "job_title": jds_map.get(c.jd_id, ""),
+                "jd_id": c.jd_id,
+                "job_title": jd_obj.title if jd_obj else "",
+                "jd_status": jd_st,
+                "jd_status_label": JD_STATUS_LABELS.get(jd_st, "招聘中"),
                 "overall_score": c.overall_score,
                 "score_scale": "0-10",
                 "grounding_rate": int(round(c.grounding_rate * 100)),

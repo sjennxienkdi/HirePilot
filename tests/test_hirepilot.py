@@ -2633,7 +2633,13 @@ def test_jd_lifecycle_close_and_talent_pool_time_expiry_mechanism(client: TestCl
     assert offer_data["jd_fill_status"]["headcount_reached"] is True
     assert offer_data["jd_fill_status"]["hired_count"] == 1
 
-    # 2. Close the JD via natural language -> releases active lock AND excludes from rank_jds_for_resume!
+    # 2. Close the JD via natural language -> releases active lock, prunes Bitable row, AND excludes from rank_jds_for_resume!
+    with db_module.SessionLocal() as db:
+        c_row = db.query(Candidate).filter(Candidate.id == cand_id).first()
+        assert c_row is not None
+        c_row.feishu_record_id = "sim_rec_active_1"
+        db.commit()
+
     r_close = client.post(
         "/api/feishu/agent/chat",
         json={"text": f"把{new_jd['title']}岗位招满关闭，结束招聘", "operator": "ou_hr_life", "chat_id": "oc_life_1"},
@@ -2641,6 +2647,15 @@ def test_jd_lifecycle_close_and_talent_pool_time_expiry_mechanism(client: TestCl
     assert r_close.status_code == 200
     assert any(t["tool"] == "update_job_status" and t["ok"] for t in r_close.json()["tools_used"])
     assert settings.feishu_active_jd_id == ""  # auto-released!
+
+    # Candidate's Bitable record_id is withdrawn on close, and sync_all_candidates_to_bitable excludes closed JDs!
+    with db_module.SessionLocal() as db:
+        c_row = db.query(Candidate).filter(Candidate.id == cand_id).first()
+        assert c_row is not None and c_row.feishu_record_id == ""
+        sync_res = feishu_service.sync_all_candidates_to_bitable(db)
+        assert sync_res["ok"] is True
+        db.refresh(c_row)
+        assert c_row.feishu_record_id == ""
 
     # Closed JD cannot be locked as Feishu default JD
     r_pin_closed = client.put("/api/feishu/active-jd", json={"jd_id": new_jd["id"]})
@@ -2654,11 +2669,12 @@ def test_jd_lifecycle_close_and_talent_pool_time_expiry_mechanism(client: TestCl
         ranked_ids = [item["jd_id"] for item in ranked_res["ranked_jds"]]
         assert new_jd["id"] not in ranked_ids
 
-    # Reopen via REST API -> back to active!
+    # Reopen via REST API -> back to active and triggers Bitable restoration!
     r_reopen = client.patch(f"/api/jds/{new_jd['id']}/status", json={"status": "active", "headcount": 2})
     assert r_reopen.status_code == 200
     assert r_reopen.json()["jd"]["status"] == "active"
     assert r_reopen.json()["jd"]["headcount"] == 2
+    assert r_reopen.json()["bitable_action"] == "restored"
 
     # 3. Talent Pool Time-Expiry Mechanism (backdate a talent_pool candidate by 120 days!)
     stale_cand_id = f"cand_stale_{uuid4().hex[:8]}"
