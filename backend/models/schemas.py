@@ -276,11 +276,25 @@ class HarnessStepTrace(BaseModel):
     timestamp: str = ""
 
 
+class JDHardCriteriaConfig(BaseModel):
+    """Per-JD persisted structured hard-criteria thresholds (optional at creation, editable anytime)."""
+
+    min_years: Optional[float] = Field(default=None, ge=0.0, le=40.0)
+    max_years: Optional[float] = Field(default=None, ge=0.0, le=50.0)
+    min_education: Literal["any", "college", "bachelor", "master", "phd"] = "any"
+    school_tier: Literal["any", "985", "211", "top_global"] = "any"
+    required_skills: list[str] = Field(default_factory=list)
+    skill_match_mode: Literal["all", "any"] = "all"
+    min_score: Optional[float] = Field(default=None, ge=0.0, le=10.0)
+    location: str = Field(default="", max_length=100)
+
+
 class JDCreateRequest(BaseModel):
     title: Optional[str] = None
     department: Optional[str] = None
     headcount: int = Field(default=1, ge=1, le=500)
     raw_text: str = Field(..., min_length=20)
+    hard_criteria: Optional[JDHardCriteriaConfig] = None
 
 
 class JDUpdateRequest(BaseModel):
@@ -288,6 +302,7 @@ class JDUpdateRequest(BaseModel):
     department: Optional[str] = None
     headcount: Optional[int] = Field(default=None, ge=1, le=500)
     raw_text: str = Field(..., min_length=20)
+    hard_criteria: Optional[JDHardCriteriaConfig] = None
 
 
 class JDStatusUpdateRequest(BaseModel):

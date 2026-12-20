@@ -252,6 +252,13 @@ export function ScreeningView({
   const [jdTitle, setJdTitle] = useState('');
   const [jdDept, setJdDept] = useState('');
   const [jdText, setJdText] = useState('');
+  const [jdHfMinYears, setJdHfMinYears] = useState('');
+  const [jdHfMinEdu, setJdHfMinEdu] = useState<'any' | 'college' | 'bachelor' | 'master' | 'phd'>('any');
+  const [jdHfSchoolTier, setJdHfSchoolTier] = useState<'any' | '985' | '211' | 'top_global'>('any');
+  const [jdHfSkills, setJdHfSkills] = useState('');
+  const [jdHfMinScore, setJdHfMinScore] = useState('');
+  const [jdHfLocation, setJdHfLocation] = useState('');
+  const [savingJdHardCriteria, setSavingJdHardCriteria] = useState(false);
   const [creatingJd, setCreatingJd] = useState(false);
   const [confirmDeleteJd, setConfirmDeleteJd] = useState<JobDescriptionItem | null>(null);
   const [deletingJd, setDeletingJd] = useState(false);
@@ -479,6 +486,39 @@ export function ScreeningView({
     }
   };
 
+  const handleSaveJdHardCriteria = async (clearAll = false) => {
+    if (!activeJd) return;
+    setSavingJdHardCriteria(true);
+    try {
+      const payload = clearAll
+        ? {
+            min_years: null,
+            min_education: 'any' as const,
+            school_tier: 'any' as const,
+            required_skills: [],
+            min_score: null,
+            location: '',
+          }
+        : {
+            min_years: hfMinYears.trim() && Number(hfMinYears) > 0 ? Number(hfMinYears) : null,
+            min_education: hfMinEdu,
+            school_tier: hfSchoolTier,
+            required_skills: hfSkillsList,
+            skill_match_mode: 'all' as const,
+            min_score: hfMinScore.trim() && Number(hfMinScore) > 0 ? Number(hfMinScore) : null,
+            location: hfLocation.trim(),
+          };
+      const res = await api.updateJdHardCriteria(activeJd.id, payload);
+      if (clearAll) resetHardFilters();
+      await onRefresh();
+      onToast(res.message, 'success');
+    } catch (err: any) {
+      onToast(err.message || '保存岗位硬性门槛失败', 'error');
+    } finally {
+      setSavingJdHardCriteria(false);
+    }
+  };
+
   const visibleCandidates = useMemo(() => {
     const q = candSearch.trim().toLowerCase();
     return filteredCandidates.filter((c) => {
@@ -529,6 +569,22 @@ export function ScreeningView({
     Object.keys(weightDraft).length === 5 &&
     Math.abs(weightDraftTotal - 100) < 0.01 &&
     Object.values(weightDraft).every((value) => value >= 5 && value <= 50);
+
+  // Auto-load the active JD's persisted hard criteria whenever switching JDs
+  useEffect(() => {
+    const hc = activeJd?.hard_criteria;
+    if (!hc) {
+      resetHardFilters();
+      return;
+    }
+    setHfMinYears(hc.min_years ? String(hc.min_years) : '');
+    setHfMinEdu((hc.min_education as any) || 'any');
+    setHfSchoolTier((hc.school_tier as any) || 'any');
+    setHfSkillsText((hc.required_skills || []).join(', '));
+    setHfMinScore(hc.min_score ? String(hc.min_score) : '');
+    setHfLocation(hc.location || '');
+    setHfViewMode('all');
+  }, [activeJd?.id, activeJd?.hard_criteria_summary]);
 
   // Keep compare selection scoped to the active JD
   useEffect(() => {
@@ -595,11 +651,30 @@ export function ScreeningView({
     return () => window.clearInterval(timer);
   }, [uploading]);
 
+  const buildModalHardCriteria = () => ({
+    min_years: jdHfMinYears.trim() && Number(jdHfMinYears) > 0 ? Number(jdHfMinYears) : null,
+    min_education: jdHfMinEdu,
+    school_tier: jdHfSchoolTier,
+    required_skills: jdHfSkills
+      .split(/[,，、;/\n]+/)
+      .map((s) => s.trim())
+      .filter(Boolean),
+    skill_match_mode: 'all' as const,
+    min_score: jdHfMinScore.trim() && Number(jdHfMinScore) > 0 ? Number(jdHfMinScore) : null,
+    location: jdHfLocation.trim(),
+  });
+
   const openCreateJdModal = () => {
     setEditingJdId(null);
     setJdTitle('');
     setJdDept('');
     setJdText('');
+    setJdHfMinYears('');
+    setJdHfMinEdu('any');
+    setJdHfSchoolTier('any');
+    setJdHfSkills('');
+    setJdHfMinScore('');
+    setJdHfLocation('');
     setShowNewJdModal(true);
   };
 
@@ -608,6 +683,13 @@ export function ScreeningView({
     setJdTitle(jd.title);
     setJdDept(jd.department || '');
     setJdText(jd.raw_text || '');
+    const hc = jd.hard_criteria;
+    setJdHfMinYears(hc?.min_years ? String(hc.min_years) : '');
+    setJdHfMinEdu((hc?.min_education as any) || 'any');
+    setJdHfSchoolTier((hc?.school_tier as any) || 'any');
+    setJdHfSkills((hc?.required_skills || []).join(', '));
+    setJdHfMinScore(hc?.min_score ? String(hc.min_score) : '');
+    setJdHfLocation(hc?.location || '');
     setShowNewJdModal(true);
   };
 
@@ -619,29 +701,40 @@ export function ScreeningView({
     }
     setCreatingJd(true);
     try {
+      const hardCriteriaPayload = buildModalHardCriteria();
       if (editingJdId) {
         const res = await api.updateJD(editingJdId, {
           title: jdTitle.trim() || undefined,
           department: jdDept.trim() || undefined,
           raw_text: jdText.trim(),
+          hard_criteria: hardCriteriaPayload,
         });
         await onRefresh();
         onSelectJd(res.jd.id);
         setShowNewJdModal(false);
         setEditingJdId(null);
-        onToast(`已更新岗位「${res.jd.title}」并刷新岗位能力基线`, 'success');
+        onToast(
+          `已更新岗位「${res.jd.title}」` +
+            (res.jd.hard_criteria_summary ? `（硬门槛：${res.jd.hard_criteria_summary}）` : ''),
+          'success',
+        );
       } else {
         const res = await api.createJD({
           title: jdTitle.trim() || undefined,
           department: jdDept.trim() || undefined,
           raw_text: jdText.trim(),
+          hard_criteria: hardCriteriaPayload,
         });
         await onRefresh();
         onSelectJd(res.jd.id);
         setShowNewJdModal(false);
         setJdTitle('');
         setJdText('');
-        onToast(`已解析并创建岗位「${res.jd.title}」`, 'success');
+        onToast(
+          `已解析并创建岗位「${res.jd.title}」` +
+            (res.jd.hard_criteria_summary ? `（已启用硬门槛：${res.jd.hard_criteria_summary}）` : ''),
+          'success',
+        );
       }
     } catch (err: any) {
       onToast(err.message || (editingJdId ? '更新 JD 失败' : '创建 JD 失败'), 'error');
@@ -673,11 +766,15 @@ export function ScreeningView({
     if (!files || !files[0]) return;
     setCreatingJd(true);
     try {
-      const res = await api.uploadJDFile(files[0], jdDept);
+      const res = await api.uploadJDFile(files[0], jdDept, buildModalHardCriteria());
       await onRefresh();
       onSelectJd(res.jd.id);
       setShowNewJdModal(false);
-      onToast(`已解析 JD 文件「${res.jd.title}」`, 'success');
+      onToast(
+        `已解析 JD 文件「${res.jd.title}」` +
+          (res.jd.hard_criteria_summary ? `（硬门槛：${res.jd.hard_criteria_summary}）` : ''),
+        'success',
+      );
     } catch (err: any) {
       onToast(err.message || '上传 JD 文件失败', 'error');
     } finally {
@@ -1506,8 +1603,8 @@ export function ScreeningView({
         )}
       </div>
 
-      {/* Structured Hard-Criteria Resume Filter Bar */}
-      {filteredCandidates.length > 0 && (
+      {/* Structured Hard-Criteria Resume Filter Bar (always available for active JD — configurable before or after resumes!) */}
+      {(filteredCandidates.length > 0 || activeJd) && (
         <div className="rounded-2xl border border-slate-200/80 bg-white p-3.5 shadow-soft">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-2">
@@ -1520,9 +1617,16 @@ export function ScreeningView({
                 简历硬性条件筛选
                 {hardFilterOpen ? <ChevronUp className="h-3.5 w-3.5 text-slate-400" /> : <ChevronDown className="h-3.5 w-3.5 text-slate-400" />}
               </button>
-              <span className="hidden text-[11px] text-slate-400 sm:inline">
-                工作经验 · 本硕学历 · 985/211/海外名校 · 必备技能 · 一键淘汰
-              </span>
+              {activeJd?.has_hard_criteria && activeJd.hard_criteria_summary ? (
+                <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-700 ring-1 ring-emerald-200">
+                  <ShieldCheck className="h-3 w-3" />
+                  本岗已设：{activeJd.hard_criteria_summary}
+                </span>
+              ) : (
+                <span className="hidden text-[11px] text-slate-400 sm:inline">
+                  工作经验 · 本硕学历 · 985/211/海外名校 · 必备技能 · 一键淘汰
+                </span>
+              )}
               <div className="flex flex-wrap items-center gap-1.5">
                 <button
                   type="button"
@@ -1652,9 +1756,21 @@ export function ScreeningView({
                     </>
                   )
                 )}
+                {activeJd && (
+                  <button
+                    type="button"
+                    disabled={savingJdHardCriteria}
+                    onClick={() => handleSaveJdHardCriteria(false)}
+                    className="inline-flex items-center gap-1 rounded-xl border border-brand-200 bg-brand-50 px-2.5 py-1.5 text-[11px] font-semibold text-brand-700 transition hover:bg-brand-100 disabled:opacity-50"
+                    title="将当前硬筛条件永久保存为本岗位 JD 的默认硬性门槛，飞书初筛卡片也会自动核验"
+                  >
+                    {savingJdHardCriteria && <Loader2 className="h-3 w-3 animate-spin" />}
+                    保存为本岗硬门槛
+                  </button>
+                )}
                 <button
                   type="button"
-                  onClick={resetHardFilters}
+                  onClick={() => (activeJd?.has_hard_criteria ? handleSaveJdHardCriteria(true) : resetHardFilters())}
                   className="text-[11px] font-medium text-slate-400 hover:text-slate-700"
                 >
                   清空
@@ -2950,7 +3066,7 @@ export function ScreeningView({
       {/* New / Edit JD Modal */}
       {showNewJdModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4 backdrop-blur-xs">
-          <div className="w-full max-w-2xl rounded-2xl bg-white p-6 shadow-xl">
+          <div className="max-h-[90vh] w-full max-w-2xl overflow-y-auto rounded-2xl bg-white p-6 shadow-xl">
             <div className="flex items-center justify-between">
               <h3 className="text-base font-bold text-slate-900">
                 {editingJdId ? '查看 / 编辑岗位描述（JD）' : '新建 / 上传岗位描述（JD）'}
@@ -3011,12 +3127,102 @@ export function ScreeningView({
               <div>
                 <label className="mb-1 block text-xs font-medium text-slate-600">完整岗位描述（JD 原文）</label>
                 <textarea
-                  rows={8}
+                  rows={6}
                   value={jdText}
                   onChange={(e) => setJdText(e.target.value)}
                   placeholder="请粘贴岗位职责、任职要求与加分项..."
                   className="w-full rounded-xl border border-slate-200 p-3 text-sm outline-none focus:border-brand-400"
                 />
+              </div>
+
+              {/* Optional Per-JD Persistent Hard Criteria Configuration */}
+              <div className="rounded-xl border border-slate-200/80 bg-slate-50/70 p-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-800">
+                    <SlidersHorizontal className="h-3.5 w-3.5 text-brand-600" />
+                    岗位硬性初筛门槛（可选，后续可随时调整）
+                  </span>
+                  <span className="text-[11px] text-slate-400">
+                    上传 JD 文件也会自动沿用这里设置的硬门槛
+                  </span>
+                </div>
+                <div className="mt-2.5 grid grid-cols-2 gap-2.5 sm:grid-cols-3">
+                  <div>
+                    <label className="block text-[10px] font-semibold text-slate-500">最低工作年限</label>
+                    <select
+                      value={jdHfMinYears}
+                      onChange={(e) => setJdHfMinYears(e.target.value)}
+                      className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs text-slate-700 outline-none focus:border-brand-400"
+                    >
+                      <option value="">不限年限</option>
+                      <option value="1">≥ 1 年</option>
+                      <option value="2">≥ 2 年</option>
+                      <option value="3">≥ 3 年</option>
+                      <option value="5">≥ 5 年</option>
+                      <option value="8">≥ 8 年</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[10px] font-semibold text-slate-500">最低学历</label>
+                    <select
+                      value={jdHfMinEdu}
+                      onChange={(e) => setJdHfMinEdu(e.target.value as any)}
+                      className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs text-slate-700 outline-none focus:border-brand-400"
+                    >
+                      <option value="any">不限学历</option>
+                      <option value="college">大专及以上</option>
+                      <option value="bachelor">本科及以上</option>
+                      <option value="master">硕士及以上</option>
+                      <option value="phd">仅博士</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[10px] font-semibold text-slate-500">院校层次</label>
+                    <select
+                      value={jdHfSchoolTier}
+                      onChange={(e) => setJdHfSchoolTier(e.target.value as any)}
+                      className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs text-slate-700 outline-none focus:border-brand-400"
+                    >
+                      <option value="any">不限院校</option>
+                      <option value="985">仅 985 院校</option>
+                      <option value="211">985 / 211 院校</option>
+                      <option value="top_global">985 / 211 / 海外名校</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[10px] font-semibold text-slate-500">必备硬技能（逗号分隔）</label>
+                    <input
+                      value={jdHfSkills}
+                      onChange={(e) => setJdHfSkills(e.target.value)}
+                      placeholder="如 Python, LangGraph"
+                      className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs text-slate-700 outline-none focus:border-brand-400"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[10px] font-semibold text-slate-500">最低 AI 匹配分</label>
+                    <select
+                      value={jdHfMinScore}
+                      onChange={(e) => setJdHfMinScore(e.target.value)}
+                      className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs text-slate-700 outline-none focus:border-brand-400"
+                    >
+                      <option value="">不限分数</option>
+                      <option value="6">≥ 6.0 / 10</option>
+                      <option value="6.5">≥ 6.5 / 10</option>
+                      <option value="7">≥ 7.0 / 10</option>
+                      <option value="7.5">≥ 7.5 / 10</option>
+                      <option value="8">≥ 8.0 / 10</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[10px] font-semibold text-slate-500">所在 / 意向城市</label>
+                    <input
+                      value={jdHfLocation}
+                      onChange={(e) => setJdHfLocation(e.target.value)}
+                      placeholder="如 杭州 / 北京"
+                      className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs text-slate-700 outline-none focus:border-brand-400"
+                    />
+                  </div>
+                </div>
               </div>
               <div className="flex justify-end gap-2 pt-2">
                 <button

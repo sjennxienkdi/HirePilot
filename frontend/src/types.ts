@@ -11,6 +11,17 @@ export interface ParsedJD {
   summary: string;
 }
 
+export interface JDHardCriteria {
+  min_years?: number | null;
+  max_years?: number | null;
+  min_education?: 'any' | 'college' | 'bachelor' | 'master' | 'phd';
+  school_tier?: 'any' | '985' | '211' | 'top_global';
+  required_skills?: string[];
+  skill_match_mode?: 'all' | 'any';
+  min_score?: number | null;
+  location?: string;
+}
+
 export interface JobDescriptionItem {
   id: string;
   title: string;
@@ -25,6 +36,9 @@ export interface JobDescriptionItem {
   parsed: ParsedJD;
   custom_weights?: Record<string, number>;
   has_custom_weights?: boolean;
+  hard_criteria?: JDHardCriteria;
+  has_hard_criteria?: boolean;
+  hard_criteria_summary?: string;
   source_filename: string;
   candidate_count: number;
   created_at: string;

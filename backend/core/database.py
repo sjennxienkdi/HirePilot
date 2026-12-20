@@ -43,6 +43,8 @@ def init_db() -> None:
             jd_cols = {row[1] for row in conn.execute(text("PRAGMA table_info(job_descriptions)")).fetchall()}
             if "custom_weights_json" not in jd_cols:
                 conn.execute(text("ALTER TABLE job_descriptions ADD COLUMN custom_weights_json TEXT DEFAULT '{}'"))
+            if "hard_criteria_json" not in jd_cols:
+                conn.execute(text("ALTER TABLE job_descriptions ADD COLUMN hard_criteria_json TEXT DEFAULT '{}'"))
             if "status" not in jd_cols:
                 conn.execute(text("ALTER TABLE job_descriptions ADD COLUMN status VARCHAR(24) DEFAULT 'active'"))
             if "headcount" not in jd_cols:

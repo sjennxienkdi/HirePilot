@@ -381,3 +381,119 @@ def evaluate_candidate_hard_criteria(
         "overall_score": round(score, 1),
         "missing_required_skills": missing_req_skills,
     }
+
+
+def normalize_hard_criteria(raw: dict[str, Any] | str | None) -> dict[str, Any]:
+    """Normalize a per-JD hard-criteria JSON payload into a clean canonical dict."""
+    if isinstance(raw, str):
+        try:
+            obj = json.loads(raw or "{}")
+        except Exception:
+            obj = {}
+    elif isinstance(raw, dict):
+        obj = raw
+    else:
+        obj = {}
+    if not isinstance(obj, dict):
+        obj = {}
+
+    def _opt_float(val: Any) -> float | None:
+        if val is None or val == "":
+            return None
+        try:
+            f = float(val)
+            return round(f, 1) if f > 0 else None
+        except Exception:
+            return None
+
+    min_edu = str(obj.get("min_education") or "any").strip().lower()
+    if min_edu not in ("any", "college", "bachelor", "master", "phd"):
+        r = parse_education_rank(min_edu)
+        min_edu = {1: "college", 2: "bachelor", 3: "master", 4: "phd"}.get(r, "any")
+
+    school_tier = str(obj.get("school_tier") or "any").strip().lower()
+    if school_tier in ("985_211", "211_plus", "双一流"):
+        school_tier = "211"
+    elif school_tier in ("985_211_overseas", "elite", "海外名校"):
+        school_tier = "top_global"
+    elif school_tier not in ("any", "985", "211", "top_global"):
+        school_tier = "any"
+
+    skill_mode = str(obj.get("skill_match_mode") or "all").strip().lower()
+    if skill_mode not in ("all", "any"):
+        skill_mode = "all"
+
+    return {
+        "min_years": _opt_float(obj.get("min_years")),
+        "max_years": _opt_float(obj.get("max_years")),
+        "min_education": min_edu,
+        "school_tier": school_tier,
+        "required_skills": normalize_skill_list(obj.get("required_skills")),
+        "skill_match_mode": skill_mode,
+        "min_score": _opt_float(obj.get("min_score")),
+        "location": str(obj.get("location") or "").strip()[:100],
+    }
+
+
+def has_active_hard_criteria(criteria: dict[str, Any] | str | None) -> bool:
+    c = normalize_hard_criteria(criteria)
+    return bool(
+        c["min_years"] is not None
+        or c["max_years"] is not None
+        or c["min_education"] != "any"
+        or c["school_tier"] != "any"
+        or c["required_skills"]
+        or c["min_score"] is not None
+        or c["location"]
+    )
+
+
+def format_hard_criteria_summary(criteria: dict[str, Any] | str | None) -> str:
+    """Format a concise Chinese 1-line summary of a JD's saved hard criteria."""
+    c = normalize_hard_criteria(criteria)
+    parts: list[str] = []
+    if c["min_years"] is not None and c["max_years"] is not None:
+        parts.append(f"经验 {c['min_years']:g}-{c['max_years']:g}年")
+    elif c["min_years"] is not None:
+        parts.append(f"经验 ≥{c['min_years']:g}年")
+    elif c["max_years"] is not None:
+        parts.append(f"经验 ≤{c['max_years']:g}年")
+    if c["min_education"] != "any":
+        edu_map = {"college": "大专及以上", "bachelor": "本科及以上", "master": "硕士及以上", "phd": "仅博士"}
+        parts.append(edu_map.get(c["min_education"], c["min_education"]))
+    if c["school_tier"] != "any":
+        parts.append(SCHOOL_TIER_LABELS.get(c["school_tier"], c["school_tier"]))
+    if c["required_skills"]:
+        parts.append(f"必备技能：{'/'.join(c['required_skills'][:4])}")
+    if c["min_score"] is not None:
+        parts.append(f"匹配分 ≥{c['min_score']:.1f}")
+    if c["location"]:
+        parts.append(f"城市：{c['location']}")
+    return " · ".join(parts)
+
+
+def evaluate_candidate_against_jd_criteria(candidate: Any, jd: Any) -> dict[str, Any]:
+    """Evaluate a candidate against the saved `hard_criteria_json` of their JobDescription."""
+    raw = getattr(jd, "hard_criteria_json", "{}") if jd is not None else "{}"
+    c = normalize_hard_criteria(raw)
+    if not has_active_hard_criteria(c):
+        return {"has_criteria": False, "passed": True, "failed_reasons": [], "summary": ""}
+    ev = evaluate_candidate_hard_criteria(
+        candidate,
+        min_years=c["min_years"],
+        max_years=c["max_years"],
+        min_education=c["min_education"],
+        school_tier=c["school_tier"],
+        required_skills=c["required_skills"],
+        skill_match_mode=c["skill_match_mode"],
+        min_score=c["min_score"],
+        location=c["location"],
+    )
+    return {
+        "has_criteria": True,
+        "passed": ev["passed"],
+        "failed_reasons": ev["failed_reasons"],
+        "summary": format_hard_criteria_summary(c),
+        "school_name": ev["school_name"],
+        "school_tier": ev["school_tier"],
+    }

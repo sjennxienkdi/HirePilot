@@ -742,7 +742,8 @@ def build_jd_created_card(
     is_active: bool = False,
     operator_note: str = "",
 ) -> dict[str, Any]:
-    """Build Feishu Card JSON 2.0 confirming auto-created JD (clean by default; optional on-demand talent list)."""
+    """Build Feishu Card JSON 2.0 confirming auto-created JD with one-click hard-criteria presets."""
+    from backend.services.hard_filter import format_hard_criteria_summary, has_active_hard_criteria
     from backend.services.lifecycle import JD_STATUS_LABELS
 
     must_skills = " / ".join((parsed_jd.get("must_have_skills") or [])[:8]) or "已结构化解析"
@@ -751,6 +752,9 @@ def build_jd_created_card(
     edu = parsed_jd.get("education_requirement") or "不限"
     jd_status_label = JD_STATUS_LABELS.get(jd.status or "active", "招聘中")
     hc = max(1, int(jd.headcount or 1))
+    hc_summary = format_hard_criteria_summary(getattr(jd, "hard_criteria_json", "{}"))
+    has_hc = has_active_hard_criteria(getattr(jd, "hard_criteria_json", "{}"))
+    hc_line = f"✅ {hc_summary}" if has_hc else "暂未设定（可点下方快捷按钮，或在私聊直接回复自定义门槛）"
 
     elements: list[dict[str, Any]] = [
         {
@@ -758,7 +762,8 @@ def build_jd_created_card(
             "content": (
                 f"**岗位名称**：{jd.title}\n"
                 f"**所属部门**：{jd.department} | **招聘状态**：{jd_status_label}（计划招 {hc} 人）\n"
-                f"**经验/学历要求**：{min_yr} 年+ · {edu}\n"
+                f"**JD 经验/学历**：{min_yr} 年+ · {edu}\n"
+                f"**硬性初筛门槛**：{hc_line}\n"
                 f"**必备技能**：{must_skills}\n"
                 f"**加分项**：{nice_skills}"
             ),
@@ -784,6 +789,84 @@ def build_jd_created_card(
     if operator_note:
         elements.append({"tag": "markdown", "content": operator_note})
 
+    elements.append(
+        {
+            "tag": "markdown",
+            "content": "**🎯 快捷设定本岗位硬性初筛门槛**（也可直接私聊回复如「要求3年+、本科、985/211、必须会Python」，随时可改）：",
+        }
+    )
+    elements.append(
+        {
+            "tag": "column_set",
+            "flex_mode": "none",
+            "horizontal_spacing": "small",
+            "columns": [
+                {
+                    "tag": "column",
+                    "width": "auto",
+                    "elements": [
+                        _make_callback_button(
+                            "🎓 本科+ · 3年+",
+                            btn_type="default",
+                            value={
+                                "action": "set_jd_hard_criteria",
+                                "jd_id": jd.id,
+                                "min_education": "bachelor",
+                                "min_years": 3,
+                            },
+                        )
+                    ],
+                },
+                {
+                    "tag": "column",
+                    "width": "auto",
+                    "elements": [
+                        _make_callback_button(
+                            "🏫 985/211 · 本科+",
+                            btn_type="default",
+                            value={
+                                "action": "set_jd_hard_criteria",
+                                "jd_id": jd.id,
+                                "min_education": "bachelor",
+                                "school_tier": "211",
+                            },
+                        )
+                    ],
+                },
+                {
+                    "tag": "column",
+                    "width": "auto",
+                    "elements": [
+                        _make_callback_button(
+                            "📚 硕士+ · 985/211",
+                            btn_type="default",
+                            value={
+                                "action": "set_jd_hard_criteria",
+                                "jd_id": jd.id,
+                                "min_education": "master",
+                                "school_tier": "211",
+                            },
+                        )
+                    ],
+                },
+                {
+                    "tag": "column",
+                    "width": "auto",
+                    "elements": [
+                        _make_callback_button(
+                            "🔓 清空/不设门槛",
+                            btn_type="default",
+                            value={
+                                "action": "set_jd_hard_criteria",
+                                "jd_id": jd.id,
+                                "clear": True,
+                            },
+                        )
+                    ],
+                },
+            ],
+        }
+    )
     elements.append(
         {
             "tag": "column_set",
@@ -1306,6 +1389,27 @@ def build_screening_card(
     ]
     if dims_summary:
         elements.append({"tag": "markdown", "content": f"📊 **五维得分**：{dims_summary}"})
+    try:
+        from backend.services.hard_filter import evaluate_candidate_against_jd_criteria
+
+        hc_eval = evaluate_candidate_against_jd_criteria(candidate, jd)
+        if hc_eval.get("has_criteria"):
+            if hc_eval["passed"]:
+                elements.append(
+                    {
+                        "tag": "markdown",
+                        "content": f"🛡️ **本岗硬性门槛核验**：✅ 全部通过（{hc_eval['summary']}）",
+                    }
+                )
+            else:
+                elements.append(
+                    {
+                        "tag": "markdown",
+                        "content": f"🛡️ **本岗硬性门槛核验**：⚠️ **未达标** — {'；'.join(hc_eval['failed_reasons'][:3])}",
+                    }
+                )
+    except Exception:
+        pass
 
     elements.extend(
         [
@@ -4195,6 +4299,57 @@ def handle_card_callback(
             "ok": True,
             "active_jd_id": target_jd.id,
             "toast": {"type": "success", "content": f"已将「{target_jd.title}」设为默认筛岗岗位！"},
+            "card": {"type": "raw", "data": updated_card},
+        }
+
+    # Special card action 2b: User clicked a hard-criteria quick preset button on the JD Created Card!
+    if action == "set_jd_hard_criteria":
+        from backend.services.hard_filter import format_hard_criteria_summary, normalize_hard_criteria
+
+        target_jd_id = str(action_value.get("jd_id") or "").strip()
+        target_jd = db.query(JobDescription).filter(JobDescription.id == target_jd_id).first()
+        if not target_jd:
+            return {"toast": {"type": "error", "content": "未找到目标岗位 JD"}}
+        if action_value.get("clear"):
+            hc_norm = normalize_hard_criteria({})
+        else:
+            hc_norm = normalize_hard_criteria(
+                {
+                    "min_years": action_value.get("min_years"),
+                    "max_years": action_value.get("max_years"),
+                    "min_education": action_value.get("min_education", "any"),
+                    "school_tier": action_value.get("school_tier", "any"),
+                    "required_skills": action_value.get("required_skills") or [],
+                    "min_score": action_value.get("min_score"),
+                    "location": action_value.get("location", ""),
+                }
+            )
+        target_jd.hard_criteria_json = json.dumps(hc_norm, ensure_ascii=False)
+        db.commit()
+        db.refresh(target_jd)
+        summary = format_hard_criteria_summary(hc_norm)
+        parsed_jd_dict = json.loads(target_jd.parsed_json or "{}")
+        note = (
+            f"✅ **已由 {operator} 设定本岗硬性初筛门槛：{summary}**（{_now_cn_str()}）· 后续随时可在私聊或 Web 端修改"
+            if summary
+            else f"🔓 **已由 {operator} 清空本岗硬性初筛门槛**（{_now_cn_str()}）"
+        )
+        updated_card = build_jd_created_card(
+            target_jd,
+            parsed_jd_dict,
+            top_talent=None,
+            is_active=(settings.feishu_active_jd_id.strip() == target_jd.id),
+            operator_note=note,
+        )["card"]
+        return {
+            "ok": True,
+            "jd_id": target_jd.id,
+            "hard_criteria": hc_norm,
+            "hard_criteria_summary": summary,
+            "toast": {
+                "type": "success",
+                "content": f"已保存硬门槛：{summary}" if summary else "已清空该岗位硬性门槛",
+            },
             "card": {"type": "raw", "data": updated_card},
         }
 

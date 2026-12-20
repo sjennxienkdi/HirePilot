@@ -8,6 +8,7 @@ import type {
   InterviewQuestion,
   InterviewSessionItem,
   InterviewerPersona,
+  JDHardCriteria,
   JobDescriptionItem,
   ScreeningStreamEvent,
   TalentSearchResponse,
@@ -117,25 +118,49 @@ export const api = {
   // JDs
   listJDs: () => request<{ items: JobDescriptionItem[] }>('/api/jds'),
 
-  createJD: (payload: { title?: string; department?: string; raw_text: string }) =>
+  createJD: (payload: {
+    title?: string;
+    department?: string;
+    raw_text: string;
+    hard_criteria?: JDHardCriteria;
+  }) =>
     request<{ jd: JobDescriptionItem }>('/api/jds', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     }),
 
-  uploadJDFile: (file: File, department = '') => {
+  uploadJDFile: (file: File, department = '', hardCriteria?: JDHardCriteria) => {
     const fd = new FormData();
     fd.append('file', file);
     fd.append('department', department);
+    if (hardCriteria) {
+      fd.append('hard_criteria_json', JSON.stringify(hardCriteria));
+    }
     return request<{ jd: JobDescriptionItem }>('/api/jds/upload', { method: 'POST', body: fd });
   },
 
-  updateJD: (jdId: string, payload: { title?: string; department?: string; raw_text: string }) =>
+  updateJD: (
+    jdId: string,
+    payload: { title?: string; department?: string; raw_text: string; hard_criteria?: JDHardCriteria },
+  ) =>
     request<{ ok: boolean; jd: JobDescriptionItem }>(`/api/jds/${jdId}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
+    }),
+
+  updateJdHardCriteria: (jdId: string, criteria: JDHardCriteria) =>
+    request<{
+      ok: boolean;
+      jd: JobDescriptionItem;
+      hard_criteria: JDHardCriteria;
+      hard_criteria_summary: string;
+      message: string;
+    }>(`/api/jds/${jdId}/hard-criteria`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(criteria),
     }),
 
   deleteJD: (jdId: string) =>

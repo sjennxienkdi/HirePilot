@@ -3800,6 +3800,125 @@ def test_structured_hard_filter_years_degree_985_211_and_one_click_reject(client
         assert t_res["failed_count"] == 2
 
 
+def test_per_jd_hard_criteria_at_create_edit_feishu_card_and_agent(client: TestClient):
+    """Verify per-JD persistent hard criteria lifecycle:
+    1. Set hard criteria at JD creation (`POST /api/jds`) & update anytime (`PUT /api/jds/{id}/hard-criteria`).
+    2. Feishu `build_jd_created_card` exposes quick-set buttons and `set_jd_hard_criteria` callback persists & refreshes card.
+    3. Feishu `build_screening_card` displays pass/fail hard-criteria verification line.
+    4. Feishu Agent `create_job_description` flags `needs_hard_criteria_confirmation=True` when unset,
+       and `update_jd_hard_criteria` merges partial edits without wiping existing fields.
+    """
+    from backend.agents import feishu_agent as agent_mod
+    from backend.core import database as db_mod
+    from backend.services import feishu as feishu_mod
+
+    # 1. Create JD with hard criteria right at creation
+    r_c = client.post(
+        "/api/jds",
+        json={
+            "title": "带硬门槛的后端岗位",
+            "department": "研发部",
+            "raw_text": "岗位职责：负责高并发 Python/FastAPI 与 Agent 运行时开发，熟悉 LangGraph 与 PostgreSQL。",
+            "hard_criteria": {
+                "min_years": 3,
+                "min_education": "bachelor",
+                "school_tier": "211",
+                "required_skills": ["Python"],
+                "location": "杭州",
+            },
+        },
+    )
+    assert r_c.status_code == 200
+    jd_data = r_c.json()["jd"]
+    jd_id = jd_data["id"]
+    assert jd_data["has_hard_criteria"] is True
+    assert "经验 ≥3年" in jd_data["hard_criteria_summary"]
+    assert "985 / 211" in jd_data["hard_criteria_summary"]
+    assert "杭州" in jd_data["hard_criteria_summary"]
+
+    # Update anytime via PUT /api/jds/{id}/hard-criteria
+    r_u = client.put(
+        f"/api/jds/{jd_id}/hard-criteria",
+        json={"min_years": 5, "min_education": "master", "school_tier": "985"},
+    )
+    assert r_u.status_code == 200
+    assert "经验 ≥5年" in r_u.json()["hard_criteria_summary"]
+    assert "硕士及以上" in r_u.json()["hard_criteria_summary"]
+    assert "985 院校" in r_u.json()["hard_criteria_summary"]
+
+    # 2. Feishu Agent create_job_description without hard criteria -> prompts HR to confirm!
+    with db_mod.SessionLocal() as db:
+        r_ag_create = agent_mod._execute_tool(
+            db,
+            "create_job_description",
+            {
+                "title": "飞书新建测试岗",
+                "raw_text": "岗位职责：负责大模型推理优化与 Agent 编排系统建设，熟悉 Python、CUDA 与分布式部署。",
+            },
+            chat_key="oc_jd_hc_test",
+            chat_id="oc_jd_hc_test",
+            operator_open_id="ou_jd_hc",
+            mode="simulated",
+        )
+        assert r_ag_create["ok"] is True
+        assert r_ag_create["needs_hard_criteria_confirmation"] is True
+        assert "硬性初筛门槛" in r_ag_create["message"]
+        new_jd_id = r_ag_create["jd_id"]
+
+        # Verify JD Created Card contains `set_jd_hard_criteria` quick-set buttons
+        jd_obj = db.query(JobDescription).filter(JobDescription.id == new_jd_id).first()
+        assert jd_obj is not None
+        jd_card = feishu_mod.build_jd_created_card(jd_obj, json.loads(jd_obj.parsed_json or "{}"))
+        btns = extract_card_callback_buttons(jd_card)
+        assert any(b.get("value", {}).get("action") == "set_jd_hard_criteria" for b in btns)
+
+        # Clicking a quick-set button updates DB & returns refreshed Card JSON 2.0
+        cb = feishu_mod.handle_card_callback(
+            db,
+            {
+                "action": {
+                    "value": {
+                        "action": "set_jd_hard_criteria",
+                        "jd_id": new_jd_id,
+                        "min_education": "bachelor",
+                        "min_years": 3,
+                    }
+                }
+            },
+            mode="simulated",
+            run_background_post_actions=False,
+        )
+        assert cb["ok"] is True
+        assert "经验 ≥3年" in cb["hard_criteria_summary"]
+        assert "本科及以上" in cb["hard_criteria_summary"]
+
+        # Agent `update_jd_hard_criteria` merges partial update (changes school_tier without losing min_years=3!)
+        r_merge = agent_mod._execute_tool(
+            db,
+            "update_jd_hard_criteria",
+            {"school_tier": "211"},
+            chat_key="oc_jd_hc_test",
+            chat_id="oc_jd_hc_test",
+            operator_open_id="ou_jd_hc",
+            mode="simulated",
+        )
+        assert r_merge["ok"] is True
+        assert r_merge["hard_criteria"]["min_years"] == 3.0
+        assert r_merge["hard_criteria"]["school_tier"] == "211"
+
+        # Screening card displays hard-criteria verification badge
+        cands = db.query(Candidate).all()
+        assert cands
+        sc_card = feishu_mod.build_screening_card(
+            cands[0],
+            jd_obj,
+            json.loads(cands[0].evaluation_json or "{}"),
+            len(json.loads(cands[0].questions_json or "[]")),
+        )
+        assert "本岗硬性门槛核验" in json.dumps(sc_card, ensure_ascii=False)
+
+
+
 
 
 

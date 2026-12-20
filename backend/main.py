@@ -80,6 +80,7 @@ from backend.models.schemas import (
     InterviewMessageRequest,
     InterviewStartRequest,
     JDCreateRequest,
+    JDHardCriteriaConfig,
     JDStatusUpdateRequest,
     JDUpdateRequest,
     JDWeightsUpdateRequest,
@@ -129,6 +130,9 @@ from backend.services.feishu_ws import (
 from backend.services.hard_filter import (
     detect_university_info,
     evaluate_candidate_hard_criteria,
+    format_hard_criteria_summary,
+    has_active_hard_criteria,
+    normalize_hard_criteria,
     parse_education_rank,
 )
 from backend.services.flywheel import (
@@ -313,6 +317,7 @@ def _recalculate_jd_candidates_with_weights(
 def _serialize_jd(jd: JobDescription, candidate_count: int = 0, hired_count: int = 0) -> dict[str, Any]:
     active_weights, has_custom_weights = get_jd_active_weights(jd)
     st = jd.status or "active"
+    hc = normalize_hard_criteria(getattr(jd, "hard_criteria_json", "{}"))
     return {
         "id": jd.id,
         "title": jd.title,
@@ -327,6 +332,9 @@ def _serialize_jd(jd: JobDescription, candidate_count: int = 0, hired_count: int
         "parsed": json.loads(jd.parsed_json or "{}"),
         "custom_weights": active_weights,
         "has_custom_weights": has_custom_weights,
+        "hard_criteria": hc,
+        "has_hard_criteria": has_active_hard_criteria(hc),
+        "hard_criteria_summary": format_hard_criteria_summary(hc),
         "source_filename": jd.source_filename,
         "candidate_count": candidate_count,
         "created_at": _iso_utc(jd.created_at),
@@ -720,6 +728,7 @@ def list_jds(db: Session = Depends(get_db)):
 @app.post("/api/jds", dependencies=[Depends(require_api_auth)])
 def create_jd(req: JDCreateRequest, db: Session = Depends(get_db)):
     parsed, trace = parse_job_description(req.raw_text, req.title, req.department)
+    hc_norm = normalize_hard_criteria(req.hard_criteria.model_dump() if req.hard_criteria else None)
     jd = JobDescription(
         title=req.title.strip() if req.title and req.title.strip() else parsed.title,
         department=req.department or parsed.department,
@@ -727,6 +736,7 @@ def create_jd(req: JDCreateRequest, db: Session = Depends(get_db)):
         headcount=req.headcount,
         raw_text=req.raw_text.strip(),
         parsed_json=json.dumps(parsed.model_dump(), ensure_ascii=False),
+        hard_criteria_json=json.dumps(hc_norm, ensure_ascii=False),
         source_filename="手动粘贴 / 编辑",
     )
     db.add(jd)
@@ -739,6 +749,7 @@ def create_jd(req: JDCreateRequest, db: Session = Depends(get_db)):
 async def upload_jd_file(
     file: UploadFile = File(...),
     department: str = Form(""),
+    hard_criteria_json: str = Form(""),
     db: Session = Depends(get_db),
 ):
     content = await file.read()
@@ -748,11 +759,13 @@ async def upload_jd_file(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     parsed, trace = parse_job_description(doc.text, None, department)
+    hc_norm = normalize_hard_criteria(hard_criteria_json)
     jd = JobDescription(
         title=parsed.title,
         department=department or parsed.department,
         raw_text=doc.text,
         parsed_json=json.dumps(parsed.model_dump(), ensure_ascii=False),
+        hard_criteria_json=json.dumps(hc_norm, ensure_ascii=False),
         source_filename=doc.filename,
     )
     db.add(jd)
@@ -763,7 +776,7 @@ async def upload_jd_file(
 
 @app.put("/api/jds/{jd_id}", dependencies=[Depends(require_api_auth)])
 def update_jd(jd_id: str, req: JDUpdateRequest, db: Session = Depends(get_db)):
-    """Edit JD title/department/raw_text and refresh its structured baseline."""
+    """Edit JD title/department/raw_text/hard_criteria and refresh its structured baseline."""
     jd = db.query(JobDescription).filter(JobDescription.id == jd_id).first()
     if not jd:
         raise HTTPException(status_code=404, detail="指定的岗位 JD 不存在")
@@ -775,6 +788,10 @@ def update_jd(jd_id: str, req: JDUpdateRequest, db: Session = Depends(get_db)):
         jd.headcount = req.headcount
     jd.raw_text = req.raw_text.strip()
     jd.parsed_json = json.dumps(parsed.model_dump(), ensure_ascii=False)
+    if req.hard_criteria is not None:
+        jd.hard_criteria_json = json.dumps(
+            normalize_hard_criteria(req.hard_criteria.model_dump()), ensure_ascii=False
+        )
     db.commit()
     db.refresh(jd)
     jd_cands = db.query(Candidate).filter(Candidate.jd_id == jd.id).all()
@@ -782,6 +799,36 @@ def update_jd(jd_id: str, req: JDUpdateRequest, db: Session = Depends(get_db)):
     if jd.title != old_title and jd_cands:
         schedule_live_bitable_upsert([c.id for c in jd_cands], reason="岗位名称变更")
     return {"ok": True, "jd": _serialize_jd(jd, len(jd_cands), hired_cnt), "trace": trace.model_dump()}
+
+
+@app.put("/api/jds/{jd_id}/hard-criteria", dependencies=[Depends(require_api_auth)])
+def update_jd_hard_criteria_endpoint(
+    jd_id: str,
+    req: JDHardCriteriaConfig,
+    db: Session = Depends(get_db),
+):
+    """Set or update a JD's persistent structured hard-criteria thresholds anytime."""
+    jd = db.query(JobDescription).filter(JobDescription.id == jd_id).first()
+    if not jd:
+        raise HTTPException(status_code=404, detail="指定的岗位 JD 不存在")
+    hc_norm = normalize_hard_criteria(req.model_dump())
+    jd.hard_criteria_json = json.dumps(hc_norm, ensure_ascii=False)
+    db.commit()
+    db.refresh(jd)
+    cands = db.query(Candidate).filter(Candidate.jd_id == jd.id).all()
+    hired_cnt = sum(1 for c in cands if c.pipeline_status == "offer")
+    summary = format_hard_criteria_summary(hc_norm)
+    return {
+        "ok": True,
+        "jd": _serialize_jd(jd, len(cands), hired_cnt),
+        "hard_criteria": hc_norm,
+        "hard_criteria_summary": summary,
+        "message": (
+            f"已保存「{jd.title}」硬性初筛门槛：{summary}"
+            if summary
+            else f"已清空「{jd.title}」硬性初筛门槛（当前不限）"
+        ),
+    }
 
 
 @app.patch("/api/jds/{jd_id}/status", dependencies=[Depends(require_api_auth)])

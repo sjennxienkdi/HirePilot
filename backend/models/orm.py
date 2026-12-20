@@ -27,6 +27,7 @@ class JobDescription(Base):
     raw_text: Mapped[str] = mapped_column(Text, nullable=False)
     parsed_json: Mapped[str] = mapped_column(Text, default="{}")
     custom_weights_json: Mapped[str] = mapped_column(Text, default="{}")
+    hard_criteria_json: Mapped[str] = mapped_column(Text, default="{}")
     source_filename: Mapped[str] = mapped_column(String(255), default="手动输入")
     # Lifecycle status: active (招聘中) | paused (暂停招聘) | closed (已招满/结束)
     status: Mapped[str] = mapped_column(String(24), default="active", index=True)

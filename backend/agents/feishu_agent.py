@@ -650,7 +650,7 @@ AGENT_TOOL_SPECS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "create_job_description",
-            "description": "当用户发来一段岗位 JD 文本或上传了岗位 JD 文件、要求建立新岗位时调用：自动结构化解析岗位名称、部门、必备技能与加分项，存入岗位库并推送建岗卡片。优先传 attachment_id 无损读取全文。注意：建岗后不要自动去人才库捞人，除非用户明确提出捞人需求。",
+            "description": "当用户发来一段岗位 JD 文本、截图或上传了岗位 JD 文件、要求建立新岗位时调用：自动结构化解析岗位名称、部门、必备技能与加分项，存入岗位库并推送建岗卡片。若用户同时交代了硬性门槛（最低年限/学历/985·211/必备技能/城市）可一并传入；若未交代，建岗后请顺手反问用户是否需要设定硬性初筛门槛。优先传 attachment_id 无损读取全文。注意：建岗后不要自动去人才库捞人。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -660,6 +660,11 @@ AGENT_TOOL_SPECS: list[dict[str, Any]] = [
                     "department": {"type": "string", "description": "可选：所属部门名称"},
                     "headcount": {"type": "integer", "description": "计划招聘人数（默认 1）"},
                     "set_as_active": {"type": "boolean", "description": "是否将该新岗位设为当前默认筛岗 JD，默认 false（不锁定时发简历会自动匹配活跃多岗并反问确认）"},
+                    "min_years": {"type": "number", "description": "可选：建岗时直接设定的最低工作年限硬门槛"},
+                    "min_education": {"type": "string", "enum": ["any", "college", "bachelor", "master", "phd"], "description": "可选：建岗时直接设定的最低学历硬门槛"},
+                    "school_tier": {"type": "string", "enum": ["any", "985", "211", "top_global"], "description": "可选：建岗时直接设定的院校层次硬门槛"},
+                    "required_skills": {"type": "array", "items": {"type": "string"}, "description": "可选：建岗时直接设定的必备技能硬门槛"},
+                    "location": {"type": "string", "description": "可选：建岗时直接设定的城市硬门槛"},
                 },
             },
         },
@@ -963,6 +968,40 @@ AGENT_TOOL_SPECS: list[dict[str, Any]] = [
                         "enum": ["preview", "reject", "talent_pool"],
                         "description": "preview(仅预览，默认) / reject(一键淘汰未达标并同步表格) / talent_pool(未达标批量转入人才库)",
                     },
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "update_jd_hard_criteria",
+            "description": "为指定岗位（或刚刚建立的岗位）持久化设定、修改或清空结构化硬性初筛门槛（工作年限、本硕学历、985/211/海外名校、必备技能、最低匹配分、城市）。保存后在前端与飞书初筛卡片永久生效，且可随时再次修改。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "jd_keyword": {"type": "string", "description": "岗位关键词（留空默认操作刚刚建立或上文提及的岗位）"},
+                    "jd_id": {"type": "string", "description": "可选：精确岗位 ID"},
+                    "min_years": {"type": "number", "description": "最低工作年限（如 3；传 0 表示不限）"},
+                    "max_years": {"type": "number", "description": "可选：最高工作年限上限"},
+                    "min_education": {
+                        "type": "string",
+                        "enum": ["any", "college", "bachelor", "master", "phd"],
+                        "description": "最低学历：any(不限) / college(大专+) / bachelor(本科+) / master(硕士+) / phd(博士)",
+                    },
+                    "school_tier": {
+                        "type": "string",
+                        "enum": ["any", "985", "211", "top_global"],
+                        "description": "院校层次：any(不限) / 985(仅985) / 211(985与211) / top_global(985/211/海外名校)",
+                    },
+                    "required_skills": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "必备硬技能列表",
+                    },
+                    "min_score": {"type": "number", "description": "最低 AI 匹配分（0-10）"},
+                    "location": {"type": "string", "description": "所在或意向城市"},
+                    "clear": {"type": "boolean", "description": "是否清空该岗位的全部硬性门槛（设为 true 时重置为不限）"},
                 },
             },
         },
@@ -1842,6 +1881,12 @@ def _execute_tool(
         )
 
     if tool_name == "create_job_description":
+        from backend.services.hard_filter import (
+            format_hard_criteria_summary,
+            has_active_hard_criteria,
+            normalize_hard_criteria,
+        )
+
         raw_jd, source_fn, _ = _resolve_payload_text("raw_text", "飞书对话识别建岗")
         if len(raw_jd) < 20:
             return {"ok": False, "error": "岗位 JD 内容过短（少于 20 字），请提供岗位职责或任职要求。"}
@@ -1849,6 +1894,17 @@ def _execute_tool(
         dept_hint = str(args.get("department") or "").strip() or None
         headcount = max(1, int(args.get("headcount") or 1))
         parsed, _trace = parse_job_description(raw_jd, title_hint, dept_hint)
+        hc_norm = normalize_hard_criteria(
+            {
+                "min_years": args.get("min_years"),
+                "min_education": args.get("min_education", "any"),
+                "school_tier": args.get("school_tier", "any"),
+                "required_skills": args.get("required_skills") or [],
+                "location": args.get("location", ""),
+            }
+        )
+        hc_has = has_active_hard_criteria(hc_norm)
+        hc_summary = format_hard_criteria_summary(hc_norm)
         jd = JobDescription(
             title=title_hint or parsed.title,
             department=dept_hint or parsed.department,
@@ -1856,6 +1912,7 @@ def _execute_tool(
             headcount=headcount,
             raw_text=raw_jd,
             parsed_json=json.dumps(parsed.model_dump(), ensure_ascii=False),
+            hard_criteria_json=json.dumps(hc_norm, ensure_ascii=False),
             source_filename=source_fn,
         )
         db.add(jd)
@@ -1895,8 +1952,20 @@ def _execute_tool(
             "nice_to_have_skills": parsed.nice_to_have_skills[:5],
             "min_years": parsed.min_years,
             "education_requirement": parsed.education_requirement,
+            "hard_criteria": hc_norm,
+            "hard_criteria_summary": hc_summary,
+            "needs_hard_criteria_confirmation": not hc_has,
             "set_as_active": set_active,
-            "message": f"已成功识别并建立新岗位 JD「{jd.title}」（{jd.department} · 状态：招聘中 · 计划招 {headcount} 人）。如需从活跃人才库按需捞人，直接告诉我即可。",
+            "message": (
+                f"已成功识别并建立新岗位 JD「{jd.title}」（{jd.department} · 状态：招聘中 · 计划招 {headcount} 人"
+                + (f" · 已设硬门槛：{hc_summary}）。" if hc_has else "）。")
+                + (
+                    "要不要顺便为这个岗位设定硬性初筛门槛（例如最低工作年限、本科/硕士学历、985/211/海外名校、必备技能或城市）？"
+                    "你可以直接点建岗卡片上的快捷按钮，或直接回复告诉我要求（不需要的话以后随时也能再改）。"
+                    if not hc_has
+                    else "后续随时可以在私聊或 Web 端调整该岗位硬性门槛。"
+                )
+            ),
         }
 
     if tool_name == "update_job_status":
@@ -2426,6 +2495,64 @@ def _execute_tool(
             "bitable_synced": bool(affected_ids and settings.is_feishu_bitable_configured),
         }
 
+    if tool_name == "update_jd_hard_criteria":
+        from backend.services.hard_filter import (
+            evaluate_candidate_against_jd_criteria,
+            format_hard_criteria_summary,
+            normalize_hard_criteria,
+        )
+
+        jd_kw = str(args.get("jd_keyword") or "").strip()
+        jd_id_arg = str(args.get("jd_id") or "").strip() or ("" if jd_kw else str(bucket.get("last_jd_id") or ""))
+        jd = _resolve_jd_by_keyword(db, jd_kw, jd_id_arg)
+        if not jd:
+            return {"ok": False, "error": "未找到目标岗位 JD，请指明岗位名称或先查看岗位列表。"}
+
+        if args.get("clear"):
+            hc_norm = normalize_hard_criteria({})
+        else:
+            # Merge partial updates cleanly onto existing saved criteria so HR can say "把学历改成硕士" without wiping years!
+            existing = normalize_hard_criteria(getattr(jd, "hard_criteria_json", "{}"))
+            merged = dict(existing)
+            for key in ("min_years", "max_years", "min_education", "school_tier", "required_skills", "min_score", "location"):
+                if key in args and args[key] is not None:
+                    merged[key] = args[key]
+            hc_norm = normalize_hard_criteria(merged)
+
+        jd.hard_criteria_json = json.dumps(hc_norm, ensure_ascii=False)
+        db.commit()
+        db.refresh(jd)
+        summary = format_hard_criteria_summary(hc_norm)
+        remember_chat_context(chat_key, jd_id=jd.id)
+
+        # Preview impact on existing candidates under this JD (non-destructive)
+        jd_cands = db.query(Candidate).filter(Candidate.jd_id == jd.id).all()
+        passed_n = 0
+        failed_names: list[str] = []
+        for c in jd_cands:
+            ev = evaluate_candidate_against_jd_criteria(c, jd)
+            if ev["passed"]:
+                passed_n += 1
+            else:
+                failed_names.append(f"{c.name}（{'；'.join(ev['failed_reasons'][:2])}）")
+
+        return {
+            "ok": True,
+            "jd_id": jd.id,
+            "jd_title": jd.title,
+            "hard_criteria": hc_norm,
+            "hard_criteria_summary": summary or "不限（已清空）",
+            "existing_candidate_count": len(jd_cands),
+            "existing_passed_count": passed_n,
+            "existing_failed_count": len(failed_names),
+            "existing_failed_preview": failed_names[:8],
+            "message": (
+                f"已为「{jd.title}」保存硬性初筛门槛：{summary}。后续简历初筛卡片和 Web 控制台都会自动标出达标状态，随时可修改。"
+                if summary
+                else f"已清空「{jd.title}」的硬性初筛门槛。"
+            ),
+        }
+
     return {"ok": False, "error": f"未知工具：{tool_name}"}
 
 
@@ -2952,7 +3079,7 @@ def _build_agent_system_prompt(db: Session, chat_key: str, operator_open_id: str
         + "\n\n【严格工作原则】\n"
         "1. **自主工具编排 & 绝不编造数据**：不要只口头空谈，优先调用最合适的工具完成操作；任何候选人分数、状态、云文档链接、AI 初面链接、飞书会议链接、空闲时段都必须来自工具真实返回。\n"
         "2. **无损附件槽优先（`attachment_id`）**：当用户上传了文件或粘贴了长段 JD / 简历、消息里带有 `attachment_id=att_xxxx` 时，**直接把 `attachment_id` 传给 `create_job_description` / `analyze_resume_text` / `match_resume_to_jds`**，不需要在工具参数里重抄整段长文（更快且 100% 保留原文与 PDF 原件）。\n"
-        "3. **干净建岗 & 按需捞人**：判断用户发来的是岗位描述/JD（无论是贴文字、富文本还是上传 JD 文件）时，直接调用 `create_job_description` 建岗（绝不反问要不要建岗），且**绝不要**主动顺带调用 `recommend_candidates_for_jd` 捞人；仅当用户明确要求捞人时才按需调用。\n"
+        "3. **干净建岗 + 主动询问硬门槛 & 按需捞人**：判断用户发来的是岗位描述/JD（无论是贴文字、富文本、截图还是上传 JD 文件）时，直接调用 `create_job_description` 建岗（绝不反问要不要建岗），且**绝不要**主动顺带调用 `recommend_candidates_for_jd` 捞人；若 `create_job_description` 返回 `needs_hard_criteria_confirmation=true`（建岗时尚未设硬门槛），**务必在回复末尾简洁问一句 HR 是否需要设定硬性初筛门槛**（如最低工作年限、本科/硕士、985/211/海外名校、必备技能、城市），提示可直接点卡片快捷按钮或直接回复设定，后续随时也能改；用户回复具体门槛要求时立即调用 `update_jd_hard_criteria` 保存。\n"
         "4. **简历评估与多岗反问**：判断用户发来的是候选人简历时，调用 `analyze_resume_text`（若用户明确只要先看各岗匹配度则调 `match_resume_to_jds`）；系统在未锁岗且多岗在招时会自动弹选岗反问卡片；用户回复“选第1个/用XX岗”时调用 `confirm_pending_resume_jd`。\n"
         "5. **AI 初面与飞书复试闭环**：用户要给候选人发 AI 初面/AI 面试链接时调用 `create_ai_interview_invite`；要约真人飞书视频会议时先查 `check_calendar_freebusy` 或直接调 `schedule_interview`。\n"
         "6. **岗位与人才库活跃语义**：问「现在人才库有哪些人 / 看看人才库」时，指全库活跃候选人，调 `search_candidates` 不要传 `pipeline_status='talent_pool'`（仅当明确问“储备池/待定池”时才过滤）；某人状态更新为 `offer` 且岗位招满时主动提示是否关闭岗位。\n"
