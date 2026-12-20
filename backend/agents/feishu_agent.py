@@ -925,6 +925,48 @@ AGENT_TOOL_SPECS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "hard_filter_candidates",
+            "description": "按硬性招聘条件（最低/最高工作年限、最低学历 college/bachelor/master/phd、院校背景 985/211/海外名校、必备技能、最低匹配分、所在城市）对候选人进行结构化筛选，支持仅预览不改库(preview)、一键淘汰未达标候选人(reject)或批量转入人才库(talent_pool)并自动同步飞书多维表格。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "jd_keyword": {"type": "string", "description": "可选：限定只筛选某个岗位的候选人"},
+                    "min_years": {"type": "number", "description": "最低工作年限要求（如 3 表示至少 3 年）"},
+                    "max_years": {"type": "number", "description": "可选：最高工作年限上限"},
+                    "min_education": {
+                        "type": "string",
+                        "enum": ["any", "college", "bachelor", "master", "phd"],
+                        "description": "最低学历：any(不限) / college(大专+) / bachelor(本科+) / master(硕士+) / phd(博士)",
+                    },
+                    "school_tier": {
+                        "type": "string",
+                        "enum": ["any", "985", "211", "top_global"],
+                        "description": "院校硬性门槛：any(不限) / 985(仅985) / 211(985与211) / top_global(985/211/海外名校)",
+                    },
+                    "required_skills": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "必备硬技能关键词列表（如 ['Python', 'LangGraph']）",
+                    },
+                    "skill_match_mode": {
+                        "type": "string",
+                        "enum": ["all", "any"],
+                        "description": "all(全部命中，默认) / any(任一命中)",
+                    },
+                    "min_score": {"type": "number", "description": "最低 AI 匹配分（0-10）"},
+                    "location": {"type": "string", "description": "所在或意向城市关键词（如 '杭州'）"},
+                    "action": {
+                        "type": "string",
+                        "enum": ["preview", "reject", "talent_pool"],
+                        "description": "preview(仅预览，默认) / reject(一键淘汰未达标并同步表格) / talent_pool(未达标批量转入人才库)",
+                    },
+                },
+            },
+        },
+    },
 ]
 
 
@@ -2296,6 +2338,93 @@ def _execute_tool(
             return inv
         remember_chat_context(chat_key, candidate_id=cand.id, candidate_name=cand.name, jd_id=cand.jd_id)
         return inv
+
+    if tool_name == "hard_filter_candidates":
+        from backend.services.hard_filter import evaluate_candidate_hard_criteria
+
+        jd_kw = str(args.get("jd_keyword") or "").strip()
+        q = db.query(Candidate)
+        jd_label = "全部岗位"
+        if jd_kw:
+            jd_obj = _resolve_jd_by_keyword(db, jd_kw)
+            if not jd_obj:
+                return {"ok": False, "error": f"未找到包含「{jd_kw}」的岗位 JD"}
+            q = q.filter(Candidate.jd_id == jd_obj.id)
+            jd_label = jd_obj.title
+        rows = q.order_by(Candidate.overall_score.desc()).all()
+
+        action = str(args.get("action") or "preview").strip().lower()
+        if action not in ("preview", "reject", "talent_pool"):
+            action = "preview"
+        min_years = float(args["min_years"]) if args.get("min_years") is not None else None
+        max_years = float(args["max_years"]) if args.get("max_years") is not None else None
+        min_edu = str(args.get("min_education") or "any").strip()
+        school_tier = str(args.get("school_tier") or "any").strip()
+        req_skills = args.get("required_skills") or []
+        skill_mode = str(args.get("skill_match_mode") or "all").strip()
+        min_score = float(args["min_score"]) if args.get("min_score") is not None else None
+        location = str(args.get("location") or "").strip()
+
+        excluded = {"rejected", "offer", "expired"}
+        passed: list[dict[str, Any]] = []
+        failed: list[dict[str, Any]] = []
+        affected_ids: list[str] = []
+        now_utc = datetime.now(timezone.utc)
+        target_status = "rejected" if action == "reject" else "talent_pool"
+
+        for c in rows:
+            ev = evaluate_candidate_hard_criteria(
+                c,
+                min_years=min_years,
+                max_years=max_years,
+                min_education=min_edu,
+                school_tier=school_tier,
+                required_skills=req_skills,
+                skill_match_mode=skill_mode,
+                min_score=min_score,
+                location=location,
+            )
+            item = {
+                "id": c.id,
+                "name": c.name,
+                "score": ev["overall_score"],
+                "years": ev["years_experience"],
+                "education": ev["education_level"],
+                "school": ev["school_name"],
+                "school_tier": ev["school_tier"],
+                "status": PIPELINE_STATUS_LABELS.get(c.pipeline_status, c.pipeline_status),
+                "failed_reasons": ev["failed_reasons"],
+            }
+            if ev["passed"]:
+                passed.append(item)
+            else:
+                failed.append(item)
+                if action in ("reject", "talent_pool") and c.pipeline_status not in excluded:
+                    c.pipeline_status = target_status
+                    c.last_contacted_at = now_utc
+                    reason_str = "；".join(ev["failed_reasons"][:3])
+                    c.archived_reason = (
+                        f"硬性筛选淘汰：{reason_str}" if action == "reject" else f"硬性筛选转入人才库：{reason_str}"
+                    )[:250]
+                    affected_ids.append(c.id)
+
+        if affected_ids:
+            db.commit()
+            lbl = PIPELINE_STATUS_LABELS.get(target_status, target_status)
+            schedule_live_bitable_upsert(affected_ids, reason=f"飞书Agent硬性筛选->{lbl}")
+
+        return {
+            "ok": True,
+            "scope": jd_label,
+            "action": action,
+            "total_checked": len(rows),
+            "passed_count": len(passed),
+            "failed_count": len(failed),
+            "affected_count": len(affected_ids),
+            "passed_top": passed[:10],
+            "failed_items": failed[:15],
+            "bitable_synced": bool(affected_ids and settings.is_feishu_bitable_configured),
+        }
 
     return {"ok": False, "error": f"未知工具：{tool_name}"}
 

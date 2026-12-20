@@ -3658,5 +3658,148 @@ def test_feishu_multimodal_vision_image_and_post_mixed_messages(client: TestClie
     assert "data:image/" not in mem_dump
 
 
+def test_structured_hard_filter_years_degree_985_211_and_one_click_reject(client: TestClient):
+    """Verify structured hard-criteria filtering across backend engine, REST API, and Feishu Agent tool:
+    1. Accurate 985 / 211 / Overseas Top / General university tier tagging + degree ranking.
+    2. Preview (`action='preview'`) accurately identifies passed & failed candidates with Chinese reasons.
+    3. One-click reject (`action='reject'`) updates non-compliant candidates, writes `archived_reason`,
+       and protects `offer` candidates from accidental elimination.
+    4. Feishu Agent tool `hard_filter_candidates` works cleanly end-to-end.
+    """
+    from backend.agents import feishu_agent as agent_mod
+    from backend.core import database as db_mod
+    from backend.services.hard_filter import detect_university_info, parse_education_rank
+
+    assert detect_university_info({"education": [{"school": "浙江大学"}]}, "")["school_tier"] == "985"
+    assert detect_university_info({}, "2022年毕业于清华大学计算机系")["school_tier"] == "985"
+    assert detect_university_info({"education": [{"school": "北京邮电大学"}]}, "")["school_tier"] == "211"
+    assert detect_university_info({"education": [{"school": "西安电子科技大学"}]}, "")["school_tier"] == "211"
+    assert detect_university_info({"education": [{"school": "Stanford University"}]}, "")["school_tier"] == "海外名校"
+    assert detect_university_info({"education": [{"school": "杭州电子科技大学"}]}, "")["school_tier"] == "普通院校"
+    assert parse_education_rank("硕士研究生") == 3
+    assert parse_education_rank("统招本科") == 2
+
+    # Create a dedicated test JD + 3 candidates with distinct years/degree/school profiles
+    jd_res = client.post(
+        "/api/jds",
+        json={
+            "title": "硬筛测试 AI 工程师",
+            "department": "基础平台部",
+            "raw_text": "岗位职责：负责 Python、LangGraph Agent 系统开发。\n任职要求：硕士及以上学历，985/211 优先，3年以上后端经验。",
+        },
+    )
+    assert jd_res.status_code == 200
+    jd_id = jd_res.json()["jd"]["id"]
+
+    resumes = [
+        (
+            "cand_pass_985.txt",
+            "姓名：张清北\n教育背景：清华大学 计算机科学与技术 硕士\n工作年限：5年\n城市：杭州\n技能：Python, FastAPI, LangGraph, PostgreSQL\n项目经历：主导多智能体编排平台。",
+        ),
+        (
+            "cand_fail_junior.txt",
+            "姓名：李初级\n教育背景：某民办职业学院 软件技术 大专\n工作年限：1年\n城市：上海\n技能：HTML, CSS, JavaScript\n项目经历：参与前端页面切图与静态展示开发工作。",
+        ),
+        (
+            "cand_offer_protected.txt",
+            "姓名：王已录用\n教育背景：杭州电子科技大学 软件工程 本科\n工作年限：2年\n城市：杭州\n技能：Python, FastAPI\n项目经历：负责内部运营后台接口开发。",
+        ),
+    ]
+    created_ids: dict[str, str] = {}
+    for fname, content in resumes:
+        up = client.post(
+            "/api/screening/upload",
+            data={"jd_id": jd_id, "auto_push_feishu": "false", "generate_questions_mode": "skip"},
+            files=[("files", (fname, content.encode("utf-8"), "text/plain"))],
+        )
+        assert up.status_code == 200
+        c = up.json()["candidates"][0]
+        created_ids[fname] = c["id"]
+
+    # Force clean deterministic numeric/degree fields and mark 王已录用 as `offer` to verify protection
+    with db_mod.SessionLocal() as db:
+        c_pass = db.query(Candidate).filter(Candidate.id == created_ids["cand_pass_985.txt"]).first()
+        c_fail = db.query(Candidate).filter(Candidate.id == created_ids["cand_fail_junior.txt"]).first()
+        c_offer = db.query(Candidate).filter(Candidate.id == created_ids["cand_offer_protected.txt"]).first()
+        assert c_pass and c_fail and c_offer
+        c_pass.years_experience = 5.0
+        c_pass.education_level = "硕士"
+        c_fail.years_experience = 1.0
+        c_fail.education_level = "大专"
+        c_offer.years_experience = 2.0
+        c_offer.education_level = "本科"
+        c_offer.pipeline_status = "offer"
+        db.commit()
+
+    # Verify serialized candidate carries school_tier badge
+    cand_detail = client.get(f"/api/candidates/{created_ids['cand_pass_985.txt']}").json()["candidate"]
+    assert cand_detail["school_tier"] == "985"
+    assert cand_detail["school_name"] == "清华大学"
+
+    # 1. Preview hard filter: >=3 years, bachelor+, 985/211, Python
+    r_prev = client.post(
+        "/api/candidates/hard-filter",
+        json={
+            "jd_id": jd_id,
+            "min_years": 3,
+            "min_education": "bachelor",
+            "school_tier": "211",
+            "required_skills": ["Python"],
+            "action": "preview",
+        },
+    )
+    assert r_prev.status_code == 200
+    pv = r_prev.json()
+    assert pv["passed_count"] == 1
+    assert pv["failed_count"] == 2
+    assert created_ids["cand_pass_985.txt"] in pv["passed_ids"]
+    fail_entry = next(x for x in pv["failed_items"] if x["id"] == created_ids["cand_fail_junior.txt"])
+    assert any("工作经验不足" in r for r in fail_entry["failed_reasons"])
+    assert any("学历不满足" in r for r in fail_entry["failed_reasons"])
+    assert any("985/211" in r for r in fail_entry["failed_reasons"])
+
+    # 2. One-click reject: rejects 李初级, SKIPS 王已录用 (offer protected!), keeps 张清北!
+    r_rej = client.post(
+        "/api/candidates/hard-filter",
+        json={
+            "jd_id": jd_id,
+            "min_years": 3,
+            "min_education": "bachelor",
+            "school_tier": "211",
+            "required_skills": ["Python"],
+            "action": "reject",
+        },
+    )
+    assert r_rej.status_code == 200
+    rj = r_rej.json()
+    assert rj["affected_count"] == 1
+    assert rj["skipped_final_count"] == 1
+
+    c_fail_after = client.get(f"/api/candidates/{created_ids['cand_fail_junior.txt']}").json()["candidate"]
+    c_offer_after = client.get(f"/api/candidates/{created_ids['cand_offer_protected.txt']}").json()["candidate"]
+    c_pass_after = client.get(f"/api/candidates/{created_ids['cand_pass_985.txt']}").json()["candidate"]
+    assert c_fail_after["pipeline_status"] == "rejected"
+    assert "硬性筛选淘汰" in c_fail_after["archived_reason"]
+    assert c_offer_after["pipeline_status"] == "offer"
+    assert c_pass_after["pipeline_status"] == "screened"
+
+    # 3. Verify Feishu Agent Tool #34 (`hard_filter_candidates`) works cleanly
+    assert any(t["function"]["name"] == "hard_filter_candidates" for t in agent_mod.AGENT_TOOL_SPECS)
+    with db_mod.SessionLocal() as db:
+        t_res = agent_mod._execute_tool(
+            db,
+            "hard_filter_candidates",
+            {"jd_keyword": "硬筛测试", "min_years": 3, "min_education": "master", "school_tier": "985", "action": "preview"},
+            chat_key="oc_hf_test",
+            chat_id="oc_hf_test",
+            operator_open_id="ou_hf_test",
+            mode="simulated",
+        )
+        assert t_res["ok"] is True
+        assert t_res["passed_count"] == 1
+        assert t_res["failed_count"] == 2
+
+
+
 
 

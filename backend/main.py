@@ -74,6 +74,7 @@ from backend.models.schemas import (
     FeishuPushRequest,
     FeishuSandboxActionRequest,
     FeishuSandboxResumeDropRequest,
+    HardFilterRequest,
     HarnessStepTrace,
     InterviewInviteCreateRequest,
     InterviewMessageRequest,
@@ -124,6 +125,11 @@ from backend.services.feishu_ws import (
     dispatch_feishu_im_message_payload,
     feishu_ws_manager,
     process_incoming_feishu_resume_file,
+)
+from backend.services.hard_filter import (
+    detect_university_info,
+    evaluate_candidate_hard_criteria,
+    parse_education_rank,
 )
 from backend.services.flywheel import (
     build_calibration_memory_xml,
@@ -329,6 +335,9 @@ def _serialize_jd(jd: JobDescription, candidate_count: int = 0, hired_count: int
 
 def _serialize_candidate(c: Candidate, include_raw: bool = False) -> dict[str, Any]:
     act = compute_candidate_activity(c)
+    parsed_obj = json.loads(c.parsed_json or "{}")
+    uni_info = detect_university_info(parsed_obj, c.raw_text or "")
+    edu_rank = parse_education_rank(c.education_level or str(parsed_obj.get("education_level") or ""))
     data: dict[str, Any] = {
         "id": c.id,
         "jd_id": c.jd_id,
@@ -338,9 +347,12 @@ def _serialize_candidate(c: Candidate, include_raw: bool = False) -> dict[str, A
         "location": c.location,
         "years_experience": c.years_experience,
         "education_level": c.education_level,
+        "education_rank": edu_rank,
+        "school_name": uni_info["school_name"],
+        "school_tier": uni_info["school_tier"],
         "source_filename": c.source_filename,
         "has_original_file": _resolve_resume_file(c) is not None,
-        "parsed": json.loads(c.parsed_json or "{}"),
+        "parsed": parsed_obj,
         "evaluation": json.loads(c.evaluation_json or "{}"),
         "questions": json.loads(c.questions_json or "[]"),
         "harness_trace": json.loads(c.harness_trace_json or "[]"),
@@ -1094,6 +1106,97 @@ def get_candidate_detail(candidate_id: str, db: Session = Depends(get_db)):
     return {
         "candidate": _serialize_candidate(cand, include_raw=True),
         "jd": _serialize_jd(jd) if jd else None,
+    }
+
+
+@app.post("/api/candidates/hard-filter", dependencies=[Depends(require_api_auth)])
+def hard_filter_candidates_endpoint(
+    req: HardFilterRequest,
+    db: Session = Depends(get_db),
+):
+    """Evaluate structured hard criteria (years / degree / 985·211 / skills / score / city),
+    preview pass/fail reasons, or one-click reject / move non-compliant candidates to talent pool."""
+    q = db.query(Candidate)
+    if req.jd_id:
+        q = q.filter(Candidate.jd_id == req.jd_id)
+    rows = q.order_by(Candidate.overall_score.desc()).all()
+
+    excluded = set(req.exclude_statuses or [])
+    passed_items: list[dict[str, Any]] = []
+    failed_items: list[dict[str, Any]] = []
+    affected_ids: list[str] = []
+    skipped_final_count = 0
+
+    now_utc = datetime.now(timezone.utc)
+    target_status = "rejected" if req.action == "reject" else "talent_pool"
+
+    for cand in rows:
+        ev = evaluate_candidate_hard_criteria(
+            cand,
+            min_years=req.min_years,
+            max_years=req.max_years,
+            min_education=req.min_education,
+            school_tier=req.school_tier,
+            required_skills=req.required_skills,
+            skill_match_mode=req.skill_match_mode,
+            min_score=req.min_score,
+            location=req.location,
+        )
+        entry = {
+            "id": cand.id,
+            "jd_id": cand.jd_id,
+            "name": cand.name,
+            "pipeline_status": cand.pipeline_status,
+            "pipeline_status_label": PIPELINE_STATUS_LABELS.get(cand.pipeline_status, cand.pipeline_status),
+            "overall_score": ev["overall_score"],
+            "years_experience": ev["years_experience"],
+            "education_level": ev["education_level"],
+            "school_name": ev["school_name"],
+            "school_tier": ev["school_tier"],
+            "passed": ev["passed"],
+            "failed_reasons": ev["failed_reasons"],
+        }
+        if ev["passed"]:
+            passed_items.append(entry)
+        else:
+            failed_items.append(entry)
+            if req.action in ("reject", "talent_pool"):
+                if cand.pipeline_status in excluded:
+                    skipped_final_count += 1
+                    continue
+                cand.pipeline_status = target_status
+                cand.last_contacted_at = now_utc
+                reason_str = "；".join(ev["failed_reasons"][:3])
+                if req.action == "reject":
+                    cand.archived_reason = f"硬性筛选淘汰：{reason_str}"[:250]
+                else:
+                    cand.archived_reason = f"硬性筛选转入人才库：{reason_str}"[:250]
+                affected_ids.append(cand.id)
+
+    if affected_ids:
+        db.commit()
+        lbl = PIPELINE_STATUS_LABELS.get(target_status, target_status)
+        schedule_live_bitable_upsert(affected_ids, reason=f"硬性条件一键筛选->{lbl}")
+
+    return {
+        "ok": True,
+        "action": req.action,
+        "total_checked": len(rows),
+        "passed_count": len(passed_items),
+        "failed_count": len(failed_items),
+        "affected_count": len(affected_ids),
+        "skipped_final_count": skipped_final_count,
+        "passed_ids": [x["id"] for x in passed_items],
+        "failed_ids": [x["id"] for x in failed_items],
+        "failed_items": failed_items,
+        "passed_items": passed_items,
+        "message": (
+            f"预览完成：共检查 {len(rows)} 位候选人，{len(passed_items)} 人达标、{len(failed_items)} 人未满足硬性条件。"
+            if req.action == "preview"
+            else f"已一键将 {len(affected_ids)} 位未达标候选人更新为「{PIPELINE_STATUS_LABELS.get(target_status, target_status)}」"
+            + (f"（跳过 {skipped_final_count} 位已处于终态/已录用候选人）" if skipped_final_count else "")
+            + "，并自动同步飞书多维表格！"
+        ),
     }
 
 

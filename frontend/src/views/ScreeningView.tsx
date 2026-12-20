@@ -295,6 +295,37 @@ export function ScreeningView({
   const [candStatusFilter, setCandStatusFilter] = useState('all');
   const [batchUpdating, setBatchUpdating] = useState(false);
 
+  // Structured Hard-Criteria Filter state (years / degree / 985·211 / skills / score / city)
+  const [hardFilterOpen, setHardFilterOpen] = useState(false);
+  const [hfMinYears, setHfMinYears] = useState<string>('');
+  const [hfMinEdu, setHfMinEdu] = useState<'any' | 'college' | 'bachelor' | 'master' | 'phd'>('any');
+  const [hfSchoolTier, setHfSchoolTier] = useState<'any' | '985' | '211' | 'top_global'>('any');
+  const [hfSkillsText, setHfSkillsText] = useState<string>('');
+  const [hfMinScore, setHfMinScore] = useState<string>('');
+  const [hfLocation, setHfLocation] = useState<string>('');
+  const [hfViewMode, setHfViewMode] = useState<'all' | 'passed' | 'failed'>('all');
+  const [hfPreview, setHfPreview] = useState<{
+    passedIds: Set<string>;
+    failedMap: Map<string, string[]>;
+    passedCount: number;
+    failedCount: number;
+    failedItems: Array<{
+      id: string;
+      name: string;
+      pipeline_status: string;
+      pipeline_status_label: string;
+      overall_score: number;
+      years_experience: number;
+      education_level: string;
+      school_name: string;
+      school_tier: string;
+      failed_reasons: string[];
+    }>;
+  } | null>(null);
+  const [hfLoading, setHfLoading] = useState(false);
+  const [showHardRejectModal, setShowHardRejectModal] = useState(false);
+  const [executingHardAction, setExecutingHardAction] = useState<'reject' | 'talent_pool' | null>(null);
+
   // Original resume preview modal state
   const [resumeDrawerOpen, setResumeDrawerOpen] = useState(false);
   const [resumePreviewTab, setResumePreviewTab] = useState<'text' | 'file'>('text');
@@ -328,6 +359,126 @@ export function ScreeningView({
     [candidates, selectedJdId],
   );
 
+  const hfSkillsList = useMemo(
+    () =>
+      hfSkillsText
+        .split(/[,，、;/\n]+/)
+        .map((s) => s.trim())
+        .filter(Boolean),
+    [hfSkillsText],
+  );
+
+  const hasActiveHardFilter = Boolean(
+    (hfMinYears.trim() && Number(hfMinYears) > 0) ||
+      hfMinEdu !== 'any' ||
+      hfSchoolTier !== 'any' ||
+      hfSkillsList.length > 0 ||
+      (hfMinScore.trim() && Number(hfMinScore) > 0) ||
+      hfLocation.trim(),
+  );
+
+  const buildHardFilterPayload = (action: 'preview' | 'reject' | 'talent_pool' = 'preview') => ({
+    jd_id: selectedJdId || undefined,
+    min_years: hfMinYears.trim() && Number(hfMinYears) > 0 ? Number(hfMinYears) : null,
+    min_education: hfMinEdu,
+    school_tier: hfSchoolTier,
+    required_skills: hfSkillsList,
+    skill_match_mode: 'all' as const,
+    min_score: hfMinScore.trim() && Number(hfMinScore) > 0 ? Number(hfMinScore) : null,
+    location: hfLocation.trim(),
+    action,
+  });
+
+  useEffect(() => {
+    if (!hasActiveHardFilter) {
+      setHfPreview(null);
+      setHfViewMode('all');
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
+      setHfLoading(true);
+      try {
+        const res = await api.hardFilterCandidates(buildHardFilterPayload('preview'));
+        if (cancelled) return;
+        const failedMap = new Map<string, string[]>();
+        res.failed_items.forEach((it) => failedMap.set(it.id, it.failed_reasons));
+        setHfPreview({
+          passedIds: new Set(res.passed_ids),
+          failedMap,
+          passedCount: res.passed_count,
+          failedCount: res.failed_count,
+          failedItems: res.failed_items,
+        });
+      } catch {
+        // ignore transient preview error
+      } finally {
+        if (!cancelled) setHfLoading(false);
+      }
+    }, 220);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [
+    hasActiveHardFilter,
+    selectedJdId,
+    hfMinYears,
+    hfMinEdu,
+    hfSchoolTier,
+    hfSkillsText,
+    hfMinScore,
+    hfLocation,
+    candidates.length,
+  ]);
+
+  const actionableHardFailedItems = useMemo(() => {
+    if (!hfPreview) return [];
+    const terminal = new Set(['rejected', 'offer', 'expired']);
+    return hfPreview.failedItems.filter((it) => !terminal.has(it.pipeline_status));
+  }, [hfPreview]);
+
+  const resetHardFilters = () => {
+    setHfMinYears('');
+    setHfMinEdu('any');
+    setHfSchoolTier('any');
+    setHfSkillsText('');
+    setHfMinScore('');
+    setHfLocation('');
+    setHfViewMode('all');
+    setHfPreview(null);
+  };
+
+  const applyJdHardDefaults = () => {
+    if (!activeJd) return;
+    setHardFilterOpen(true);
+    const minY = Number(activeJd.parsed?.min_years || 0);
+    if (minY > 0) setHfMinYears(String(minY));
+    const eduRaw = (activeJd.parsed?.education_requirement || '').toLowerCase();
+    if (eduRaw.includes('博士') || eduRaw.includes('phd')) setHfMinEdu('phd');
+    else if (eduRaw.includes('硕士') || eduRaw.includes('研究生')) setHfMinEdu('master');
+    else if (eduRaw.includes('本科') || eduRaw.includes('学士')) setHfMinEdu('bachelor');
+    else if (eduRaw.includes('大专') || eduRaw.includes('专科')) setHfMinEdu('college');
+    const rawJd = (activeJd.raw_text || '') + ' ' + (activeJd.parsed?.education_requirement || '');
+    if (/985/.test(rawJd) && !/211/.test(rawJd)) setHfSchoolTier('985');
+    else if (/985|211|双一流/.test(rawJd)) setHfSchoolTier('211');
+    onToast(`已按岗位「${activeJd.title}」要求自动填入硬性门槛`, 'info');
+  };
+
+  const handleExecuteHardAction = async (action: 'reject' | 'talent_pool') => {
+    setExecutingHardAction(action);
+    try {
+      const res = await api.hardFilterCandidates(buildHardFilterPayload(action));
+      setShowHardRejectModal(false);
+      await onRefresh();
+      onToast(res.message, 'success');
+    } catch (err: any) {
+      onToast(err.message || '执行一键硬筛失败', 'error');
+    } finally {
+      setExecutingHardAction(null);
+    }
+  };
+
   const visibleCandidates = useMemo(() => {
     const q = candSearch.trim().toLowerCase();
     return filteredCandidates.filter((c) => {
@@ -336,19 +487,25 @@ export function ScreeningView({
       } else if (candStatusFilter !== 'all' && c.pipeline_status !== candStatusFilter) {
         return false;
       }
+      if (hasActiveHardFilter && hfPreview) {
+        if (hfViewMode === 'passed' && !hfPreview.passedIds.has(c.id)) return false;
+        if (hfViewMode === 'failed' && !hfPreview.failedMap.has(c.id)) return false;
+      }
       if (!q) return true;
       const hay = [
         c.name,
         c.source_filename,
         c.parsed?.current_title || '',
         c.education_level,
+        c.school_name || '',
+        c.school_tier || '',
         ...(c.parsed?.skills || []),
       ]
         .join(' ')
         .toLowerCase();
       return hay.includes(q);
     });
-  }, [filteredCandidates, candSearch, candStatusFilter]);
+  }, [filteredCandidates, candSearch, candStatusFilter, hasActiveHardFilter, hfPreview, hfViewMode]);
 
   const activeCandidate = useMemo(
     () =>
@@ -1349,6 +1506,245 @@ export function ScreeningView({
         )}
       </div>
 
+      {/* Structured Hard-Criteria Resume Filter Bar */}
+      {filteredCandidates.length > 0 && (
+        <div className="rounded-2xl border border-slate-200/80 bg-white p-3.5 shadow-soft">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setHardFilterOpen((v) => !v)}
+                className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-800 hover:text-brand-600"
+              >
+                <SlidersHorizontal className="h-3.5 w-3.5 text-brand-600" />
+                简历硬性条件筛选
+                {hardFilterOpen ? <ChevronUp className="h-3.5 w-3.5 text-slate-400" /> : <ChevronDown className="h-3.5 w-3.5 text-slate-400" />}
+              </button>
+              <span className="hidden text-[11px] text-slate-400 sm:inline">
+                工作经验 · 本硕学历 · 985/211/海外名校 · 必备技能 · 一键淘汰
+              </span>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setHardFilterOpen(true);
+                    setHfMinEdu(hfMinEdu === 'bachelor' ? 'any' : 'bachelor');
+                  }}
+                  className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium transition ${
+                    hfMinEdu === 'bachelor'
+                      ? 'bg-brand-600 text-white'
+                      : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                  }`}
+                >
+                  本科及以上
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setHardFilterOpen(true);
+                    setHfMinEdu(hfMinEdu === 'master' ? 'any' : 'master');
+                  }}
+                  className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium transition ${
+                    hfMinEdu === 'master'
+                      ? 'bg-brand-600 text-white'
+                      : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                  }`}
+                >
+                  硕士及以上
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setHardFilterOpen(true);
+                    setHfSchoolTier(hfSchoolTier === '211' ? 'any' : '211');
+                  }}
+                  className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium transition ${
+                    hfSchoolTier === '211'
+                      ? 'bg-indigo-600 text-white'
+                      : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                  }`}
+                >
+                  985 / 211
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setHardFilterOpen(true);
+                    setHfSchoolTier(hfSchoolTier === '985' ? 'any' : '985');
+                  }}
+                  className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium transition ${
+                    hfSchoolTier === '985'
+                      ? 'bg-amber-600 text-white'
+                      : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                  }`}
+                >
+                  仅 985
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setHardFilterOpen(true);
+                    setHfMinYears(hfMinYears === '3' ? '' : '3');
+                  }}
+                  className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium transition ${
+                    hfMinYears === '3'
+                      ? 'bg-emerald-600 text-white'
+                      : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                  }`}
+                >
+                  经验 ≥ 3年
+                </button>
+                {activeJd && (
+                  <button
+                    type="button"
+                    onClick={applyJdHardDefaults}
+                    className="rounded-full bg-violet-50 px-2.5 py-0.5 text-[11px] font-semibold text-violet-700 ring-1 ring-violet-200 transition hover:bg-violet-100"
+                  >
+                    按当前 JD 自动填门槛
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {hasActiveHardFilter && (
+              <div className="flex flex-wrap items-center gap-2">
+                {hfLoading ? (
+                  <span className="inline-flex items-center gap-1 text-[11px] text-slate-500">
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                    正在评估...
+                  </span>
+                ) : (
+                  hfPreview && (
+                    <>
+                      <div className="inline-flex items-center overflow-hidden rounded-lg border border-slate-200 bg-slate-50 text-[11px]">
+                        <button
+                          type="button"
+                          onClick={() => setHfViewMode('all')}
+                          className={`px-2 py-1 font-medium ${hfViewMode === 'all' ? 'bg-slate-800 text-white' : 'text-slate-600 hover:bg-slate-100'}`}
+                        >
+                          全部 ({filteredCandidates.length})
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setHfViewMode('passed')}
+                          className={`px-2 py-1 font-medium ${hfViewMode === 'passed' ? 'bg-emerald-600 text-white' : 'text-emerald-700 hover:bg-emerald-50'}`}
+                        >
+                          达标 ({hfPreview.passedCount})
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setHfViewMode('failed')}
+                          className={`px-2 py-1 font-medium ${hfViewMode === 'failed' ? 'bg-rose-600 text-white' : 'text-rose-700 hover:bg-rose-50'}`}
+                        >
+                          未达标 ({hfPreview.failedCount})
+                        </button>
+                      </div>
+                      {actionableHardFailedItems.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setShowHardRejectModal(true)}
+                          className="inline-flex items-center gap-1 rounded-xl bg-rose-600 px-3 py-1.5 text-xs font-semibold text-white shadow-sm transition hover:bg-rose-700"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                          一键淘汰未达标 ({actionableHardFailedItems.length}人)
+                        </button>
+                      )}
+                    </>
+                  )
+                )}
+                <button
+                  type="button"
+                  onClick={resetHardFilters}
+                  className="text-[11px] font-medium text-slate-400 hover:text-slate-700"
+                >
+                  清空
+                </button>
+              </div>
+            )}
+          </div>
+
+          {hardFilterOpen && (
+            <div className="mt-3 grid grid-cols-2 gap-2.5 border-t border-slate-100 pt-3 md:grid-cols-6">
+              <div>
+                <label className="block text-[10px] font-semibold text-slate-500">最低工作年限</label>
+                <select
+                  value={hfMinYears}
+                  onChange={(e) => setHfMinYears(e.target.value)}
+                  className="mt-1 w-full rounded-lg border border-slate-200 bg-slate-50 px-2 py-1.5 text-xs text-slate-700 outline-none focus:border-brand-400"
+                >
+                  <option value="">不限年限</option>
+                  <option value="1">≥ 1 年</option>
+                  <option value="2">≥ 2 年</option>
+                  <option value="3">≥ 3 年</option>
+                  <option value="5">≥ 5 年</option>
+                  <option value="8">≥ 8 年</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-[10px] font-semibold text-slate-500">最低学历</label>
+                <select
+                  value={hfMinEdu}
+                  onChange={(e) => setHfMinEdu(e.target.value as any)}
+                  className="mt-1 w-full rounded-lg border border-slate-200 bg-slate-50 px-2 py-1.5 text-xs text-slate-700 outline-none focus:border-brand-400"
+                >
+                  <option value="any">不限学历</option>
+                  <option value="college">大专及以上</option>
+                  <option value="bachelor">本科及以上</option>
+                  <option value="master">硕士及以上</option>
+                  <option value="phd">仅博士</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-[10px] font-semibold text-slate-500">院校层次</label>
+                <select
+                  value={hfSchoolTier}
+                  onChange={(e) => setHfSchoolTier(e.target.value as any)}
+                  className="mt-1 w-full rounded-lg border border-slate-200 bg-slate-50 px-2 py-1.5 text-xs text-slate-700 outline-none focus:border-brand-400"
+                >
+                  <option value="any">不限院校</option>
+                  <option value="985">仅 985 院校</option>
+                  <option value="211">985 / 211 院校</option>
+                  <option value="top_global">985 / 211 / 海外名校</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-[10px] font-semibold text-slate-500">必备硬技能（逗号分隔）</label>
+                <input
+                  value={hfSkillsText}
+                  onChange={(e) => setHfSkillsText(e.target.value)}
+                  placeholder="如 Python, LangGraph"
+                  className="mt-1 w-full rounded-lg border border-slate-200 bg-slate-50 px-2 py-1.5 text-xs text-slate-700 outline-none focus:border-brand-400"
+                />
+              </div>
+              <div>
+                <label className="block text-[10px] font-semibold text-slate-500">最低 AI 匹配分</label>
+                <select
+                  value={hfMinScore}
+                  onChange={(e) => setHfMinScore(e.target.value)}
+                  className="mt-1 w-full rounded-lg border border-slate-200 bg-slate-50 px-2 py-1.5 text-xs text-slate-700 outline-none focus:border-brand-400"
+                >
+                  <option value="">不限分数</option>
+                  <option value="6">≥ 6.0 / 10</option>
+                  <option value="6.5">≥ 6.5 / 10</option>
+                  <option value="7">≥ 7.0 / 10</option>
+                  <option value="7.5">≥ 7.5 / 10</option>
+                  <option value="8">≥ 8.0 / 10</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-[10px] font-semibold text-slate-500">所在 / 意向城市</label>
+                <input
+                  value={hfLocation}
+                  onChange={(e) => setHfLocation(e.target.value)}
+                  placeholder="如 杭州 / 北京"
+                  className="mt-1 w-full rounded-lg border border-slate-200 bg-slate-50 px-2 py-1.5 text-xs text-slate-700 outline-none focus:border-brand-400"
+                />
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Main Split Workspace: Left Ranked List + Right Detail Panel */}
       <div className="grid grid-cols-1 items-start gap-5 xl:grid-cols-12">
         {/* Left Candidate Ranking List */}
@@ -1506,6 +1902,7 @@ export function ScreeningView({
                         </div>
                         <p className="mt-0.5 truncate text-xs text-slate-500">
                           {cand.parsed.current_title || '候选人'} · {cand.years_experience > 0 ? cand.years_experience + '年' : '年限待核实'} · {cand.education_level || '学历待核实'}
+                          {cand.school_name ? ` · ${cand.school_name}` : ''}
                         </p>
                         {(cand.source_filename || shortTime) && (
                           <p className="mt-0.5 truncate text-[10px] text-slate-400" title={cand.source_filename}>
@@ -1513,6 +1910,19 @@ export function ScreeningView({
                           </p>
                         )}
                         <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[11px]">
+                          {cand.school_tier && ['985', '211', '海外名校'].includes(cand.school_tier) && (
+                            <span
+                              className={`rounded-md px-1.5 py-0.5 font-bold ${
+                                cand.school_tier === '985'
+                                  ? 'bg-amber-100 text-amber-800'
+                                  : cand.school_tier === '211'
+                                  ? 'bg-sky-100 text-sky-800'
+                                  : 'bg-purple-100 text-purple-800'
+                              }`}
+                            >
+                              {cand.school_tier}
+                            </span>
+                          )}
                           <span
                             className={`rounded-md px-2 py-0.5 font-semibold ${
                               cand.evaluation.should_advance
@@ -1547,6 +1957,12 @@ export function ScreeningView({
                             </span>
                           )}
                         </div>
+                        {hasActiveHardFilter && hfPreview?.failedMap.has(cand.id) && (
+                          <div className="mt-2 rounded-lg border border-rose-200 bg-rose-50/80 px-2 py-1 text-[10px] leading-snug text-rose-700">
+                            <span className="font-semibold">未达硬筛：</span>
+                            {(hfPreview.failedMap.get(cand.id) || []).join('；')}
+                          </div>
+                        )}
                       </div>
                     </div>
                   </div>
@@ -2807,6 +3223,81 @@ export function ScreeningView({
               >
                 {deletingJd && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
                 确认删除岗位
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {/* Hard-Filter One-Click Reject / Talent Pool Confirmation Modal */}
+      {showHardRejectModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 p-4 backdrop-blur-xs"
+          onClick={() => !executingHardAction && setShowHardRejectModal(false)}
+        >
+          <div
+            className="w-full max-w-lg rounded-2xl border border-slate-200 bg-white p-5 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="text-base font-bold text-slate-900">
+                  确认一键处理未达硬性条件候选人（{actionableHardFailedItems.length} 人）
+                </h3>
+                <p className="mt-1 text-xs text-slate-500">
+                  系统已自动保护已录用 / 已淘汰候选人，以下候选人将同步更新状态并原地回写飞书多维表格：
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => !executingHardAction && setShowHardRejectModal(false)}
+                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-600"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="mt-3 max-h-64 space-y-2 overflow-y-auto rounded-xl border border-slate-200/80 bg-slate-50/60 p-3">
+              {actionableHardFailedItems.map((it) => (
+                <div key={it.id} className="rounded-lg bg-white p-2.5 text-xs ring-1 ring-slate-200/70">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-bold text-slate-900">
+                      {it.name}
+                      <span className="ml-1.5 font-normal text-slate-500">
+                        {it.years_experience}年 · {it.education_level}
+                        {it.school_name ? ` · ${it.school_name}` : ''}
+                      </span>
+                    </span>
+                    <span className="font-semibold tabular-nums text-slate-600">{it.overall_score.toFixed(1)}/10</span>
+                  </div>
+                  <p className="mt-1 text-[11px] text-rose-700">{it.failed_reasons.join('；')}</p>
+                </div>
+              ))}
+            </div>
+            <div className="mt-4 flex flex-wrap items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={Boolean(executingHardAction)}
+                onClick={() => setShowHardRejectModal(false)}
+                className="rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-600 hover:bg-slate-50 disabled:opacity-50"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                disabled={Boolean(executingHardAction)}
+                onClick={() => handleExecuteHardAction('talent_pool')}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2 text-xs font-semibold text-amber-800 hover:bg-amber-100 disabled:opacity-50"
+              >
+                {executingHardAction === 'talent_pool' && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                改为批量转入人才库
+              </button>
+              <button
+                type="button"
+                disabled={Boolean(executingHardAction)}
+                onClick={() => handleExecuteHardAction('reject')}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-rose-600 px-4 py-2 text-xs font-semibold text-white hover:bg-rose-700 disabled:opacity-50"
+              >
+                {executingHardAction === 'reject' && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                确认一键淘汰并同步飞书
               </button>
             </div>
           </div>

@@ -116,6 +116,9 @@ export interface CandidateItem {
   location: string;
   years_experience: number;
   education_level: string;
+  education_rank?: number;
+  school_name?: string;
+  school_tier?: '985' | '211' | '海外名校' | '普通院校' | '未识别' | string;
   source_filename: string;
   has_original_file?: boolean;
   jd_title?: string;

@@ -982,6 +982,59 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
+  // Structured Hard-Criteria Filter (Preview & One-Click Reject / Talent Pool)
+  hardFilterCandidates: (payload: {
+    jd_id?: string;
+    min_years?: number | null;
+    max_years?: number | null;
+    min_education?: 'any' | 'college' | 'bachelor' | 'master' | 'phd';
+    school_tier?: 'any' | '985' | '211' | 'top_global';
+    required_skills?: string[];
+    skill_match_mode?: 'all' | 'any';
+    min_score?: number | null;
+    location?: string;
+    action?: 'preview' | 'reject' | 'talent_pool';
+  }) =>
+    request<{
+      ok: boolean;
+      action: string;
+      total_checked: number;
+      passed_count: number;
+      failed_count: number;
+      affected_count: number;
+      skipped_final_count: number;
+      passed_ids: string[];
+      failed_ids: string[];
+      failed_items: Array<{
+        id: string;
+        jd_id: string;
+        name: string;
+        pipeline_status: string;
+        pipeline_status_label: string;
+        overall_score: number;
+        years_experience: number;
+        education_level: string;
+        school_name: string;
+        school_tier: string;
+        passed: boolean;
+        failed_reasons: string[];
+      }>;
+      passed_items: Array<{
+        id: string;
+        name: string;
+        overall_score: number;
+        years_experience: number;
+        education_level: string;
+        school_name: string;
+        school_tier: string;
+      }>;
+      message: string;
+    }>('/api/candidates/hard-filter', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
   // Settings & Prompts
   getSettings: () => request<any>('/api/settings'),
   updateSettings: (patch: Record<string, any>) =>

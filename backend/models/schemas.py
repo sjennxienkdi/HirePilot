@@ -508,6 +508,32 @@ class JDWeightsUpdateRequest(BaseModel):
     )
 
 
+class HardFilterRequest(BaseModel):
+    """Structured hard-criteria resume filter (preview or one-click bulk eliminate/archive)."""
+
+    jd_id: Optional[str] = Field(default=None, description="限定岗位 ID（留空则检查全部候选人）")
+    min_years: Optional[float] = Field(default=None, ge=0.0, le=40.0, description="最低工作年限")
+    max_years: Optional[float] = Field(default=None, ge=0.0, le=50.0, description="最高工作年限（可选）")
+    min_education: Literal["any", "college", "bachelor", "master", "phd"] = Field(
+        default="any", description="最低学历要求：any/college/bachelor/master/phd"
+    )
+    school_tier: Literal["any", "985", "211", "top_global"] = Field(
+        default="any", description="院校层级要求：any/985/211/top_global(985/211/海外名校)"
+    )
+    required_skills: list[str] = Field(default_factory=list, description="必备技能关键词列表")
+    skill_match_mode: Literal["all", "any"] = Field(default="all", description="all=全部命中 / any=任一命中")
+    min_score: Optional[float] = Field(default=None, ge=0.0, le=10.0, description="最低 AI 匹配分(0-10)")
+    location: str = Field(default="", max_length=120, description="所在/意向城市关键词")
+    action: Literal["preview", "reject", "talent_pool"] = Field(
+        default="preview",
+        description="preview=仅预览不改库 / reject=一键淘汰未达标 / talent_pool=批量转入人才库",
+    )
+    exclude_statuses: list[str] = Field(
+        default_factory=lambda: ["rejected", "offer", "expired"],
+        description="执行淘汰/归档时跳过哪些已有终态的候选人",
+    )
+
+
 class GenericAPIResponse(BaseModel):
     ok: bool = True
     message: str = "success"
