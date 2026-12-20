@@ -42,6 +42,184 @@ import {
 import { ScheduleMeetingModal } from '../components/ScheduleMeetingModal';
 import { AiInviteModal } from '../components/AiInviteModal';
 
+interface StructuredRationaleBrief {
+  calibrationFormula: string;
+  headline: string;
+  strengths: string[];
+  risks: { tag?: string; text: string }[];
+  interviewFocus: string[];
+  fullSections: { label: string; tone: 'slate' | 'emerald' | 'amber' | 'indigo'; paragraphs: string[] }[];
+  rawLength: number;
+}
+
+function trimSentence(text: string, maxLen = 110): string {
+  const clean = text.replace(/\s+/g, ' ').trim();
+  if (clean.length <= maxLen) return clean;
+  const cut = clean.slice(0, maxLen);
+  const lastStop = Math.max(cut.lastIndexOf('。'), cut.lastIndexOf('；'), cut.lastIndexOf('，'));
+  return (lastStop > maxLen * 0.55 ? cut.slice(0, lastStop) : cut) + '…';
+}
+
+function buildStructuredRationaleBrief(candidate: CandidateItem): StructuredRationaleBrief {
+  const ev = candidate.evaluation;
+  const raw = (ev?.detailed_rationale || '').trim();
+
+  // 1. Peel leading deterministic calibration prefix into a subtle metric note
+  let calibrationFormula = '';
+  let body = raw;
+  const calMatch = body.match(/^【Harness[^】]*】[^。]*。?/);
+  if (calMatch) {
+    const inner = calMatch[0].match(/（([^）]+)）/);
+    calibrationFormula = inner ? inner[1] : calMatch[0].replace(/^【[^】]*】\s*/, '').replace(/。$/, '');
+    body = body.slice(calMatch[0].length).trim();
+  }
+
+  // 2. Parse semantic sections from prose (handles both dense legacy essays & structured v3.3 output)
+  const sectionRegex =
+    /(优势侧[：:]|核心优势[：:]|主要优势[：:]|【核心优势】|风险侧(?:集中在[^：:]*)?[：:]|短板与风险[：:]|核心风险[：:]|【风险短板】|建议面试重点考察[^：:。]*[：:]|面试考察重点[：:]|面试重点[：:]|【面试重点】|综合结论[：:]|【综合定位】)/g;
+  const matches = Array.from(body.matchAll(sectionRegex));
+
+  const parsedMap: { intro: string; strengthsText: string; risksText: string; focusText: string } = {
+    intro: '',
+    strengthsText: '',
+    risksText: '',
+    focusText: '',
+  };
+
+  if (matches.length === 0) {
+    parsedMap.intro = body;
+  } else {
+    parsedMap.intro = body.slice(0, matches[0].index ?? 0).trim();
+    for (let i = 0; i < matches.length; i++) {
+      const m = matches[i];
+      const label = m[0];
+      const start = (m.index ?? 0) + label.length;
+      const end = i + 1 < matches.length ? (matches[i + 1].index ?? body.length) : body.length;
+      const seg = body.slice(start, end).trim();
+      if (/优势/.test(label)) parsedMap.strengthsText += (parsedMap.strengthsText ? '\n' : '') + seg;
+      else if (/风险|短板/.test(label)) parsedMap.risksText += (parsedMap.risksText ? '\n' : '') + seg;
+      else if (/面试|考察/.test(label)) parsedMap.focusText += (parsedMap.focusText ? '\n' : '') + seg;
+      else parsedMap.intro += (parsedMap.intro ? ' ' : '') + seg;
+    }
+  }
+
+  // Extract trailing hiring verdict from focusText if present (e.g. "若候选人在面试中...")
+  let closingVerdict = '';
+  if (parsedMap.focusText) {
+    const verdictIdx = parsedMap.focusText.search(/(?:若候选人|综合来看|总体而言|综上)/);
+    if (verdictIdx > 15) {
+      closingVerdict = parsedMap.focusText.slice(verdictIdx).trim();
+      parsedMap.focusText = parsedMap.focusText.slice(0, verdictIdx).trim();
+    }
+  }
+
+  // 3. Headline: crisp 1-sentence positioning takeaway
+  const firstSentence =
+    parsedMap.intro.split(/(?<=[。！？])/).map((s) => s.trim()).filter(Boolean)[0] ||
+    ev?.recommendation ||
+    '已完成多维度简历初筛与原文证据链核验。';
+  const headline = trimSentence(firstSentence, 120);
+
+  // 4. Concise strengths (prefer structured evaluation.strengths)
+  const structuredStrengths = (ev?.strengths || [])
+    .map((s) => trimSentence(s, 72))
+    .filter(Boolean)
+    .slice(0, 3);
+  const proseStrengths = parsedMap.strengthsText
+    .split(/[；;\n]+/)
+    .map((s) => trimSentence(s.replace(/^[•·\-\d.、]+\s*/, ''), 72))
+    .filter((s) => s.length >= 6)
+    .slice(0, 3);
+  const strengths = structuredStrengths.length > 0 ? structuredStrengths : proseStrengths;
+
+  // 5. Concise risks / gaps (prefer structured red_flags, supplement with missing_skills)
+  const risks: { tag?: string; text: string }[] = [];
+  for (const rf of (ev?.red_flags || []).slice(0, 2)) {
+    const sevLabel = rf.severity === 'high' ? '高风险' : rf.severity === 'medium' ? '待核验' : '提示';
+    risks.push({
+      tag: sevLabel,
+      text: `${rf.category}：${trimSentence(rf.description, 58)}`,
+    });
+  }
+  if (risks.length === 0 && parsedMap.risksText) {
+    parsedMap.risksText
+      .split(/[；;\n]+/)
+      .map((s) => s.trim())
+      .filter((s) => s.length >= 6)
+      .slice(0, 2)
+      .forEach((s) => risks.push({ tag: '缺口', text: trimSentence(s, 68) }));
+  }
+  if (risks.length < 2 && (ev?.missing_skills || []).length > 0) {
+    risks.push({
+      tag: '待补齐',
+      text: `未直接提及：${ev.missing_skills.slice(0, 4).join(' / ')}`,
+    });
+  }
+
+  // 6. Numbered interview focus points
+  let interviewFocus: string[] = [];
+  if (parsedMap.focusText) {
+    const parts = parsedMap.focusText
+      .split(/(?:^|[；;。\n]\s*)(?:一是|二是|三是|四是|\d+[.、)）]\s*)/)
+      .map((s) => s.replace(/^[：:\s]+/, '').replace(/[；;。\s]+$/, '').trim())
+      .filter((s) => s.length >= 8);
+    interviewFocus = parts.slice(0, 3).map((s) => trimSentence(s, 78));
+  }
+  if (interviewFocus.length === 0 && (candidate.questions || []).length > 0) {
+    interviewFocus = candidate.questions
+      .filter((q) => q.competency_focus || q.question)
+      .slice(1, 4)
+      .map((q) => trimSentence(q.competency_focus || q.question, 68));
+  }
+
+  // 7. Full cleanly-paragraphed sections for optional expand
+  const fullSections: StructuredRationaleBrief['fullSections'] = [];
+  if (parsedMap.intro) {
+    fullSections.push({ label: '综合定位', tone: 'slate', paragraphs: [parsedMap.intro] });
+  }
+  if (parsedMap.strengthsText) {
+    fullSections.push({
+      label: '核心优势',
+      tone: 'emerald',
+      paragraphs: parsedMap.strengthsText
+        .split(/[；;\n]+/)
+        .map((s) => s.trim())
+        .filter(Boolean),
+    });
+  }
+  if (parsedMap.risksText) {
+    fullSections.push({
+      label: '风险与缺口',
+      tone: 'amber',
+      paragraphs: parsedMap.risksText
+        .split(/[；;\n]+/)
+        .map((s) => s.trim())
+        .filter(Boolean),
+    });
+  }
+  if (parsedMap.focusText || closingVerdict) {
+    const items = parsedMap.focusText
+      .split(/(?:^|[；;。\n]\s*)(?:一是|二是|三是|四是)/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (closingVerdict) items.push(closingVerdict);
+    fullSections.push({ label: '面试考察建议', tone: 'indigo', paragraphs: items });
+  }
+  if (fullSections.length === 0 && body) {
+    fullSections.push({ label: 'AI 综合评语', tone: 'slate', paragraphs: [body] });
+  }
+
+  return {
+    calibrationFormula,
+    headline,
+    strengths,
+    risks,
+    interviewFocus,
+    fullSections,
+    rawLength: raw.length,
+  };
+}
+
 interface Props {
   jds: JobDescriptionItem[];
   candidates: CandidateItem[];
@@ -102,6 +280,7 @@ export function ScreeningView({
   const [exportingPacket, setExportingPacket] = useState(false);
   const [autoPushFeishu, setAutoPushFeishu] = useState(true);
   const [detailTab, setDetailTab] = useState<'evaluation' | 'questions' | 'profile' | 'harness'>('evaluation');
+  const [showFullRationale, setShowFullRationale] = useState(false);
   const [qCategory, setQCategory] = useState('全部');
   const [qDifficulty, setQDifficulty] = useState('全部');
   const [expandedQ, setExpandedQ] = useState<number | null>(1);
@@ -184,6 +363,10 @@ export function ScreeningView({
     () => jds.find((j) => j.id === (selectedJdId || activeCandidate?.jd_id)) || jds[0] || null,
     [jds, selectedJdId, activeCandidate],
   );
+  const rationaleBrief = useMemo(
+    () => (activeCandidate ? buildStructuredRationaleBrief(activeCandidate) : null),
+    [activeCandidate],
+  );
   const weightDraftTotal = Object.values(weightDraft).reduce((sum, value) => sum + value, 0);
   const weightDraftIsValid =
     Object.keys(weightDraft).length === 5 &&
@@ -197,6 +380,7 @@ export function ScreeningView({
 
   // Sync HR calibration form when switching active candidate
   useEffect(() => {
+    setShowFullRationale(false);
     if (!activeCandidate) return;
     setHrScoreInput(
       activeCandidate.hr_calibrated_score !== null && activeCandidate.hr_calibrated_score !== undefined
@@ -1382,12 +1566,18 @@ export function ScreeningView({
             <div className="rounded-2xl border border-slate-200/80 bg-white shadow-soft">
               {/* Candidate Header & Actions */}
               <div className="border-b border-slate-100 p-5">
-                <div className="flex flex-col gap-4 md:flex-row md:items-start md:justify-between">
-                  <div className="flex items-start gap-4">
+                {/* Identity Row */}
+                <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
+                  <div className="flex items-center gap-4">
                     <ScoreRing score={activeCandidate.overall_score} size={64} />
                     <div>
                       <div className="flex flex-wrap items-center gap-2">
                         <h2 className="text-lg font-bold text-slate-900">{activeCandidate.name}</h2>
+                        {activeCandidate.recommendation && (
+                          <span className="inline-flex items-center rounded-full bg-brand-50 px-2.5 py-0.5 text-xs font-semibold text-brand-700 ring-1 ring-brand-200">
+                            {activeCandidate.recommendation}
+                          </span>
+                        )}
                         <PipelineStatusPill
                           status={activeCandidate.pipeline_status}
                           label={activeCandidate.pipeline_status_label}
@@ -1417,16 +1607,146 @@ export function ScreeningView({
                         )}
                         <span className="inline-flex items-center gap-1 rounded-full bg-violet-50 px-2.5 py-0.5 text-xs font-medium text-violet-700">
                           <ShieldCheck className="h-3.5 w-3.5" />
-                          评分引文核验 {Math.round(activeCandidate.grounding_rate * 100)}%
+                          引文核验 {Math.round(activeCandidate.grounding_rate * 100)}%
                         </span>
                       </div>
-                      <p className="mt-1 text-xs text-slate-500">
-                        来源文件：{activeCandidate.source_filename} · 结构化相关度参考：{activeCandidate.semantic_similarity}% · 风险扣分：-{activeCandidate.evaluation.risk_penalty ?? 0}
+                      <p className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-500">
+                        {activeCandidate.parsed?.current_title && (
+                          <span className="font-medium text-slate-700">{activeCandidate.parsed.current_title}</span>
+                        )}
+                        {activeCandidate.years_experience > 0 && <span>· {activeCandidate.years_experience}年经验</span>}
+                        {activeCandidate.education_level && <span>· {activeCandidate.education_level}</span>}
+                        <span>· {activeCandidate.source_filename}</span>
+                        <span>· 相关度 {activeCandidate.semantic_similarity}%</span>
+                        <span>· 风险校准 -{activeCandidate.evaluation.risk_penalty ?? 0}</span>
                       </p>
-                      <p className="mt-2 text-sm text-slate-700">{activeCandidate.evaluation.detailed_rationale}</p>
                     </div>
                   </div>
                 </div>
+
+                {/* Structured Executive Summary (30-second scannable, zero text wall!) */}
+                {rationaleBrief && (
+                <div className="mt-4 rounded-xl border border-slate-200/80 bg-slate-50/70 p-3.5">
+                  {/* One-line Verdict */}
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div className="flex items-start gap-2">
+                      <span className="mt-0.5 shrink-0 rounded-md bg-slate-800 px-1.5 py-0.5 text-[10px] font-semibold text-white">
+                        核心结论
+                      </span>
+                      <p className="text-sm font-medium leading-relaxed text-slate-800">{rationaleBrief.headline}</p>
+                    </div>
+                    {rationaleBrief.calibrationFormula && (
+                      <span className="shrink-0 rounded-md bg-white px-2 py-0.5 text-[10px] text-slate-500 ring-1 ring-slate-200/80">
+                        {rationaleBrief.calibrationFormula}
+                      </span>
+                    )}
+                  </div>
+
+                  {/* 2-Column Scannable Highlights & Risks */}
+                  {(rationaleBrief.strengths.length > 0 || rationaleBrief.risks.length > 0) && (
+                    <div className="mt-3 grid grid-cols-1 gap-2.5 md:grid-cols-2">
+                      {rationaleBrief.strengths.length > 0 && (
+                        <div className="rounded-lg border border-emerald-200/60 bg-white/90 p-2.5">
+                          <p className="text-[11px] font-semibold text-emerald-800">✅ 核心亮点</p>
+                          <ul className="mt-1.5 space-y-1">
+                            {rationaleBrief.strengths.map((s, idx) => (
+                              <li key={idx} className="flex items-start gap-1.5 text-xs leading-relaxed text-slate-700">
+                                <span className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500" />
+                                <span>{s}</span>
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
+                      {rationaleBrief.risks.length > 0 && (
+                        <div className="rounded-lg border border-amber-200/60 bg-white/90 p-2.5">
+                          <p className="text-[11px] font-semibold text-amber-800">⚠️ 风险与待核验</p>
+                          <ul className="mt-1.5 space-y-1">
+                            {rationaleBrief.risks.map((r, idx) => (
+                              <li key={idx} className="flex items-start gap-1.5 text-xs leading-relaxed text-slate-700">
+                                {r.tag && (
+                                  <span className="mt-0.5 shrink-0 rounded bg-amber-100 px-1 py-0.5 text-[10px] font-semibold text-amber-800">
+                                    {r.tag}
+                                  </span>
+                                )}
+                                <span>{r.text}</span>
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Interview Focus Strip */}
+                  {rationaleBrief.interviewFocus.length > 0 && (
+                    <div className="mt-2.5 rounded-lg border border-indigo-200/60 bg-white/90 px-3 py-2">
+                      <p className="text-[11px] font-semibold text-indigo-800">🎯 面试重点考察</p>
+                      <ol className="mt-1 space-y-1">
+                        {rationaleBrief.interviewFocus.map((item, idx) => (
+                          <li key={idx} className="flex items-start gap-1.5 text-xs leading-relaxed text-slate-700">
+                            <span className="mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-indigo-100 text-[10px] font-bold text-indigo-700">
+                              {idx + 1}
+                            </span>
+                            <span>{item}</span>
+                          </li>
+                        ))}
+                      </ol>
+                    </div>
+                  )}
+
+                  {/* Optional Expandable Full Structured Rationale */}
+                  {rationaleBrief.rawLength > 120 && (
+                    <div className="mt-2.5 border-t border-slate-200/70 pt-2">
+                      <button
+                        type="button"
+                        onClick={() => setShowFullRationale((v) => !v)}
+                        className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-500 transition hover:text-brand-600"
+                      >
+                        {showFullRationale ? (
+                          <>
+                            <ChevronUp className="h-3.5 w-3.5" />
+                            收起完整 AI 评估原稿
+                          </>
+                        ) : (
+                          <>
+                            <ChevronDown className="h-3.5 w-3.5" />
+                            展开完整 AI 评估原稿（已按要点分段）
+                          </>
+                        )}
+                      </button>
+                      {showFullRationale && (
+                        <div className="mt-2.5 space-y-2.5 rounded-lg bg-white p-3 ring-1 ring-slate-200/70">
+                          {rationaleBrief.fullSections.map((sec, idx) => (
+                            <div key={idx} className="space-y-1">
+                              <span
+                                className={`inline-block rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                                  sec.tone === 'emerald'
+                                    ? 'bg-emerald-50 text-emerald-700'
+                                    : sec.tone === 'amber'
+                                    ? 'bg-amber-50 text-amber-800'
+                                    : sec.tone === 'indigo'
+                                    ? 'bg-indigo-50 text-indigo-700'
+                                    : 'bg-slate-100 text-slate-700'
+                                }`}
+                              >
+                                {sec.label}
+                              </span>
+                              <div className="space-y-1 pl-1">
+                                {sec.paragraphs.map((p, pIdx) => (
+                                  <p key={pIdx} className="text-xs leading-relaxed text-slate-600">
+                                    {sec.paragraphs.length > 1 ? `• ${p}` : p}
+                                  </p>
+                                ))}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+                )}
 
                 {/* Action Toolbar */}
                 <div className="mt-4 flex flex-wrap items-center gap-2">
@@ -1435,7 +1755,7 @@ export function ScreeningView({
                     className="inline-flex items-center gap-1.5 rounded-xl bg-brand-500 px-3.5 py-2 text-xs font-semibold text-white shadow-sm transition hover:bg-brand-600"
                   >
                     <Mic className="h-3.5 w-3.5" />
-                    发起 AI 模拟面试
+                    本地模拟面试
                   </button>
                   <button
                     onClick={() => handlePushFeishu(activeCandidate)}
@@ -1479,7 +1799,7 @@ export function ScreeningView({
                     title="生成候选人专属 AI 初面独立链接，候选人免登录在线完成初面，完成后报告自动回推飞书"
                   >
                     <Bot className="h-3.5 w-3.5" />
-                    发起 AI 初面
+                    发候选人 AI 初面链接
                   </button>
                   <button
                     type="button"
