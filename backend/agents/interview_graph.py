@@ -104,9 +104,9 @@ def generate_opening_turn(
         f"<job_description>\n{json.dumps(jd.model_dump(), ensure_ascii=False)}\n</job_description>\n\n"
         f"<candidate_resume>\n{json.dumps(resume.model_dump(), ensure_ascii=False)}\n</candidate_resume>\n\n"
         + (f"{calibration_memory}\n\n" if calibration_memory else "")
-        + "请生成一段轻松自然的真实面试开场白（60-100字）：简短打个招呼后，先请候选人结合简历中自己最有代表性的一段项目经历，"
-        "聊聊整体背景、目标以及自己在其中主要负责什么（先从全局切入，不要一上来就拷问底层细节、具体参数或精确量化数字）。"
-        "strategy_used 固定为 \"opening\"，strategy_label 固定为 \"🎯 自然开场 · 了解全局\"。"
+        + "请生成一段轻松、口语化的真实面试开场白（45-85字）：先打个招呼，然后请候选人挑简历里最有代表性的一个项目，"
+        "大概聊聊这个项目是做什么的、自己主要负责哪一块（轻松好接话，不要一上来就问指标、细节或术语）。"
+        "strategy_used 固定为 \"opening\"，strategy_label 固定为 \"🎯 项目经历 · 自然开场\"。"
     )
     return llm_gateway.invoke_structured(
         node_name="interview_init_persona",
@@ -209,7 +209,7 @@ def _node_route_strategy(state: InterviewTurnState) -> InterviewTurnState:
         status="success",
         latency_ms=max(2, int((time.perf_counter() - started) * 1000)),
         retries=0,
-        detail=f"决策动作={action} | 清晰度={analysis.clarity_score} 深度={analysis.depth_score} STAR={analysis.star_completeness}",
+        detail=f"决策动作={action} | 回应切题={analysis.relevance_score} 清晰度={analysis.clarity_score} 扎实度={analysis.depth_score}",
         timestamp=_now_iso(),
     )
     traces = list(state.get("traces", [])) + [trace.model_dump()]
@@ -254,24 +254,23 @@ def _node_generate_reply(state: InterviewTurnState) -> InterviewTurnState:
         )
         if tech_q_num == 1:
             phase_instruction = (
-                f"【阶段切换：进入第二阶段 · 基础技术知识点考察（第 1/{tech_q_total} 题）】{hr_framing}\n"
-                f"请先自然过渡一句（例如「项目经历这块我了解得差不多了，接下来我们切到几道比较基础的技术知识点题轻松聊一下」），"
-                f"然后从岗位和简历相关技术栈（{skills_str}）里挑 **1 个核心基础概念** 提问"
-                f"（例如「能简单介绍一下 LangGraph 的核心设计思路，和普通线性工作流相比主要解决什么问题？」或 RAG / FastAPI / MCP 等常见知识点），"
-                f"重在考察基础概念理解，不考偏门源码细节，且不要与前文重复。"
+                f"【阶段切换：进入第二阶段 · 基础技术知识点（第 1/{tech_q_total} 题）】{hr_framing}\n"
+                f"先自然过渡一句（如「项目经历这块我了解得差不多了，接下来轻松聊几道基础的技术知识点题」），"
+                f"再从岗位和简历相关技术栈（{skills_str}）里挑 **1 个常见基础知识点** 直白提问"
+                f"（比如「能简单介绍一下 LangGraph 吗？它平时主要用来解决什么问题？」），45-95字、不要重复前文。"
             )
         else:
             phase_instruction = (
-                f"【第二阶段 · 基础技术知识点考察（第 {tech_q_num}/{tech_q_total} 题）】{hr_framing}\n"
-                f"请简短自然回应候选人上一题的回答，再从技术栈（{skills_str}）中换 **1 个前面还没问过的基础技术知识点** 提问"
-                f"（如核心概念、工作原理、常见优缺点对比），轻松自然、55-110 字、一次只问 1 题。"
+                f"【第二阶段 · 基础技术知识点（第 {tech_q_num}/{tech_q_total} 题）】{hr_framing}\n"
+                f"先简短肯定或回应候选人上一题的说法，再从技术栈（{skills_str}）中换 **1 个前面没问过的常见基础技术知识点** 轻松提问"
+                f"（比如介绍核心概念、常见用法或优缺点），45-95字、一次只问 1 题。"
             )
     elif action == "wrap_up":
         phase_instruction = "【收尾阶段】感谢候选人今天的项目分享与基础知识点交流，礼貌收尾并告知即将生成评估报告。"
     else:
         phase_instruction = (
             f"【第一阶段 · 项目经历交流（第 {turn_index + 1}/{tech_start} 轮项目问答）】\n"
-            f"请继续围绕候选人的项目经历自然展开（整体思路、方案取舍、踩坑复盘或跨团队协作），暂不进入纯概念八股题。"
+            f"继续用轻松聊天的口吻围绕项目经历往下聊（比如怎么做选型的、遇到过什么头疼的坑、或者和团队怎么配合的），45-95字、暂不进入纯概念题。"
         )
 
     user_prompt = (

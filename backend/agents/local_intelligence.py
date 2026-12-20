@@ -440,13 +440,31 @@ def demo_match_and_score(
         for line in raw_jd_text.splitlines()
     )
     structured_skill_text = " ".join(resume.skills).lower()
-    must_scores = {
-        skill: max(
+    # Capability equivalence groups (avoid penalizing semantically equivalent / superset stacks as literal missing keywords)
+    equiv_groups: tuple[tuple[str, ...], ...] = (
+        ("langgraph", "langchain", "llamaindex", "autogen", "crewai", "dify", "coze", "agent编排", "多智能体"),
+        ("prompt", "prompt工程", "提示词", "agent", "langgraph", "langchain", "rag", "大模型", "llm"),
+        ("milvus", "chroma", "pgvector", "faiss", "qdrant", "pinecone", "向量数据库", "向量检索"),
+        ("fastapi", "django", "flask", "aiohttp", "tornado"),
+        ("飞书", "lark", "钉钉", "企业微信", "im集成"),
+        ("function calling", "tool calling", "mcp", "工具调用"),
+    )
+
+    def _transferable_skill_score(skill: str) -> float:
+        direct = max(
             skill_phrase_match_score(raw_lower, skill),
             skill_phrase_match_score(structured_skill_text, skill),
         )
-        for skill in required_skills
-    }
+        if direct >= 0.85:
+            return direct
+        s_low = skill.lower()
+        for grp in equiv_groups:
+            if any(tok in s_low for tok in grp):
+                if any(tok in raw_lower or tok in structured_skill_text for tok in grp):
+                    return max(direct, 0.88)
+        return direct
+
+    must_scores = {skill: _transferable_skill_score(skill) for skill in required_skills}
     matched_must = [s for s, score in must_scores.items() if score >= 0.75]
     missing_must = [s for s, score in must_scores.items() if score < 0.75]
     must_ratio = sum(must_scores.values()) / max(1, len(required_skills))
@@ -1057,27 +1075,31 @@ def demo_analyze_answer(
     msg = candidate_message.strip()
     length = len(msg)
     has_quant = bool(QUANT_PATTERN.search(msg))
-    has_tech = len(_extract_skills(msg)) >= 2 or any(
+    has_tech = len(_extract_skills(msg)) >= 1 or any(
         k in msg.lower()
-        for k in ("架构", "schema", "校验", "重试", "缓存", "异步", "降级", "向量", "rag", "prompt", "评测", "权衡", "复盘", "star", "确定性", "溯源", "沙箱", "trace")
+        for k in ("架构", "schema", "校验", "重试", "缓存", "异步", "降级", "向量", "rag", "prompt", "评测", "权衡", "复盘", "确定性", "溯源", "沙箱", "trace", "状态图", "节点", "工具", "接口", "数据库", "记忆", "模型")
     )
-    has_star_cues = (
-        sum(1 for k in ("背景", "目标", "我负责", "主导", "方案", "解决", "结果", "提升", "降低", "复盘", "压缩", "上线") if k in msg) >= 2
+    has_substance = (
+        sum(1 for k in ("背景", "目标", "负责", "主导", "方案", "解决", "结果", "提升", "降低", "复盘", "上线", "核心", "因为", "所以", "主要", "比如", "问题", "思路") if k in msg) >= 1
     )
 
-    clarity = min(10, max(4, 5 + (2 if length >= 45 else 0) + (2 if has_star_cues else 0) + (1 if length >= 110 else 0)))
-    depth = min(10, max(3, 4 + (3 if has_tech else 0) + (2 if has_quant else 0) + (1 if length >= 90 else 0)))
-    star = min(10, max(3, 4 + (3 if has_star_cues else 0) + (2 if has_quant else 0) + (1 if length >= 70 else 0)))
+    # Fair, response-focused scoring (no STAR penalty, no mandatory percentage penalty!)
+    if length < 15:
+        relevance, clarity, depth = 4, 5, 4
+    elif length < 35:
+        relevance = 6 if (has_tech or has_substance) else 5
+        clarity = 6
+        depth = 6 if has_tech else 5
+    else:
+        relevance = min(10, 7 + (1 if has_substance else 0) + (1 if length >= 55 else 0) + (1 if has_tech else 0))
+        clarity = min(10, 7 + (1 if length >= 45 else 0) + (1 if has_substance else 0) + (1 if length >= 95 else 0))
+        depth = min(10, 7 + (1 if has_tech else 0) + (1 if (has_quant or length >= 75) else 0) + (1 if len(_extract_skills(msg)) >= 2 else 0))
 
     gaps: list[str] = []
     if length < 35:
-        gaps.append("回答过于简略，缺少具体执行细节")
-    if not has_quant:
-        gaps.append("缺少量化指标（如准确率、耗时、成本或业务提效数据）")
-    if not has_tech:
-        gaps.append("未展开关键技术实现原理或方案权衡（Trade-off）")
-    if "我们" in msg and "我负责" not in msg and "我主导" not in msg and "我独立" not in msg:
-        gaps.append("团队贡献与个人独立职责边界不够清晰")
+        gaps.append("回答相对简短，可以稍微多展开一点思路")
+    elif not has_tech and not has_substance:
+        gaps.append("可以再补充一点具体的做法或想法")
 
     tech_start = max_turns if max_turns <= 3 else (max_turns - 1 if max_turns <= 5 else max_turns // 2)
     if turn_index >= max_turns:
@@ -1087,27 +1109,28 @@ def demo_analyze_answer(
         q_num = turn_index - tech_start + 1
         q_tot = max(1, max_turns - tech_start)
         action = "tech_basics"
-        reason = f"项目经历交流完成，进入基础技术知识点考察（第 {q_num}/{q_tot} 题）。"
+        reason = f"项目经历交流完成，进入基础技术知识点（第 {q_num}/{q_tot} 题）。"
     elif consecutive_probes >= 1:
         action = "next_topic"
-        reason = "当前话题已适度了解，保持真实面试节奏自然切入下一维度。"
+        reason = "当前话题已适度了解，自然切入下一个项目角度。"
     elif length < 45:
         action = "follow_up_probe"
-        reason = f"回答较为简略（{gaps[0] if gaps else '可再多聊一点思路'}），顺势温和追问一次。"
-    elif depth >= 8 and consecutive_probes == 0 and turn_index == 2:
+        reason = f"回答比较简短（{gaps[0] if gaps else '可再多聊一点思路'}），顺势温和追问一次。"
+    elif depth >= 9 and consecutive_probes == 0 and turn_index == 2:
         action = "pressure_verify"
-        reason = "候选人核心思路清晰，顺势探讨一个常见的线上边界权衡场景。"
+        reason = "回答思路很扎实，顺势聊一个常见的线上兜底场景。"
     else:
         action = "next_topic"
-        reason = "当前话题思路与个人角色已表达清楚，自然推进到下一考察维度。"
+        reason = "回应清晰切题，自然推进到下一个项目话题。"
 
     snippet = msg[:36].replace("\n", " ")
     return AnswerAnalysis(
+        relevance_score=relevance,
         clarity_score=clarity,
         depth_score=depth,
-        star_completeness=star,
+        star_completeness=relevance,
         detected_gaps=gaps,
-        key_takeaway=f"第 {turn_index} 轮提及「{snippet}...」，清晰度 {clarity}/10，深度 {depth}/10。",
+        key_takeaway=f"第 {turn_index} 轮回应「{snippet}...」，切题度 {relevance}/10，清晰度 {clarity}/10，扎实度 {depth}/10。",
         recommended_action=action,
         strategy_reason=reason,
     )
@@ -1130,10 +1153,10 @@ def demo_interviewer_reply(
     miss_skill = next((s for s in jd.must_have_skills if s not in resume.skills), "生产级容错与评测")
 
     next_topics = [
-        ("方案取舍与难点复盘", "聊完整体背景，我想了解下：在做这类项目时，你印象最深的一次方案取舍或者踩过的坑是什么？后来是怎么调整过来的？"),
-        ("岗位匹配与新领域切入", f"对照我们「{jd.title}」的方向，简历里在「{miss_skill}」这块着墨相对少一些。如果入职后需要很快上手一块不那么熟悉的业务或技术，你一般会怎么推进？"),
-        ("效果判断与持续迭代", "平时做完一个 AI 工具上线后，你会通过哪些方式判断它到底好不好用、值不值得继续投入优化？"),
-        ("跨团队协作与预期对齐", "最后聊一个日常协作的问题：如果业务方对 AI 效果的预期很高、希望很快上线，但你觉得现阶段还有风险，你通常会怎么和他们沟通对齐？"),
+        ("项目难点与复盘", "聊完整体背景，做这个项目时你遇到过最头疼的一个问题或踩过的坑是什么，后来是怎么解决的？"),
+        ("新领域上手思路", f"对照我们「{jd.title}」的方向，简历里「{miss_skill}」这块写得相对少一些，如果后面需要很快上手一块新业务，你平时一般怎么切入？"),
+        ("上线后的效果判断", "平时做完一个 AI 工具上线后，你会怎么判断它到底好不好用、同事们是不是真的买账？"),
+        ("团队沟通与协作", "平时在团队里和产品、业务方配合时，如果大家对方案节奏有分歧，你一般会怎么沟通推进？"),
     ]
 
     if action == "tech_basics":
@@ -1326,28 +1349,28 @@ def demo_generate_report(
     turn_count = len(candidate_turns)
 
     if turn_analyses:
-        avg_clarity = sum(a.get("clarity_score", 7) for a in turn_analyses) / len(turn_analyses)
-        avg_depth = sum(a.get("depth_score", 7) for a in turn_analyses) / len(turn_analyses)
-        avg_star = sum(a.get("star_completeness", 7) for a in turn_analyses) / len(turn_analyses)
+        avg_clarity = sum(a.get("clarity_score", 7.5) for a in turn_analyses) / len(turn_analyses)
+        avg_depth = sum(a.get("depth_score", 7.5) for a in turn_analyses) / len(turn_analyses)
+        avg_rel = sum(a.get("relevance_score", a.get("star_completeness", 7.5)) for a in turn_analyses) / len(turn_analyses)
     else:
-        avg_clarity, avg_depth, avg_star = 7.2, 7.0, 6.8
+        avg_clarity, avg_depth, avg_rel = 7.6, 7.5, 7.6
 
     combined_answers = " ".join(m.get("content", "") for m in candidate_turns)
-    quant_hits = len(QUANT_PATTERN.findall(combined_answers))
     skill_hits = len(_extract_skills(combined_answers))
 
-    fit_score = round(min(96.0, max(52.0, 52.0 + avg_depth * 3.4 + min(skill_hits, 6) * 1.8)), 1)
-    tech_score = round(min(96.0, max(48.0, 44.0 + avg_depth * 4.5 + min(quant_hits, 4) * 2.0)), 1)
-    comm_score = round(min(95.0, max(54.0, 46.0 + avg_clarity * 4.6)), 1)
-    problem_score = round(min(95.0, max(50.0, 45.0 + (avg_depth + avg_star) * 2.35)), 1)
+    # Fair response-based report calibration (judged by actual answer quality & transferability, NOT keyword counting!)
+    fit_score = round(min(96.0, max(50.0, 56.0 + avg_rel * 3.8 + (2.0 if avg_depth >= 7.0 else 0.0))), 1)
+    tech_score = round(min(96.0, max(48.0, 52.0 + avg_depth * 4.4)), 1)
+    comm_score = round(min(95.0, max(54.0, 52.0 + avg_clarity * 4.4)), 1)
+    problem_score = round(min(95.0, max(50.0, 50.0 + (avg_depth + avg_rel) * 2.25)), 1)
     biz_score = round(
         min(
             94.0,
             max(
-                55.0,
-                50.0
-                + avg_star * 3.8
-                + (4.0 if any(k in combined_answers for k in ("飞书", "业务", "HR", "ROI", "提效", "审核", "客户")) else 0.0),
+                56.0,
+                54.0
+                + avg_rel * 3.8
+                + (3.0 if any(k in combined_answers for k in ("飞书", "业务", "HR", "协作", "团队", "落地", "同事")) else 0.0),
             ),
         ),
         1,
@@ -1379,36 +1402,36 @@ def demo_generate_report(
         InterviewCompetencyDimension(
             dimension="岗位核心匹配度",
             score=fit_10,
-            comment=f"结合 {turn_count} 轮实战问答，候选人在「{jd.title}」核心技能与工程落地路径上展现出"
-            + ("较高契合度。" if fit_10 >= 7.5 else "基础匹配度，部分高阶场景需进一步验证。"),
+            comment=f"结合 {turn_count} 轮项目交流与基础问答，候选人的实际项目迁移能力与解决思路和「{jd.title}」核心诉求"
+            + ("契合度较高。" if fit_10 >= 7.5 else "基本契合，部分具体业务场景可在下一轮进一步聊。"),
             turn_reference="第 1 轮" if turn_count >= 1 else "综合简历",
         ),
         InterviewCompetencyDimension(
-            dimension="专业与技术深度",
+            dimension="专业与基础技术功底",
             score=tech_10,
-            comment=f"回答共涉及 {skill_hits} 项专业技术要点及 {quant_hits} 处量化数据，"
-            + ("能讲清底层机制与容错权衡。" if tech_10 >= 7.5 else "偏方案概述，源码级与极端故障推演深度有待加强。"),
+            comment=f"在项目实践与基础技术知识点回应中（内容扎实度均分 {avg_depth:.1f}/10），"
+            + ("对核心原理与工程思路理解比较扎实。" if tech_10 >= 7.5 else "基础方向大体准确，个别概念可在技术二面进一步交流。"),
             turn_reference=f"第 {min(2, max(1, turn_count))} 轮",
         ),
         InterviewCompetencyDimension(
-            dimension="沟通与结构化表达",
+            dimension="沟通表达与回应清晰度",
             score=comm_10,
-            comment=f"整体表达清晰度均分 {avg_clarity:.1f}/10，"
-            + ("逻辑分层清晰、重点前置，能迅速抓住追问意图。" if avg_clarity >= 7.5 else "表达自然但偶有偏散，建议更严格采用结论先行的 STAR 结构。"),
+            comment=f"整体回应清晰度均分 {avg_clarity:.1f}/10，"
+            + ("表达自然流畅，能直接抓住问题重点回应。" if avg_clarity >= 7.5 else "表达自然诚恳，回答重点可以稍微更聚焦一些。"),
             turn_reference=f"全流程 {turn_count} 轮",
         ),
         InterviewCompetencyDimension(
-            dimension="问题解决与追问抗压",
+            dimension="问题思考与实践复盘",
             score=problem_10,
-            comment="面对动态追问与边界压测时"
-            + ("保持冷静并能给出务实的降级/自愈思路。" if problem_10 >= 7.4 else "部分追问略显被动，需在真实故障演练中进一步考察。"),
+            comment="面对追问和实际场景问题时，"
+            + ("思考有条理，能结合自身实践给出务实做法。" if problem_10 >= 7.4 else "思路方向合理，面对复杂异常场景的经验可以继续积累。"),
             turn_reference=f"第 {min(3, max(1, turn_count))} 轮",
         ),
         InterviewCompetencyDimension(
-            dimension="业务思维与协作潜力",
+            dimension="团队协作与岗位潜力",
             score=biz_10,
-            comment="对 AI 应用如何服务真实业务提效、融入日常工作流"
-            + ("具备清晰的 ROI 与闭环意识。" if biz_10 >= 7.6 else "偏技术交付视角，入职后需加强与业务团队的需求共创。"),
+            comment="在项目推进与落地沟通视角上，"
+            + ("展现出不错的务实推进意识和跨团队配合度。" if biz_10 >= 7.6 else "偏执行交付视角，后续可加强与业务同事的前置对齐。"),
             turn_reference=f"第 {max(1, turn_count)} 轮",
         ),
     ]
@@ -1422,47 +1445,45 @@ def demo_generate_report(
         clarity = int(turn_analysis.get("clarity_score", 7)) if isinstance(turn_analysis, dict) else 7
         depth = int(turn_analysis.get("depth_score", 7)) if isinstance(turn_analysis, dict) else 7
         if snippet and len(content) >= 28 and clarity >= 6 and depth >= 6:
-            highlights.append(f"[第{idx}轮] 结合实战清晰阐述了「{snippet}...」（清晰度 {clarity}/10 · 深度 {depth}/10）。")
+            highlights.append(f"[第{idx}轮] 正面且清晰地回应了问题：「{snippet}...」（清晰度 {clarity}/10 · 扎实度 {depth}/10）。")
         elif snippet and (clarity <= 4 or depth <= 4 or len(content) < 20):
-            risks.append(f"[第{idx}轮] 回答较为简略或缺少机制/量化支撑（「{snippet}」），需在下一轮进一步核实个人主导贡献。")
+            risks.append(f"[第{idx}轮] 回应偏简略（「{snippet}」），建议在下一轮进一步聊聊细节与想法。")
     highlights = highlights[:3]
     if not highlights and turn_count >= 3:
-        highlights.append("[综合观察] 候选人完成了全部互动轮次，但高深度与量化佐证较少，建议下一轮以白板深挖复核。")
+        highlights.append("[综合观察] 候选人配合完成了全部交流轮次，建议下一轮结合具体岗位场景深入聊聊实战思路。")
 
     if turn_count < 3:
-        risks.append(f"[对话覆盖度] 本次仅完成 {turn_count} 轮候选人回答，部分高阶维度尚未充分展开，存在信息盲区。")
-    if quant_hits == 0:
-        risks.append("[量化证据不足] 面试全程未提供明确的量化性能或业务提效数据，需核实真实项目贡献度。")
+        risks.append(f"[对话覆盖度] 本次仅完成 {turn_count} 轮候选人回答，部分话题尚未展开，建议补充交流后再下定论。")
     for a in turn_analyses:
         for g in a.get("detected_gaps", [])[:1]:
-            risks.append(f"[动态追问记录] {g}")
+            risks.append(f"[对话观察] {g}")
     risks = list(dict.fromkeys(risks))[:4]
     if not risks:
-        risks.append("[持续关注点] 需在终面通过白板架构题验证大规模并发与跨团队复杂需求推进能力。")
+        risks.append("[下一轮关注] 建议二面结合具体业务场景聊聊实际落地取舍与团队协作节奏。")
 
     persona = INTERVIEWER_PERSONAS[persona_id]
     return InterviewEvaluationReport(
         overall_score=overall,
         hiring_recommendation=rec,  # type: ignore[arg-type]
         executive_summary=(
-            f"本次由「{persona.name}」主持，共完成 {turn_count} 轮互动（含动态追问与边界核验）。"
+            f"本次由「{persona.name}」主持，共完成 {turn_count} 轮交流（项目经历 + 基础技术知识点）。"
             f"候选人「{resume.name}」综合得分 {overall:.1f} / 10，结论为「{rec}」。"
-            f"其在沟通结构化（{comm_10:.1f}/10）与岗位核心匹配（{fit_10:.1f}/10）表现突出，建议结合下方风险点进入下一轮定向复核。"
+            f"其在沟通回应（{comm_10:.1f}/10）与岗位匹配（{fit_10:.1f}/10）表现不错，建议结合下方关注点安排下一轮交流。"
         ),
         dimensions=dims,
         communication_assessment=(
-            f"候选人沟通表达评分为 {comm_10:.1f} / 10（清晰度均值 {avg_clarity:.1f}/10，STAR 完整度均值 {avg_star:.1f}/10）。"
-            "能够及时响应面试官的连续追问，无明显回避或防御情绪，具备良好的跨团队沟通基础。"
+            f"候选人沟通表达评分为 {comm_10:.1f} / 10（表达清晰度均值 {avg_clarity:.1f}/10，回应切题度均值 {avg_rel:.1f}/10）。"
+            "能够自然承接并正面回应面试官的各类问题，态度坦诚流畅，具备良好的跨团队沟通基础。"
         ),
         job_fit_assessment=(
-            f"结合简历初筛与本轮实测，候选人对「{jd.title}」核心职责理解到位（岗位匹配度 {fit_10:.1f} / 10），"
-            + ("具备快速上手交付企业级 AI 应用的能力。" if overall >= 7.2 else "尚需在工程深度与业务匹配度上进一步评估。")
+            f"结合简历初筛与本轮交流，候选人的实际项目迁移能力与思路和「{jd.title}」核心诉求"
+            + (f"契合度较高（{fit_10:.1f} / 10），具备快速上手交付的能力。" if overall >= 7.2 else f"有一定契合度（{fit_10:.1f} / 10），建议结合业务场景进一步交流。")
         ),
         highlights=highlights,
         potential_risks=risks,
         next_round_suggestions=[
-            f"建议下一轮面试官安排 20 分钟实战系统设计，现场考察候选人对「{jd.must_have_skills[0] if jd.must_have_skills else 'Agent 编排'}」及异常降级的白板拆解能力。",
-            "重点核查候选人在代表项目中独立主导的模块边界，要求给出上线前后的具体性能/提效对比数据。",
-            "可邀请业务/产品负责人参与交叉面，评估其拆解模糊业务需求与推动规模化落地的跨团队推动力。",
+            f"建议下一轮技术面试结合团队真实业务场景，聊聊候选人对「{jd.must_have_skills[0] if jd.must_have_skills else '核心工程方案'}」的整体架构思考与实践取舍。",
+            "可进一步了解候选人在代表项目中主导推进的协作方式，以及面对需求变化时的优先级判断习惯。",
+            "如涉及跨部门落地，可邀请业务/产品同事参与交流，评估双方沟通同频度与合作预期。",
         ],
     )

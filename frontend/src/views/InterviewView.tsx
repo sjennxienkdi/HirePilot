@@ -765,8 +765,9 @@ export function InterviewView({
                         <div className="mt-1.5 flex flex-wrap items-center gap-2 px-1 text-[11px] text-slate-500">
                           {m.analysis_snapshot && (
                             <span className="rounded bg-violet-50 px-2 py-0.5 font-medium text-violet-700">
-                              上轮诊断：清晰度 {m.analysis_snapshot.clarity_score}/10 · 深度{' '}
-                              {m.analysis_snapshot.depth_score}/10 · STAR {m.analysis_snapshot.star_completeness}/10
+                              上轮回应：切题度{' '}
+                              {m.analysis_snapshot.relevance_score ?? m.analysis_snapshot.clarity_score}/10 · 表达清晰{' '}
+                              {m.analysis_snapshot.clarity_score}/10 · 内容扎实 {m.analysis_snapshot.depth_score}/10
                             </span>
                           )}
                           {m.strategy_reason && (
@@ -788,7 +789,7 @@ export function InterviewView({
                     latestInterviewerMsg.suggested_candidate_hints.length > 0 && (
                       <div className="mb-3 space-y-1.5">
                         <p className="text-[11px] font-medium text-slate-500">
-                          💡 演示快捷回答示例（点击一键填入，测试动态追问与压测）：
+                          💡 演示快捷回答示例（点击一键填入）：
                         </p>
                         <div className="flex flex-wrap gap-2">
                           {latestInterviewerMsg.suggested_candidate_hints.map((hint, i) => (
@@ -806,7 +807,7 @@ export function InterviewView({
                             onClick={() => setInputMsg('我主要参与了这个系统的开发，效果还不错。')}
                             className="rounded-lg border border-amber-200 bg-amber-50/70 px-2.5 py-1.5 text-[11px] font-medium text-amber-800 hover:bg-amber-100"
                           >
-                            🧪 测试模糊敷衍回答（触发 Agent 犀利追问）
+                            🧪 测试简略回答（触发温和追问）
                           </button>
                         </div>
                       </div>

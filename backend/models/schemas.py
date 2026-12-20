@@ -9,7 +9,7 @@ Score scale alignment:
 from __future__ import annotations
 
 from typing import Any, Literal, Optional
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 def _normalize_score_to_10(v: Any) -> float:
@@ -188,17 +188,27 @@ class QuestionCritiqueResult(BaseModel):
 # ============================================================
 
 class AnswerAnalysis(BaseModel):
-    """Internal real-time evaluation of candidate's latest response."""
+    """Internal real-time evaluation of candidate's latest response (response-focused, no rigid STAR mandate)."""
 
-    clarity_score: int = Field(..., ge=1, le=10, description="表达清晰度")
-    depth_score: int = Field(..., ge=1, le=10, description="技术/专业深度")
-    star_completeness: int = Field(..., ge=1, le=10, description="STAR结构或论据完整度")
-    detected_gaps: list[str] = Field(default_factory=list, description="回答中含糊、缺乏量化数据或可疑之处")
-    key_takeaway: str = Field(..., description="本轮回答核心信号摘要")
+    relevance_score: int = Field(default=7, ge=1, le=10, description="回应切题度与完整度（是否正面、靠谱地回应了当前问题）")
+    clarity_score: int = Field(..., ge=1, le=10, description="表达清晰度与条理性")
+    depth_score: int = Field(..., ge=1, le=10, description="内容扎实度与理解深度")
+    star_completeness: int = Field(default=7, ge=1, le=10, description="兼容字段，自动对齐 relevance_score")
+    detected_gaps: list[str] = Field(default_factory=list, description="回答中确实没说清的地方（若已答到点子上应留空）")
+    key_takeaway: str = Field(..., description="本轮回答核心亮点/信号摘要")
     recommended_action: Literal["follow_up_probe", "pressure_verify", "next_topic", "tech_basics", "wrap_up"] = Field(
         ..., description="下一步面试策略路由决策"
     )
     strategy_reason: str = Field(..., description="选择该策略的简短原因")
+
+    @model_validator(mode="after")
+    def sync_relevance_compat(self) -> "AnswerAnalysis":
+        # Keep legacy `star_completeness` aligned with `relevance_score` for older callers/reports
+        if "relevance_score" in self.model_fields_set and "star_completeness" not in self.model_fields_set:
+            self.star_completeness = self.relevance_score
+        elif "star_completeness" in self.model_fields_set and "relevance_score" not in self.model_fields_set:
+            self.relevance_score = self.star_completeness
+        return self
 
 
 class InterviewTurnResponse(BaseModel):

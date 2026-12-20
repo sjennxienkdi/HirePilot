@@ -167,9 +167,10 @@ export interface TranscriptMessage {
   topic_covered?: string;
   suggested_candidate_hints?: string[];
   analysis_snapshot?: {
+    relevance_score?: number;
     clarity_score: number;
     depth_score: number;
-    star_completeness: number;
+    star_completeness?: number;
     detected_gaps: string[];
     key_takeaway: string;
     recommended_action: string;
