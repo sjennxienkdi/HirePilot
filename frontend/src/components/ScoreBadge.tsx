@@ -150,12 +150,22 @@ export function CompetencyRadar({
   });
 
   return (
-    <div className="h-60 w-full">
+    <div className="h-64 w-full">
       <ResponsiveContainer width="100%" height="100%">
-        <RadarChart data={formatted} cx="50%" cy="50%" outerRadius="62%">
+        <RadarChart data={formatted} cx="50%" cy="52%" outerRadius="64%" margin={{ top: 14, right: 24, bottom: 10, left: 24 }}>
           <PolarGrid stroke="#e2e8f0" />
-          <PolarAngleAxis dataKey="subject" tick={{ fill: '#334155', fontSize: 12, fontWeight: 600 }} />
-          <PolarRadiusAxis angle={90} domain={[0, 10]} tick={{ fill: '#94a3b8', fontSize: 10 }} tickCount={6} />
+          <PolarAngleAxis
+            dataKey="subject"
+            tick={{ fill: '#334155', fontSize: 12, fontWeight: 600 }}
+            tickLine={false}
+          />
+          <PolarRadiusAxis
+            angle={18}
+            domain={[0, 10]}
+            tick={{ fill: '#94a3b8', fontSize: 10 }}
+            tickCount={6}
+            axisLine={false}
+          />
           <Tooltip
             formatter={(value: any, _name: any, props: any) => [`${value} / 10`, props?.payload?.fullName || '维度评分']}
             contentStyle={{

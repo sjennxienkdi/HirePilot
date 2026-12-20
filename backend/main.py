@@ -10,6 +10,9 @@ Serves:
 from __future__ import annotations
 
 import json
+import mimetypes
+import queue
+import re
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
@@ -17,9 +20,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from urllib.parse import quote
+
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy.orm import Session
 
@@ -28,12 +33,17 @@ from backend.agents.interview_graph import (
     generate_opening_turn,
     run_interview_turn,
 )
-from backend.agents.screening_graph import parse_job_description, run_screening_pipeline
+from backend.agents.screening_graph import (
+    generate_questions_for_candidate,
+    parse_job_description,
+    run_screening_pipeline,
+)
 from backend.core.config import (
     BASE_DIR,
     PROVIDER_PRESETS,
     RuntimeConfigUpdate,
     mask_secret,
+    persist_env_values,
     settings,
     update_runtime_settings,
 )
@@ -45,22 +55,33 @@ from backend.core.security import (
     verify_feishu_callback_origin,
 )
 from backend.core.talent_index import talent_index
+from backend.harness.grounding import recalculate_evaluation_with_weights
 from backend.harness.llm_gateway import llm_gateway
-from backend.models.orm import Candidate, FeishuEventLog, InterviewSession, JobDescription
+from backend.models.orm import Candidate, FeishuEventLog, HiringFeedback, InterviewSession, JobDescription
 from backend.models.schemas import (
+    CandidateBatchStatusUpdate,
+    CandidateCalibrationRequest,
     CandidateStatusUpdate,
+    FeishuActiveJDRequest,
+    FeishuBitableBootstrapRequest,
     FeishuChatOpsRequest,
+    FeishuDocCreateRequest,
     FeishuPushRequest,
     FeishuSandboxActionRequest,
+    FeishuSandboxResumeDropRequest,
+    HarnessStepTrace,
     InterviewMessageRequest,
     InterviewStartRequest,
     JDCreateRequest,
+    JDUpdateRequest,
+    JDWeightsUpdateRequest,
     LarkCLIAgendaRequest,
     LarkCLIDocRequest,
     LarkCLIIMRequest,
     LarkCLIScheduleRequest,
     ParsedJD,
     ParsedResume,
+    QuestionFeedbackRequest,
     TTSRequest,
     TalentSearchRequest,
     VectorSearchRequest,
@@ -68,12 +89,33 @@ from backend.models.schemas import (
 from backend.prompts.templates import INTERVIEWER_PERSONAS, list_personas_public, list_prompts_public
 from backend.services.feishu import (
     PIPELINE_STATUS_LABELS,
+    bootstrap_bitable_table,
     build_interview_report_card,
     build_screening_card,
+    create_feishu_doc_via_openapi,
     handle_card_callback,
     handle_chatops_command,
+    list_bot_chats,
     push_interactive_card,
+    resolve_feishu_active_jd,
+    schedule_live_bitable_delete,
+    schedule_live_bitable_upsert,
+    sync_all_candidates_to_bitable,
     sync_candidate_to_bitable,
+    test_feishu_app_connection,
+)
+from backend.services.feishu_ws import (
+    dispatch_feishu_im_message_payload,
+    feishu_ws_manager,
+    process_incoming_feishu_resume_file,
+)
+from backend.services.flywheel import (
+    build_calibration_memory_xml,
+    compute_flywheel_insights,
+    get_jd_active_weights,
+    normalize_weights,
+    record_candidate_calibration,
+    record_question_feedback,
 )
 from backend.services.lark_cli import (
     create_interview_guide_doc,
@@ -101,7 +143,16 @@ async def lifespan(_app: FastAPI):
         ensure_sample_files_generated()
     except Exception:
         pass
+    # Auto-connect official Feishu WebSocket Long Connection when App credentials are present
+    try:
+        feishu_ws_manager.start_if_configured()
+    except Exception:
+        pass
     yield
+    try:
+        feishu_ws_manager.stop()
+    except Exception:
+        pass
 
 
 app = FastAPI(
@@ -122,19 +173,110 @@ app.add_middleware(
 
 
 # ============================================================
-# Serialization Helpers
+# Serialization & File Storage Helpers
 # ============================================================
 
+def _iso_utc(dt: datetime | None) -> str:
+    """Serialize SQLite naive/aware datetimes strictly as UTC ISO-8601 so browsers render accurate local time."""
+    if dt is None:
+        return ""
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc).isoformat()
+    return dt.astimezone(timezone.utc).isoformat()
+
+
+def _safe_filename(filename: str) -> str:
+    base = Path(filename or "resume.pdf").name
+    cleaned = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', "_", base).strip()
+    return cleaned[:160] or "resume.pdf"
+
+
+def _save_uploaded_resume_file(candidate_id: str, filename: str, raw_bytes: bytes) -> Path | None:
+    if not raw_bytes:
+        return None
+    upload_root = Path(settings.upload_dir)
+    upload_root.mkdir(parents=True, exist_ok=True)
+    target = upload_root / f"{candidate_id}__{_safe_filename(filename)}"
+    try:
+        target.write_bytes(raw_bytes)
+        return target
+    except Exception:
+        return None
+
+
+def _resolve_resume_file(cand: Candidate) -> Path | None:
+    upload_root = Path(settings.upload_dir)
+    if upload_root.exists():
+        matches = sorted(upload_root.glob(f"{cand.id}__*"))
+        for match in matches:
+            if match.is_file():
+                return match
+    if cand.source_filename:
+        safe_name = Path(cand.source_filename).name
+        sample_candidate = (SAMPLE_RESUME_DIR / safe_name).resolve()
+        try:
+            sample_candidate.relative_to(SAMPLE_RESUME_DIR.resolve())
+            if sample_candidate.is_file():
+                return sample_candidate
+        except ValueError:
+            pass
+    return None
+
+
+def _cleanup_candidate_related(db: Session, candidate_id: str) -> None:
+    db.query(InterviewSession).filter(InterviewSession.candidate_id == candidate_id).delete()
+    db.query(HiringFeedback).filter(HiringFeedback.candidate_id == candidate_id).delete()
+    upload_root = Path(settings.upload_dir)
+    if upload_root.exists():
+        for f in upload_root.glob(f"{candidate_id}__*"):
+            try:
+                f.unlink(missing_ok=True)
+            except Exception:
+                pass
+
+
+def _recalculate_jd_candidates_with_weights(
+    db: Session,
+    jd: JobDescription,
+    weights: dict[str, float],
+) -> int:
+    """Deterministically recalculate all existing candidates in a JD with zero LLM latency."""
+    cands = db.query(Candidate).filter(Candidate.jd_id == jd.id).all()
+    updated_ids: list[str] = []
+    for cand in cands:
+        try:
+            eval_data = json.loads(cand.evaluation_json or "{}")
+        except json.JSONDecodeError:
+            continue
+        if not eval_data.get("dimensions"):
+            continue
+        new_eval, meta = recalculate_evaluation_with_weights(eval_data, weights)
+        if not meta.get("updated"):
+            continue
+        cand.evaluation_json = json.dumps(new_eval, ensure_ascii=False)
+        cand.overall_score = float(new_eval.get("overall_score", cand.overall_score))
+        cand.grounding_rate = float(new_eval.get("grounding_rate", cand.grounding_rate))
+        cand.recommendation = str(new_eval.get("recommendation", cand.recommendation))
+        updated_ids.append(cand.id)
+    if updated_ids:
+        db.commit()
+        schedule_live_bitable_upsert(updated_ids, reason="岗位权重重算")
+    return len(updated_ids)
+
+
 def _serialize_jd(jd: JobDescription, candidate_count: int = 0) -> dict[str, Any]:
+    active_weights, has_custom_weights = get_jd_active_weights(jd)
     return {
         "id": jd.id,
         "title": jd.title,
         "department": jd.department,
         "raw_text": jd.raw_text,
         "parsed": json.loads(jd.parsed_json or "{}"),
+        "custom_weights": active_weights,
+        "has_custom_weights": has_custom_weights,
         "source_filename": jd.source_filename,
         "candidate_count": candidate_count,
-        "created_at": jd.created_at.isoformat() if jd.created_at else "",
+        "created_at": _iso_utc(jd.created_at),
     }
 
 
@@ -149,11 +291,15 @@ def _serialize_candidate(c: Candidate, include_raw: bool = False) -> dict[str, A
         "years_experience": c.years_experience,
         "education_level": c.education_level,
         "source_filename": c.source_filename,
+        "has_original_file": _resolve_resume_file(c) is not None,
         "parsed": json.loads(c.parsed_json or "{}"),
         "evaluation": json.loads(c.evaluation_json or "{}"),
         "questions": json.loads(c.questions_json or "[]"),
         "harness_trace": json.loads(c.harness_trace_json or "[]"),
         "overall_score": c.overall_score,
+        "hr_calibrated_score": c.hr_calibrated_score,
+        "hr_decision": c.hr_decision or "",
+        "hr_note": c.hr_note or "",
         "score_scale": "0-10",
         "semantic_similarity": c.semantic_similarity,
         "grounding_rate": c.grounding_rate,
@@ -161,18 +307,31 @@ def _serialize_candidate(c: Candidate, include_raw: bool = False) -> dict[str, A
         "pipeline_status": c.pipeline_status,
         "pipeline_status_label": PIPELINE_STATUS_LABELS.get(c.pipeline_status, c.pipeline_status),
         "feishu_record_id": c.feishu_record_id,
-        "created_at": c.created_at.isoformat() if c.created_at else "",
-        "updated_at": c.updated_at.isoformat() if c.updated_at else "",
+        "feishu_doc_url": c.feishu_doc_url or "",
+        "feishu_doc_token": c.feishu_doc_token or "",
+        "created_at": _iso_utc(c.created_at),
+        "updated_at": _iso_utc(c.updated_at),
     }
     if include_raw:
         data["raw_text"] = c.raw_text
     return data
 
 
-def _serialize_session(s: InterviewSession) -> dict[str, Any]:
+def _candidate_should_advance(c: Candidate) -> bool:
+    """Use the deterministic recommendation flag, with a score fallback for legacy rows."""
+    try:
+        evaluation = json.loads(c.evaluation_json or "{}")
+    except json.JSONDecodeError:
+        evaluation = {}
+    flag = evaluation.get("should_advance")
+    return bool(flag) if isinstance(flag, bool) else c.overall_score >= 6.8
+
+
+def _serialize_session(s: InterviewSession, jd_title: str = "") -> dict[str, Any]:
     return {
         "id": s.id,
         "jd_id": s.jd_id,
+        "jd_title": jd_title,
         "candidate_id": s.candidate_id,
         "candidate_name": s.candidate_name,
         "persona_id": s.persona_id,
@@ -187,8 +346,8 @@ def _serialize_session(s: InterviewSession) -> dict[str, Any]:
         "overall_score": s.overall_score,
         "score_scale": "0-10",
         "recommendation": s.recommendation,
-        "created_at": s.created_at.isoformat() if s.created_at else "",
-        "completed_at": s.completed_at.isoformat() if s.completed_at else None,
+        "created_at": _iso_utc(s.created_at),
+        "completed_at": _iso_utc(s.completed_at) if s.completed_at else None,
     }
 
 
@@ -206,7 +365,7 @@ def _serialize_feishu_log(log: FeishuEventLog) -> dict[str, Any]:
         "status": log.status,
         "payload": json.loads(log.payload_json or "{}"),
         "response": json.loads(log.response_json or "{}"),
-        "created_at": log.created_at.isoformat() if log.created_at else "",
+        "created_at": _iso_utc(log.created_at),
     }
 
 
@@ -258,10 +417,15 @@ def _screen_single_resume(
     jd: JobDescription,
     filename: str,
     raw_resume_text: str,
+    raw_bytes: bytes | None = None,
+    generate_questions_mode: str = "all",
 ) -> Candidate:
-    """Persist and execute full LangGraph Scenario-1 pipeline for a single resume."""
+    """Persist and execute full LangGraph Scenario-1 pipeline for a single resume (with Flywheel memory)."""
     candidate_id = f"cand_{uuid.uuid4().hex[:10]}"
+    if raw_bytes:
+        _save_uploaded_resume_file(candidate_id, filename, raw_bytes)
     parsed_jd = json.loads(jd.parsed_json or "{}")
+    calibration_memory, custom_weights, flywheel_meta = build_calibration_memory_xml(db, jd.id)
 
     result = run_screening_pipeline(
         candidate_id=candidate_id,
@@ -270,6 +434,10 @@ def _screen_single_resume(
         raw_jd_text=jd.raw_text,
         parsed_jd=parsed_jd,
         raw_resume_text=raw_resume_text,
+        calibration_memory=calibration_memory,
+        custom_weights=custom_weights,
+        flywheel_meta=flywheel_meta,
+        generate_questions_mode=generate_questions_mode,
     )
     return _persist_screened_candidate(
         db,
@@ -285,8 +453,9 @@ def _screen_batch_concurrent(
     db: Session,
     *,
     jd: JobDescription,
-    items: list[tuple[str, str]],
+    items: list[tuple[str, str]] | list[tuple[str, str, bytes | None]],
     max_workers: int = 3,
+    generate_questions_mode: str = "all",
 ) -> tuple[list[Candidate], list[dict[str, str]]]:
     """Run LangGraph screening concurrently (thread-safe: LLM/RAG in workers, DB commit on main thread)."""
     if not items:
@@ -294,9 +463,12 @@ def _screen_batch_concurrent(
     parsed_jd = json.loads(jd.parsed_json or "{}")
     raw_jd_text = jd.raw_text
     jd_id = jd.id
+    calibration_memory, custom_weights, flywheel_meta = build_calibration_memory_xml(db, jd_id)
 
-    def _worker(job: tuple[str, str, str]):
-        cid, fname, raw_txt = job
+    def _worker(job: tuple[str, str, str, bytes | None]):
+        cid, fname, raw_txt, raw_bytes = job
+        if raw_bytes:
+            _save_uploaded_resume_file(cid, fname, raw_bytes)
         res = run_screening_pipeline(
             candidate_id=cid,
             jd_id=jd_id,
@@ -304,15 +476,26 @@ def _screen_batch_concurrent(
             raw_jd_text=raw_jd_text,
             parsed_jd=parsed_jd,
             raw_resume_text=raw_txt,
+            calibration_memory=calibration_memory,
+            custom_weights=custom_weights,
+            flywheel_meta=flywheel_meta,
+            generate_questions_mode=generate_questions_mode,
         )
         return cid, fname, raw_txt, res
 
-    jobs = [(f"cand_{uuid.uuid4().hex[:10]}", fname, txt) for fname, txt in items]
+    jobs: list[tuple[str, str, str, bytes | None]] = []
+    for item in items:
+        if len(item) == 3:
+            fname, txt, rbytes = item  # type: ignore[misc]
+        else:
+            fname, txt = item  # type: ignore[misc]
+            rbytes = None
+        jobs.append((f"cand_{uuid.uuid4().hex[:10]}", fname, txt, rbytes))
     saved: list[Candidate] = []
     errors: list[dict[str, str]] = []
 
     if len(jobs) == 1:
-        cid, fname, txt = jobs[0]
+        cid, fname, txt, _ = jobs[0]
         try:
             _, _, _, res = _worker(jobs[0])
             saved.append(
@@ -326,7 +509,7 @@ def _screen_batch_concurrent(
 
     with ThreadPoolExecutor(max_workers=min(max_workers, len(jobs))) as pool:
         future_map = {pool.submit(_worker, j): j for j in jobs}
-        for fut, (_, fname, _) in future_map.items():
+        for fut, (_, fname, _, _) in future_map.items():
             try:
                 cid, fn, txt, res = fut.result()
                 saved.append(
@@ -357,6 +540,9 @@ def health_check(db: Session = Depends(get_db)):
         "api_auth_enabled": settings.is_api_auth_enabled,
         "enable_live_feishu_cli_writes": settings.enable_live_feishu_cli_writes,
         "feishu_verification_configured": settings.is_feishu_verification_configured,
+        "feishu_app_configured": settings.is_feishu_app_configured,
+        "feishu_app_bot_live": settings.is_feishu_app_bot_ready,
+        "feishu_ws_connected": feishu_ws_manager.state == "connected",
         "feishu_webhook_live": settings.is_feishu_webhook_configured,
         "feishu_bitable_live": settings.is_feishu_bitable_configured,
     }
@@ -373,13 +559,16 @@ def get_dashboard(db: Session = Depends(get_db)):
     total = len(candidates)
     avg_score = round(sum(c.overall_score for c in candidates) / max(1, total), 1)
     avg_grounding = round(sum(c.grounding_rate for c in candidates) / max(1, total) * 100, 1) if total else 0.0
-    recommended = sum(1 for c in candidates if c.overall_score >= 6.8)
+    recommended = sum(1 for c in candidates if _candidate_should_advance(c))
     advanced = sum(1 for c in candidates if c.pipeline_status in ("advance_interview", "interviewing", "offer"))
 
     status_counts = {k: 0 for k in PIPELINE_STATUS_LABELS}
     for c in candidates:
         status_counts[c.pipeline_status] = status_counts.get(c.pipeline_status, 0) + 1
 
+    flywheel_summary = compute_flywheel_insights(db)
+
+    jd_title_map = {j.id: j.title for j in jds}
     return {
         "metrics": {
             "total_jds": len(jds),
@@ -392,16 +581,24 @@ def get_dashboard(db: Session = Depends(get_db)):
             "score_scale": "0-10",
             "avg_grounding_rate": avg_grounding,
             "feishu_events_count": db.query(FeishuEventLog).count(),
+            "flywheel_signals": flywheel_summary["total_signals"],
         },
         "pipeline_distribution": [
             {"status": k, "label": v, "count": status_counts.get(k, 0)}
             for k, v in PIPELINE_STATUS_LABELS.items()
         ],
-        "top_candidates": [_serialize_candidate(c) for c in candidates[:6]],
-        "recent_sessions": [_serialize_session(s) for s in sessions[:5]],
+        "top_candidates": [
+            {**_serialize_candidate(c), "jd_title": jd_title_map.get(c.jd_id, "")}
+            for c in candidates[:6]
+        ],
+        "recent_sessions": [
+            _serialize_session(s, jd_title=jd_title_map.get(s.jd_id, ""))
+            for s in sessions[:5]
+        ],
         "recent_feishu_logs": [_serialize_feishu_log(l) for l in feishu_logs],
         "talent_index": talent_stats,
         "vector_store": talent_stats,
+        "flywheel": flywheel_summary,
         "demo_mode": not settings.is_llm_configured,
     }
 
@@ -468,7 +665,7 @@ def create_jd(req: JDCreateRequest, db: Session = Depends(get_db)):
 @app.post("/api/jds/upload", dependencies=[Depends(require_api_auth)])
 async def upload_jd_file(
     file: UploadFile = File(...),
-    department: str = Form("AI 效能工程部"),
+    department: str = Form(""),
     db: Session = Depends(get_db),
 ):
     content = await file.read()
@@ -491,6 +688,47 @@ async def upload_jd_file(
     return {"jd": _serialize_jd(jd, 0), "trace": trace.model_dump(), "warnings": doc.warnings}
 
 
+@app.put("/api/jds/{jd_id}", dependencies=[Depends(require_api_auth)])
+def update_jd(jd_id: str, req: JDUpdateRequest, db: Session = Depends(get_db)):
+    """Edit JD title/department/raw_text and refresh its structured baseline."""
+    jd = db.query(JobDescription).filter(JobDescription.id == jd_id).first()
+    if not jd:
+        raise HTTPException(status_code=404, detail="指定的岗位 JD 不存在")
+    old_title = jd.title
+    parsed, trace = parse_job_description(req.raw_text, req.title, req.department)
+    jd.title = req.title.strip() if req.title and req.title.strip() else parsed.title
+    jd.department = (req.department or "").strip() or parsed.department
+    jd.raw_text = req.raw_text.strip()
+    jd.parsed_json = json.dumps(parsed.model_dump(), ensure_ascii=False)
+    db.commit()
+    db.refresh(jd)
+    jd_cands = db.query(Candidate).filter(Candidate.jd_id == jd.id).all()
+    if jd.title != old_title and jd_cands:
+        schedule_live_bitable_upsert([c.id for c in jd_cands], reason="岗位名称变更")
+    return {"ok": True, "jd": _serialize_jd(jd, len(jd_cands)), "trace": trace.model_dump()}
+
+
+@app.delete("/api/jds/{jd_id}", dependencies=[Depends(require_api_auth)])
+def delete_jd(jd_id: str, db: Session = Depends(get_db)):
+    """Delete a JD along with its associated candidates, interview sessions, feedbacks, and uploaded files."""
+    jd = db.query(JobDescription).filter(JobDescription.id == jd_id).first()
+    if not jd:
+        raise HTTPException(status_code=404, detail="指定的岗位 JD 不存在")
+    jd_title = jd.title
+    jd_cands = db.query(Candidate).filter(Candidate.jd_id == jd.id).all()
+    cand_ids = [c.id for c in jd_cands]
+    bitable_rec_ids = [c.feishu_record_id for c in jd_cands if c.feishu_record_id]
+    for cid in cand_ids:
+        _cleanup_candidate_related(db, cid)
+    db.query(HiringFeedback).filter(HiringFeedback.jd_id == jd.id).delete()
+    db.query(InterviewSession).filter(InterviewSession.jd_id == jd.id).delete()
+    db.delete(jd)
+    db.commit()
+    if bitable_rec_ids:
+        schedule_live_bitable_delete(bitable_rec_ids, reason=f"删除岗位:{jd_title}")
+    return {"ok": True, "deleted_id": jd_id, "removed_candidates": len(cand_ids)}
+
+
 # ============================================================
 # 3. Scenario 1: Batch Resume Screening & Question Engine
 # ============================================================
@@ -500,6 +738,7 @@ async def upload_and_screen_resumes(
     jd_id: str = Form(...),
     files: list[UploadFile] = File(...),
     auto_push_feishu: bool = Form(False),
+    generate_questions_mode: str = Form("all"),
     db: Session = Depends(get_db),
 ):
     jd = db.query(JobDescription).filter(JobDescription.id == jd_id).first()
@@ -507,8 +746,9 @@ async def upload_and_screen_resumes(
         raise HTTPException(status_code=404, detail="指定的岗位 JD 不存在")
     if not files:
         raise HTTPException(status_code=400, detail="请至少上传一份 PDF / Word / TXT 简历")
+    q_mode = generate_questions_mode if generate_questions_mode in {"all", "recommended_only", "skip"} else "all"
 
-    extracted_items: list[tuple[str, str]] = []
+    extracted_items: list[tuple[str, str, bytes | None]] = []
     errors: list[dict[str, str]] = []
 
     for upload in files:
@@ -516,19 +756,22 @@ async def upload_and_screen_resumes(
         try:
             raw_bytes = await upload.read()
             doc = extract_document(fname, raw_bytes)
-            extracted_items.append((doc.filename, doc.text))
+            extracted_items.append((doc.filename, doc.text, raw_bytes))
         except DocumentParseError as exc:
             errors.append({"filename": fname, "error": str(exc)})
         except Exception as exc:
             errors.append({"filename": fname, "error": f"读取文件异常: {exc}"})
 
-    cands, run_errors = _screen_batch_concurrent(db, jd=jd, items=extracted_items, max_workers=3)
+    cands, run_errors = _screen_batch_concurrent(
+        db, jd=jd, items=extracted_items, max_workers=3, generate_questions_mode=q_mode
+    )
     errors.extend(run_errors)
 
     results: list[dict[str, Any]] = []
+    bg_bitable_ids: list[str] = []
     for cand in cands:
-        if auto_push_feishu and cand.overall_score >= 6.8:
-            eval_data = json.loads(cand.evaluation_json or "{}")
+        eval_data = json.loads(cand.evaluation_json or "{}")
+        if auto_push_feishu and _candidate_should_advance(cand):
             q_list = json.loads(cand.questions_json or "[]")
             card = build_screening_card(cand, jd, eval_data, len(q_list))
             push_interactive_card(
@@ -538,8 +781,13 @@ async def upload_and_screen_resumes(
                 candidate_id=cand.id,
                 payload=card,
             )
-            sync_candidate_to_bitable(db, cand, jd)
+            sync_candidate_to_bitable(db, cand, jd, reason="自动初筛入库")
+        else:
+            bg_bitable_ids.append(cand.id)
         results.append(_serialize_candidate(cand))
+
+    if bg_bitable_ids:
+        schedule_live_bitable_upsert(bg_bitable_ids, reason="新简历初筛入库")
 
     results.sort(key=lambda x: x["overall_score"], reverse=True)
     return {
@@ -549,6 +797,200 @@ async def upload_and_screen_resumes(
         "candidates": results,
         "errors": errors,
     }
+
+
+@app.post("/api/screening/upload-stream", dependencies=[Depends(require_api_auth)])
+async def upload_and_screen_resumes_stream(
+    jd_id: str = Form(...),
+    files: list[UploadFile] = File(...),
+    auto_push_feishu: bool = Form(False),
+    generate_questions_mode: str = Form("all"),
+    db: Session = Depends(get_db),
+):
+    """Concurrent SSE streaming batch resume screening reporting live per-file, per-LangGraph-node progress."""
+    jd = db.query(JobDescription).filter(JobDescription.id == jd_id).first()
+    if not jd:
+        raise HTTPException(status_code=404, detail="指定的岗位 JD 不存在")
+    if not files:
+        raise HTTPException(status_code=400, detail="请至少上传一份 PDF / Word / TXT 简历")
+    q_mode = generate_questions_mode if generate_questions_mode in {"all", "recommended_only", "skip"} else "all"
+
+    # Read uploaded file bytes up front before entering streaming generator
+    raw_uploads: list[tuple[str, bytes]] = []
+    for upload in files:
+        raw_uploads.append((upload.filename or "resume.pdf", await upload.read()))
+
+    parsed_jd = json.loads(jd.parsed_json or "{}")
+    calibration_memory, custom_weights, flywheel_meta = build_calibration_memory_xml(db, jd.id)
+    total_files = len(raw_uploads)
+
+    def _sse(payload: dict[str, Any]) -> str:
+        return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+    def event_generator():
+        from backend.agents.screening_graph import NODE_STAGE_LABELS, screening_workflow
+
+        yield _sse(
+            {
+                "type": "init",
+                "total_files": total_files,
+                "filenames": [fn for fn, _ in raw_uploads],
+                "flywheel_active": bool(flywheel_meta.get("active")),
+                "generate_questions_mode": q_mode,
+            }
+        )
+        results: list[dict[str, Any]] = []
+        errors: list[dict[str, str]] = []
+        event_q: queue.Queue[tuple[str, dict[str, Any]]] = queue.Queue()
+
+        def _process_one(idx: int, fname: str, raw_bytes: bytes) -> None:
+            event_q.put(
+                (
+                    "sse",
+                    {
+                        "type": "file_start",
+                        "index": idx,
+                        "total": total_files,
+                        "filename": fname,
+                        "label": "正在解析文档与版面重排...",
+                    },
+                )
+            )
+            try:
+                doc = extract_document(fname, raw_bytes)
+            except DocumentParseError as exc:
+                event_q.put(("error", {"index": idx, "total": total_files, "filename": fname, "error": str(exc)}))
+                return
+            except Exception as exc:
+                event_q.put(
+                    ("error", {"index": idx, "total": total_files, "filename": fname, "error": f"读取文件异常: {exc}"})
+                )
+                return
+
+            cid = f"cand_{uuid.uuid4().hex[:10]}"
+            _save_uploaded_resume_file(cid, doc.filename, raw_bytes)
+            try:
+                initial_state = {
+                    "candidate_id": cid,
+                    "jd_id": jd.id,
+                    "filename": doc.filename,
+                    "raw_jd_text": jd.raw_text,
+                    "parsed_jd": parsed_jd,
+                    "raw_resume_text": doc.text,
+                    "calibration_memory": calibration_memory,
+                    "custom_weights": custom_weights,
+                    "flywheel_meta": flywheel_meta,
+                    "generate_questions_mode": q_mode,
+                    "reflection_round": 0,
+                    "traces": [],
+                }
+                merged_state: dict[str, Any] = dict(initial_state)
+                stage_step = 0
+                for step_event in screening_workflow.stream(initial_state):
+                    for node_name, node_output in step_event.items():
+                        if isinstance(node_output, dict):
+                            merged_state.update(node_output)
+                        stage_step += 1
+                        event_q.put(
+                            (
+                                "sse",
+                                {
+                                    "type": "stage",
+                                    "index": idx,
+                                    "total": total_files,
+                                    "filename": doc.filename,
+                                    "node": node_name,
+                                    "label": NODE_STAGE_LABELS.get(node_name, node_name),
+                                    "step": stage_step,
+                                },
+                            )
+                        )
+                event_q.put(
+                    (
+                        "persist",
+                        {
+                            "index": idx,
+                            "total": total_files,
+                            "candidate_id": cid,
+                            "filename": doc.filename,
+                            "raw_text": doc.text,
+                            "result": merged_state,
+                        },
+                    )
+                )
+            except Exception as exc:
+                event_q.put(
+                    ("error", {"index": idx, "total": total_files, "filename": fname, "error": f"解析处理异常: {exc}"})
+                )
+
+        finished_files = 0
+        max_workers = min(3, max(1, total_files))
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            for idx, (fname, raw_bytes) in enumerate(raw_uploads, start=1):
+                pool.submit(_process_one, idx, fname, raw_bytes)
+
+            while finished_files < total_files:
+                kind, payload = event_q.get()
+                if kind == "sse":
+                    yield _sse(payload)
+                elif kind == "error":
+                    finished_files += 1
+                    err_item = {"filename": payload["filename"], "error": payload["error"]}
+                    errors.append(err_item)
+                    yield _sse({"type": "file_error", "index": payload["index"], "total": total_files, **err_item})
+                elif kind == "persist":
+                    finished_files += 1
+                    cand = _persist_screened_candidate(
+                        db,
+                        candidate_id=payload["candidate_id"],
+                        jd=jd,
+                        filename=payload["filename"],
+                        raw_resume_text=payload["raw_text"],
+                        result=payload["result"],
+                    )
+                    eval_data = json.loads(cand.evaluation_json or "{}")
+                    if auto_push_feishu and _candidate_should_advance(cand):
+                        q_list = json.loads(cand.questions_json or "[]")
+                        card = build_screening_card(cand, jd, eval_data, len(q_list))
+                        push_interactive_card(
+                            db,
+                            event_type="screening_card",
+                            title=f"自动初筛推送 · {cand.name}（{cand.overall_score:.1f} / 10）",
+                            candidate_id=cand.id,
+                            payload=card,
+                        )
+                        sync_candidate_to_bitable(db, cand, jd, reason="流式初筛入库")
+                    else:
+                        schedule_live_bitable_upsert([cand.id], reason="新简历初筛入库")
+                    serialized = _serialize_candidate(cand)
+                    results.append(serialized)
+                    yield _sse(
+                        {
+                            "type": "candidate_done",
+                            "index": payload["index"],
+                            "total": total_files,
+                            "filename": payload["filename"],
+                            "candidate": serialized,
+                        }
+                    )
+
+        results.sort(key=lambda x: x["overall_score"], reverse=True)
+        yield _sse(
+            {
+                "type": "complete",
+                "jd_id": jd.id,
+                "processed_count": len(results),
+                "error_count": len(errors),
+                "candidates": results,
+                "errors": errors,
+            }
+        )
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 @app.get("/api/candidates", dependencies=[Depends(require_api_auth)])
@@ -572,6 +1014,28 @@ def get_candidate_detail(candidate_id: str, db: Session = Depends(get_db)):
     }
 
 
+@app.patch("/api/candidates/batch-status", dependencies=[Depends(require_api_auth)])
+def batch_update_candidate_status(
+    req: CandidateBatchStatusUpdate,
+    db: Session = Depends(get_db),
+):
+    """Batch-update pipeline status for multiple candidates in one HR click."""
+    rows = db.query(Candidate).filter(Candidate.id.in_(req.candidate_ids)).all()
+    if not rows:
+        raise HTTPException(status_code=404, detail="未找到可更新的候选人")
+    for cand in rows:
+        cand.pipeline_status = req.pipeline_status
+    db.commit()
+    status_label = PIPELINE_STATUS_LABELS.get(req.pipeline_status, req.pipeline_status)
+    schedule_live_bitable_upsert([c.id for c in rows], reason=f"批量状态->{status_label}")
+    return {
+        "ok": True,
+        "updated_count": len(rows),
+        "pipeline_status": req.pipeline_status,
+        "pipeline_status_label": status_label,
+    }
+
+
 @app.patch("/api/candidates/{candidate_id}/status", dependencies=[Depends(require_api_auth)])
 def update_candidate_status(
     candidate_id: str,
@@ -584,6 +1048,8 @@ def update_candidate_status(
     cand.pipeline_status = req.pipeline_status
     db.commit()
     db.refresh(cand)
+    status_label = PIPELINE_STATUS_LABELS.get(req.pipeline_status, req.pipeline_status)
+    schedule_live_bitable_upsert([cand.id], reason=f"流程推进->{status_label}")
     return {"candidate": _serialize_candidate(cand)}
 
 
@@ -592,9 +1058,176 @@ def delete_candidate(candidate_id: str, db: Session = Depends(get_db)):
     cand = db.query(Candidate).filter(Candidate.id == candidate_id).first()
     if not cand:
         raise HTTPException(status_code=404, detail="未找到该候选人")
+    rec_id = cand.feishu_record_id
+    cand_name = cand.name
+    _cleanup_candidate_related(db, cand.id)
     db.delete(cand)
     db.commit()
+    if rec_id:
+        schedule_live_bitable_delete([rec_id], reason=f"删除候选人:{cand_name}")
     return {"ok": True, "deleted_id": candidate_id}
+
+
+@app.get("/api/candidates/{candidate_id}/resume-file", dependencies=[Depends(require_api_auth)])
+def get_candidate_resume_file(candidate_id: str, db: Session = Depends(get_db)):
+    """Serve the original uploaded PDF (inline preview) or DOCX/TXT file for HR verification."""
+    cand = db.query(Candidate).filter(Candidate.id == candidate_id).first()
+    if not cand:
+        raise HTTPException(status_code=404, detail="未找到该候选人")
+    file_path = _resolve_resume_file(cand)
+    if file_path is None or not file_path.exists():
+        raise HTTPException(status_code=404, detail="该候选人暂无可下载的原始简历文件，请查看「简历原文」文本视图")
+    media_type, _ = mimetypes.guess_type(str(file_path))
+    ext = file_path.suffix.lower()
+    if ext == ".pdf":
+        media_type = "application/pdf"
+        disposition = "inline"
+    elif ext == ".docx":
+        media_type = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        disposition = "attachment"
+    else:
+        media_type = media_type or "text/plain; charset=utf-8"
+        disposition = "inline"
+    display_name = cand.source_filename or file_path.name
+    safe_ascii = f"resume_{cand.id}{ext or '.bin'}"
+    utf8_name = quote(display_name)
+    return FileResponse(
+        str(file_path),
+        media_type=media_type,
+        headers={
+            "Content-Disposition": f"{disposition}; filename=\"{safe_ascii}\"; filename*=UTF-8''{utf8_name}",
+        },
+    )
+
+
+@app.post("/api/candidates/{candidate_id}/questions/generate", dependencies=[Depends(require_api_auth)])
+def generate_candidate_questions_on_demand(candidate_id: str, db: Session = Depends(get_db)):
+    """On-demand Generator + Critic self-reflection loop for candidates screened in fast/ROI mode."""
+    cand = db.query(Candidate).filter(Candidate.id == candidate_id).first()
+    if not cand:
+        raise HTTPException(status_code=404, detail="未找到该候选人")
+    jd = db.query(JobDescription).filter(JobDescription.id == cand.jd_id).first()
+    if not jd:
+        raise HTTPException(status_code=404, detail="关联岗位 JD 不存在")
+    calibration_memory, _, _ = build_calibration_memory_xml(db, jd.id)
+    gen_res = generate_questions_for_candidate(
+        parsed_jd=json.loads(jd.parsed_json or "{}"),
+        parsed_resume=json.loads(cand.parsed_json or "{}"),
+        evaluation=json.loads(cand.evaluation_json or "{}"),
+        calibration_memory=calibration_memory,
+    )
+    cand.questions_json = json.dumps(gen_res["questions"], ensure_ascii=False)
+    existing_traces = json.loads(cand.harness_trace_json or "[]")
+    cand.harness_trace_json = json.dumps(existing_traces + gen_res["traces"], ensure_ascii=False)
+    db.commit()
+    db.refresh(cand)
+    return {
+        "ok": True,
+        "candidate": _serialize_candidate(cand),
+        "question_count": len(gen_res["questions"]),
+    }
+
+
+@app.get("/api/candidates/{candidate_id}/decision-packet", dependencies=[Depends(require_api_auth)])
+def export_hiring_decision_packet(candidate_id: str, db: Session = Depends(get_db)):
+    """Export a one-page comprehensive Hiring Decision Packet combining screening, HR calibration & AI interview."""
+    cand = db.query(Candidate).filter(Candidate.id == candidate_id).first()
+    if not cand:
+        raise HTTPException(status_code=404, detail="未找到该候选人")
+    jd = db.query(JobDescription).filter(JobDescription.id == cand.jd_id).first()
+    eval_data = json.loads(cand.evaluation_json or "{}")
+    parsed = json.loads(cand.parsed_json or "{}")
+    questions = json.loads(cand.questions_json or "[]")
+    latest_session = (
+        db.query(InterviewSession)
+        .filter(InterviewSession.candidate_id == cand.id, InterviewSession.status == "completed")
+        .order_by(InterviewSession.completed_at.desc())
+        .first()
+    )
+
+    lines = [
+        f"# 候选人综合录用评审单 · {cand.name}",
+        "",
+        f"> **应聘岗位**：{jd.title if jd else cand.jd_id}（{jd.department if jd else ''}）  ",
+        f"> **当前流程状态**：{PIPELINE_STATUS_LABELS.get(cand.pipeline_status, cand.pipeline_status)} | **来源文件**：{cand.source_filename or '-'}  ",
+        f"> **基础信息**：{cand.education_level or '学历待核实'} · {cand.years_experience:g} 年经验 · {cand.location or '城市待核实'} · 邮箱：{cand.email or '-'} · 电话：{cand.phone or '-'}",
+        "",
+        "## 一、AI 简历初筛与原文证据链（0–10 分制）",
+        f"- **综合匹配分**：**{cand.overall_score:.1f} / 10**（推荐结论：{cand.recommendation} · 原文引文核验率：{int(round(cand.grounding_rate * 100))}%）",
+        f"- **命中核心技能**：{', '.join(eval_data.get('matched_skills') or []) or '无'}",
+        f"- **缺失技能项**：{', '.join(eval_data.get('missing_skills') or []) or '无明显硬性缺口'}",
+        f"- **综合评语**：{eval_data.get('detailed_rationale', '')}",
+        "",
+        "| 评估维度 | 权重 | 得分 (0–10) | 证据核验 | 原文摘录 |",
+        "| :--- | :---: | :---: | :---: | :--- |",
+    ]
+    for dim in eval_data.get("dimensions", []):
+        v_map = {"verified": "原文精确核验", "partial": "语义部分匹配", "unverified": "待人工复核"}
+        quote_clean = str(dim.get("evidence_quote", "")).replace("|", "｜").replace("\n", " ")
+        lines.append(
+            f"| {dim.get('dimension')} | {int(round(float(dim.get('weight', 0)) * 100))}% | **{float(dim.get('score', 0)):.1f}** | {v_map.get(dim.get('verification_status', ''), '待核验')} | {quote_clean} |"
+        )
+
+    red_flags = eval_data.get("red_flags", [])
+    if red_flags:
+        lines.extend(["", "### 重点风险排查项（RedFlags）"])
+        for rf in red_flags:
+            lines.append(f"- **[{str(rf.get('severity', 'medium')).upper()}] {rf.get('category')}**：{rf.get('description')}")
+
+    if cand.hr_calibrated_score is not None or cand.hr_note:
+        lines.extend(
+            [
+                "",
+                "## 二、HR 人工校准与团队复核意见",
+                f"- **HR 校准分**：{f'{cand.hr_calibrated_score:.1f} / 10' if cand.hr_calibrated_score is not None else '未单独打分'} | **复核结论**：{cand.hr_decision or '-'}",
+                f"- **偏好/复核说明**：{cand.hr_note or '无'}",
+            ]
+        )
+
+    lines.extend(["", "## 三、AI 模拟面试评估结论"])
+    if latest_session and latest_session.report_json and latest_session.report_json != "{}":
+        rep = json.loads(latest_session.report_json)
+        cov = rep.get("coverage_status", "complete")
+        score_str = f"{latest_session.overall_score:.1f} / 10" if cov == "complete" else "证据不足（暂不评分）"
+        lines.extend(
+            [
+                f"- **面试官人设**：{latest_session.persona_name} | **完成轮次**：{latest_session.current_turn} 轮",
+                f"- **面试结论**：**{score_str}** · {rep.get('hiring_recommendation', '')}",
+                f"- **核心总结**：{rep.get('executive_summary', '')}",
+            ]
+        )
+        if rep.get("highlights"):
+            lines.append("- **面试亮点（轮次引用）**：" + "；".join(rep["highlights"]))
+        if rep.get("potential_risks"):
+            lines.append("- **待核实风险**：" + "；".join(rep["potential_risks"]))
+        if rep.get("next_round_suggestions"):
+            lines.append("- **下一轮定向考察建议**：")
+            for idx, sug in enumerate(rep["next_round_suggestions"], start=1):
+                lines.append(f"  {idx}. {sug}")
+    else:
+        lines.append("- 尚未完成 AI 模拟面试，建议结合下方高优先定制面试题开展一轮技术/业务访谈。")
+
+    if parsed.get("projects"):
+        lines.extend(["", "## 四、核心项目经历摘要"])
+        for p in parsed["projects"][:4]:
+            impact = f"（量化成果：{p.get('quantified_impact')}）" if p.get("quantified_impact") else ""
+            lines.append(f"- **{p.get('name')}** [{p.get('role', '')}]：{p.get('description', '')}{impact}")
+
+    if questions:
+        lines.extend(["", f"## 五、精选定向面试追问（共 {len(questions)} 题，摘录前 6 题）"])
+        for q in questions[:6]:
+            lines.append(f"- **Q{q.get('id')} [{q.get('category')}·{q.get('difficulty')}]**：{q.get('question')}")
+            lines.append(f"  - *考察点*：{q.get('competency_focus')} | *评分标准*：{q.get('scoring_rubric')}")
+
+    safe_ascii = f"decision_packet_{cand.id}.md"
+    utf8_name = quote(f"{cand.name}_综合录用评审单.md")
+    return PlainTextResponse(
+        "\n".join(lines),
+        media_type="text/markdown; charset=utf-8",
+        headers={
+            "Content-Disposition": f"attachment; filename=\"{safe_ascii}\"; filename*=UTF-8''{utf8_name}",
+        },
+    )
 
 
 @app.get("/api/candidates/{candidate_id}/questions/export", dependencies=[Depends(require_api_auth)])
@@ -622,7 +1255,166 @@ def export_questions_markdown(candidate_id: str, db: Session = Depends(get_db)):
                 "",
             ]
         )
-    return PlainTextResponse("\n".join(lines), media_type="text/markdown; charset=utf-8")
+    safe_ascii = f"interview_questions_{cand.id}.md"
+    utf8_name = quote(f"{cand.name}_定制面试题库.md")
+    return PlainTextResponse(
+        "\n".join(lines),
+        media_type="text/markdown; charset=utf-8",
+        headers={
+            "Content-Disposition": f"attachment; filename=\"{safe_ascii}\"; filename*=UTF-8''{utf8_name}",
+        },
+    )
+
+
+# ============================================================
+# 3.5 Human-in-the-Loop Calibration Flywheel Endpoints
+# ============================================================
+
+@app.get("/api/flywheel/insights", dependencies=[Depends(require_api_auth)])
+def get_flywheel_insights(jd_id: str | None = None, db: Session = Depends(get_db)):
+    """Return live Calibration Flywheel metrics, AI-HR agreement rate, curated questions & weight suggestions."""
+    return compute_flywheel_insights(db, jd_id=jd_id or None)
+
+
+@app.post("/api/candidates/{candidate_id}/feedback", dependencies=[Depends(require_api_auth)])
+def submit_candidate_calibration(
+    candidate_id: str,
+    req: CandidateCalibrationRequest,
+    db: Session = Depends(get_db),
+):
+    """Record HR score/decision calibration into the self-improving Flywheel."""
+    cand = db.query(Candidate).filter(Candidate.id == candidate_id).first()
+    if not cand:
+        raise HTTPException(status_code=404, detail="未找到该候选人")
+    fb = record_candidate_calibration(
+        db,
+        candidate=cand,
+        hr_score=req.hr_score,
+        hr_decision=req.hr_decision,
+        note=req.note,
+        sync_pipeline_status=req.sync_pipeline_status,
+    )
+    schedule_live_bitable_upsert([cand.id], reason="HR校准反馈")
+    insights = compute_flywheel_insights(db, jd_id=cand.jd_id)
+    return {
+        "ok": True,
+        "feedback_id": fb.id,
+        "candidate": _serialize_candidate(cand),
+        "flywheel": insights,
+    }
+
+
+@app.post("/api/candidates/{candidate_id}/questions/{question_id}/feedback", dependencies=[Depends(require_api_auth)])
+def submit_question_feedback(
+    candidate_id: str,
+    question_id: int,
+    req: QuestionFeedbackRequest,
+    db: Session = Depends(get_db),
+):
+    """Record HR upvote/downvote on a tailored interview question to guide future question generation."""
+    cand = db.query(Candidate).filter(Candidate.id == candidate_id).first()
+    if not cand:
+        raise HTTPException(status_code=404, detail="未找到该候选人")
+    try:
+        fb, questions = record_question_feedback(
+            db,
+            candidate=cand,
+            question_id=question_id,
+            rating=req.rating,
+            note=req.note,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    insights = compute_flywheel_insights(db, jd_id=cand.jd_id)
+    return {
+        "ok": True,
+        "feedback_id": fb.id,
+        "questions": questions,
+        "flywheel": insights,
+    }
+
+
+@app.put("/api/jds/{jd_id}/weights", dependencies=[Depends(require_api_auth)])
+def update_jd_custom_weights(
+    jd_id: str,
+    req: JDWeightsUpdateRequest,
+    db: Session = Depends(get_db),
+):
+    """Apply HR-confirmed 5-dimension weights to a JD and deterministically recalculate existing scores."""
+    jd = db.query(JobDescription).filter(JobDescription.id == jd_id).first()
+    if not jd:
+        raise HTTPException(status_code=404, detail="岗位 JD 不存在")
+    normalized = normalize_weights(req.weights)
+    jd.custom_weights_json = json.dumps(normalized, ensure_ascii=False)
+    db.commit()
+    db.refresh(jd)
+    recalculated_count = (
+        _recalculate_jd_candidates_with_weights(db, jd, normalized) if req.recalculate_existing else 0
+    )
+    cnt = db.query(Candidate).filter(Candidate.jd_id == jd.id).count()
+    return {
+        "ok": True,
+        "jd": _serialize_jd(jd, candidate_count=cnt),
+        "flywheel": compute_flywheel_insights(db, jd_id=jd.id),
+        "recalculated_count": recalculated_count,
+    }
+
+
+@app.delete("/api/jds/{jd_id}/weights", dependencies=[Depends(require_api_auth)])
+def reset_jd_custom_weights(jd_id: str, db: Session = Depends(get_db)):
+    """Reset a JD back to the default 5-dimension weighting scheme and immediately re-score candidates."""
+    jd = db.query(JobDescription).filter(JobDescription.id == jd_id).first()
+    if not jd:
+        raise HTTPException(status_code=404, detail="岗位 JD 不存在")
+    jd.custom_weights_json = "{}"
+    db.commit()
+    db.refresh(jd)
+    default_weights, _ = get_jd_active_weights(jd)
+    recalculated_count = _recalculate_jd_candidates_with_weights(db, jd, default_weights)
+    cnt = db.query(Candidate).filter(Candidate.jd_id == jd.id).count()
+    return {
+        "ok": True,
+        "jd": _serialize_jd(jd, candidate_count=cnt),
+        "flywheel": compute_flywheel_insights(db, jd_id=jd.id),
+        "recalculated_count": recalculated_count,
+    }
+
+
+@app.post("/api/candidates/{candidate_id}/rescreen", dependencies=[Depends(require_api_auth)])
+def rescreen_candidate_with_flywheel(candidate_id: str, db: Session = Depends(get_db)):
+    """Re-run Scenario-1 pipeline on an existing candidate using the latest Flywheel calibration memory & weights."""
+    cand = db.query(Candidate).filter(Candidate.id == candidate_id).first()
+    if not cand:
+        raise HTTPException(status_code=404, detail="未找到该候选人")
+    jd = db.query(JobDescription).filter(JobDescription.id == cand.jd_id).first()
+    if not jd:
+        raise HTTPException(status_code=404, detail="关联岗位 JD 不存在")
+
+    parsed_jd = json.loads(jd.parsed_json or "{}")
+    calibration_memory, custom_weights, flywheel_meta = build_calibration_memory_xml(db, jd.id)
+    result = run_screening_pipeline(
+        candidate_id=cand.id,
+        jd_id=jd.id,
+        filename=cand.source_filename,
+        raw_jd_text=jd.raw_text,
+        parsed_jd=parsed_jd,
+        raw_resume_text=cand.raw_text,
+        calibration_memory=calibration_memory,
+        custom_weights=custom_weights,
+        flywheel_meta=flywheel_meta,
+    )
+    cand.parsed_json = json.dumps(result["parsed_resume"], ensure_ascii=False)
+    cand.evaluation_json = json.dumps(result["evaluation"], ensure_ascii=False)
+    cand.questions_json = json.dumps(result["questions"], ensure_ascii=False)
+    cand.harness_trace_json = json.dumps(result.get("traces", []), ensure_ascii=False)
+    cand.overall_score = float(result["evaluation"].get("overall_score", 0.0))
+    cand.semantic_similarity = float(result["evaluation"].get("semantic_similarity", 0.0))
+    cand.grounding_rate = float(result["evaluation"].get("grounding_rate", 1.0))
+    cand.recommendation = result["evaluation"].get("recommendation", "待评估")
+    db.commit()
+    db.refresh(cand)
+    schedule_live_bitable_upsert([cand.id], reason="飞轮记忆重筛")
+    return {"ok": True, "candidate": _serialize_candidate(cand), "flywheel_meta": flywheel_meta}
 
 
 # ============================================================
@@ -644,8 +1436,32 @@ def start_interview(req: InterviewStartRequest, db: Session = Depends(get_db)):
     persona = INTERVIEWER_PERSONAS[req.persona_id]
     parsed_jd = ParsedJD.model_validate(json.loads(jd.parsed_json or "{}"))
     parsed_resume = ParsedResume.model_validate(json.loads(cand.parsed_json or "{}"))
+    calibration_memory, _, flywheel_meta = build_calibration_memory_xml(db, jd.id)
 
-    opening, trace = generate_opening_turn(jd=parsed_jd, resume=parsed_resume, persona_id=req.persona_id)
+    opening, trace = generate_opening_turn(
+        jd=parsed_jd,
+        resume=parsed_resume,
+        persona_id=req.persona_id,
+        calibration_memory=calibration_memory,
+    )
+
+    init_traces = [trace.model_dump()]
+    if flywheel_meta.get("active"):
+        init_traces.insert(
+            0,
+            HarnessStepTrace(
+                node="flywheel_interview_memory",
+                status="success",
+                latency_ms=2,
+                retries=0,
+                detail=(
+                    f"已向模拟面试官注入本岗位团队用人偏好记忆"
+                    f"（{flywheel_meta.get('calibration_count', 0)} 条校准偏好 · "
+                    f"{flywheel_meta.get('question_feedback_count', 0)} 条好题风格）"
+                ),
+                timestamp=_iso_utc(datetime.now(timezone.utc)),
+            ).model_dump(),
+        )
 
     transcript = [
         {
@@ -664,6 +1480,8 @@ def start_interview(req: InterviewStartRequest, db: Session = Depends(get_db)):
         "consecutive_probes": 0,
         "topic_index": 0,
         "turn_analyses": [],
+        "flywheel_active": bool(flywheel_meta.get("active")),
+        "flywheel_signals": int(flywheel_meta.get("signal_count", 0)),
     }
 
     session = InterviewSession(
@@ -677,14 +1495,15 @@ def start_interview(req: InterviewStartRequest, db: Session = Depends(get_db)):
         max_turns=req.max_turns,
         transcript_json=json.dumps(transcript, ensure_ascii=False),
         state_json=json.dumps(state, ensure_ascii=False),
-        harness_trace_json=json.dumps([trace.model_dump()], ensure_ascii=False),
+        harness_trace_json=json.dumps(init_traces, ensure_ascii=False),
     )
     if cand.pipeline_status in ("screened", "advance_interview"):
         cand.pipeline_status = "interviewing"
     db.add(session)
     db.commit()
     db.refresh(session)
-    return {"session": _serialize_session(session)}
+    schedule_live_bitable_upsert([cand.id], reason="进入AI模拟面试")
+    return {"session": _serialize_session(session, jd_title=jd.title)}
 
 
 @app.post("/api/interview/sessions/quick-upload", dependencies=[Depends(require_api_auth)])
@@ -715,7 +1534,8 @@ async def quick_upload_and_start_interview(
         raise HTTPException(status_code=400, detail="请上传 JD 文件或粘贴 JD 文本")
 
     try:
-        resume_doc = extract_document(resume_file.filename or "resume.pdf", await resume_file.read())
+        resume_bytes = await resume_file.read()
+        resume_doc = extract_document(resume_file.filename or "resume.pdf", resume_bytes)
     except DocumentParseError as exc:
         raise HTTPException(status_code=400, detail=f"简历解析失败: {exc}") from exc
 
@@ -731,7 +1551,13 @@ async def quick_upload_and_start_interview(
     db.commit()
     db.refresh(jd)
 
-    cand = _screen_single_resume(db, jd=jd, filename=resume_doc.filename, raw_resume_text=resume_doc.text)
+    cand = _screen_single_resume(
+        db,
+        jd=jd,
+        filename=resume_doc.filename,
+        raw_resume_text=resume_doc.text,
+        raw_bytes=resume_bytes,
+    )
     req = InterviewStartRequest(jd_id=jd.id, candidate_id=cand.id, persona_id=persona_id, max_turns=max_turns)  # type: ignore[arg-type]
     return start_interview(req, db)
 
@@ -739,7 +1565,8 @@ async def quick_upload_and_start_interview(
 @app.get("/api/interview/sessions", dependencies=[Depends(require_api_auth)])
 def list_interview_sessions(db: Session = Depends(get_db)):
     rows = db.query(InterviewSession).order_by(InterviewSession.created_at.desc()).all()
-    return {"items": [_serialize_session(s) for s in rows]}
+    jd_map = {j.id: j.title for j in db.query(JobDescription).all()}
+    return {"items": [_serialize_session(s, jd_title=jd_map.get(s.jd_id, "")) for s in rows]}
 
 
 @app.get("/api/interview/sessions/{session_id}", dependencies=[Depends(require_api_auth)])
@@ -747,7 +1574,8 @@ def get_interview_session(session_id: str, db: Session = Depends(get_db)):
     session = db.query(InterviewSession).filter(InterviewSession.id == session_id).first()
     if not session:
         raise HTTPException(status_code=404, detail="面试会话不存在")
-    return {"session": _serialize_session(session)}
+    jd = db.query(JobDescription).filter(JobDescription.id == session.jd_id).first()
+    return {"session": _serialize_session(session, jd_title=jd.title if jd else "")}
 
 
 @app.post("/api/interview/sessions/{session_id}/message", dependencies=[Depends(require_api_auth)])
@@ -771,6 +1599,7 @@ def send_interview_message(
     state: dict[str, Any] = json.loads(session.state_json or "{}")
     traces: list[dict[str, Any]] = json.loads(session.harness_trace_json or "[]")
     eval_data = json.loads(cand.evaluation_json or "{}")
+    calibration_memory, _, flywheel_meta = build_calibration_memory_xml(db, jd.id)
 
     next_turn = session.current_turn + 1
     transcript.append(
@@ -793,6 +1622,8 @@ def send_interview_message(
         max_turns=session.max_turns,
         consecutive_probes=int(state.get("consecutive_probes", 0)),
         topic_index=int(state.get("topic_index", 0)),
+        calibration_memory=calibration_memory,
+        flywheel_meta=flywheel_meta,
     )
 
     analysis = turn_result["analysis"]
@@ -818,6 +1649,8 @@ def send_interview_message(
     state["consecutive_probes"] = turn_result.get("consecutive_probes", 0)
     state["topic_index"] = turn_result.get("topic_index", 0)
     state["turn_analyses"] = turn_analyses
+    state["flywheel_active"] = bool(flywheel_meta.get("active"))
+    state["flywheel_signals"] = int(flywheel_meta.get("signal_count", 0))
 
     session.current_turn = next_turn
     session.transcript_json = json.dumps(transcript, ensure_ascii=False)
@@ -843,7 +1676,9 @@ def send_interview_message(
 
     db.commit()
     db.refresh(session)
-    return {"session": _serialize_session(session), "latest_analysis": analysis}
+    if reply["strategy_used"] == "wrap_up":
+        schedule_live_bitable_upsert([cand.id], reason="AI模拟面试出分")
+    return {"session": _serialize_session(session, jd_title=jd.title), "latest_analysis": analysis}
 
 
 @app.post("/api/interview/sessions/{session_id}/end", dependencies=[Depends(require_api_auth)])
@@ -852,10 +1687,10 @@ def end_interview_and_generate_report(session_id: str, db: Session = Depends(get
     session = db.query(InterviewSession).filter(InterviewSession.id == session_id).first()
     if not session:
         raise HTTPException(status_code=404, detail="面试会话不存在")
-    if session.status == "completed" and session.report_json and session.report_json != "{}":
-        return {"session": _serialize_session(session)}
-
     jd = db.query(JobDescription).filter(JobDescription.id == session.jd_id).first()
+    if session.status == "completed" and session.report_json and session.report_json != "{}":
+        return {"session": _serialize_session(session, jd_title=jd.title if jd else "")}
+
     cand = db.query(Candidate).filter(Candidate.id == session.candidate_id).first()
     if not jd or not cand:
         raise HTTPException(status_code=404, detail="关联岗位或候选人记录缺失")
@@ -863,6 +1698,11 @@ def end_interview_and_generate_report(session_id: str, db: Session = Depends(get
     transcript = json.loads(session.transcript_json or "[]")
     state = json.loads(session.state_json or "{}")
     traces = json.loads(session.harness_trace_json or "[]")
+    candidate_turn_count = sum(
+        1 for item in transcript if item.get("role") == "candidate" and str(item.get("content", "")).strip()
+    )
+    if candidate_turn_count == 0:
+        raise HTTPException(status_code=400, detail="请至少完成 1 轮候选人回答后再结束面试")
 
     report, rep_trace = generate_final_interview_report(
         jd=ParsedJD.model_validate(json.loads(jd.parsed_json or "{}")),
@@ -881,7 +1721,33 @@ def end_interview_and_generate_report(session_id: str, db: Session = Depends(get
     session.harness_trace_json = json.dumps(traces, ensure_ascii=False)
     db.commit()
     db.refresh(session)
-    return {"session": _serialize_session(session)}
+    schedule_live_bitable_upsert([cand.id], reason="AI模拟面试报告生成")
+    return {"session": _serialize_session(session, jd_title=jd.title)}
+
+
+@app.post("/api/interview/sessions/{session_id}/resume", dependencies=[Depends(require_api_auth)])
+def resume_incomplete_interview(session_id: str, db: Session = Depends(get_db)):
+    """Re-open an early-ended interview whose evidence coverage is incomplete so HR can collect more turns."""
+    session = db.query(InterviewSession).filter(InterviewSession.id == session_id).first()
+    if not session:
+        raise HTTPException(status_code=404, detail="面试会话不存在")
+    jd = db.query(JobDescription).filter(JobDescription.id == session.jd_id).first()
+    if session.status == "active":
+        return {"ok": True, "session": _serialize_session(session, jd_title=jd.title if jd else "")}
+
+    report = json.loads(session.report_json or "{}") if session.report_json else {}
+    if report.get("coverage_status") == "complete":
+        raise HTTPException(status_code=400, detail="该场面试已形成完整评估报告，无需重复续面，可开启新一场模拟面试")
+
+    session.status = "active"
+    session.completed_at = None
+    session.report_json = "{}"
+    if session.max_turns <= session.current_turn:
+        session.max_turns = min(12, session.current_turn + 3)
+    db.commit()
+    db.refresh(session)
+    schedule_live_bitable_upsert([session.candidate_id], reason="模拟面试续面中")
+    return {"ok": True, "session": _serialize_session(session, jd_title=jd.title if jd else "")}
 
 
 @app.post("/api/tts/synthesize", dependencies=[Depends(require_api_auth)])
@@ -902,6 +1768,7 @@ def feishu_status(db: Session = Depends(get_db)):
     logs = db.query(FeishuEventLog).order_by(FeishuEventLog.created_at.desc()).limit(30).all()
     candidates = db.query(Candidate).order_by(Candidate.overall_score.desc()).all()
     jds_map = {j.id: j.title for j in db.query(JobDescription).all()}
+    active_jd = resolve_feishu_active_jd(db)
 
     bitable_rows = []
     for c in candidates:
@@ -910,7 +1777,10 @@ def feishu_status(db: Session = Depends(get_db)):
             {
                 "candidate_id": c.id,
                 "record_id": c.feishu_record_id or "待同步",
+                "feishu_doc_url": c.feishu_doc_url or "",
+                "feishu_doc_token": c.feishu_doc_token or "",
                 "name": c.name,
+                "source_filename": c.source_filename,
                 "job_title": jds_map.get(c.jd_id, ""),
                 "overall_score": c.overall_score,
                 "score_scale": "0-10",
@@ -923,15 +1793,134 @@ def feishu_status(db: Session = Depends(get_db)):
             }
         )
 
+    bitable_url = (
+        f"https://feishu.cn/base/{settings.feishu_bitable_app_token.strip()}?table={settings.feishu_bitable_table_id.strip()}"
+        if settings.is_feishu_bitable_configured
+        else ""
+    )
+
     return {
+        "app_configured": settings.is_feishu_app_configured,
+        "app_bot_live": settings.is_feishu_app_bot_ready,
+        "default_chat_id": settings.feishu_default_chat_id.strip(),
+        "ws_status": feishu_ws_manager.get_status(),
+        "active_jd_id": active_jd.id if active_jd else "",
+        "active_jd_title": active_jd.title if active_jd else "",
+        "auto_doc_on_advance": settings.feishu_auto_doc_on_advance,
+        "auto_sync_bitable": settings.feishu_auto_sync_bitable,
+        "bitable_url": bitable_url,
         "webhook_live": settings.is_feishu_webhook_configured,
         "bitable_live": settings.is_feishu_bitable_configured,
         "verification_configured": settings.is_feishu_verification_configured,
         "allow_live_cli_writes": settings.enable_live_feishu_cli_writes,
-        "mode": "live" if (settings.is_feishu_webhook_configured or settings.is_feishu_bitable_configured) else "interactive_sandbox",
+        "mode": (
+            "live_app_bot"
+            if settings.is_feishu_app_bot_ready
+            else ("live" if (settings.is_feishu_app_configured or settings.is_feishu_webhook_configured or settings.is_feishu_bitable_configured) else "interactive_sandbox")
+        ),
         "bitable_rows": bitable_rows,
         "logs": [_serialize_feishu_log(l) for l in logs],
     }
+
+
+@app.get("/api/feishu/chats", dependencies=[Depends(require_api_auth)])
+def feishu_list_chats():
+    """Fetch real Feishu group chats the Enterprise App Bot has joined."""
+    return list_bot_chats()
+
+
+@app.post("/api/feishu/test-connection", dependencies=[Depends(require_api_auth)])
+def feishu_test_connection():
+    """Verify Feishu Enterprise Custom App credentials, bot activation, and joined groups."""
+    res = test_feishu_app_connection()
+    res["ws_status"] = feishu_ws_manager.get_status()
+    return res
+
+
+@app.post("/api/feishu/ws/restart", dependencies=[Depends(require_api_auth)])
+def feishu_ws_restart():
+    """Start or restart the official `lark-oapi` WebSocket Long Connection background worker."""
+    return {"ok": True, "ws_status": feishu_ws_manager.restart()}
+
+
+@app.post("/api/feishu/bitable/bootstrap", dependencies=[Depends(require_api_auth)])
+def feishu_bitable_bootstrap(req: FeishuBitableBootstrapRequest, db: Session = Depends(get_db)):
+    """One-click create OR initialize/verify all 14 standard columns in Feishu Bitable."""
+    return bootstrap_bitable_table(
+        db,
+        app_token=req.app_token,
+        table_id=req.table_id,
+        name=req.name,
+        folder_token=req.folder_token,
+    )
+
+
+@app.post("/api/feishu/docs/create", dependencies=[Depends(require_api_auth)])
+def feishu_create_doc_openapi(req: FeishuDocCreateRequest, db: Session = Depends(get_db)):
+    """Create a Feishu Cloud Doc interview workbook directly via Open API (`docx/v1`) and persist URL."""
+    cand = db.query(Candidate).filter(Candidate.id == req.candidate_id).first()
+    if not cand:
+        raise HTTPException(status_code=404, detail="候选人不存在")
+    jd = db.query(JobDescription).filter(JobDescription.id == cand.jd_id).first()
+    if not jd:
+        raise HTTPException(status_code=404, detail="关联岗位 JD 不存在")
+    return create_feishu_doc_via_openapi(
+        db,
+        candidate=cand,
+        jd=jd,
+        folder_token=req.folder_token,
+        sync_bitable=req.sync_bitable,
+        notify_chat=req.notify_chat,
+        chat_id=req.chat_id,
+    )
+
+
+@app.put("/api/feishu/active-jd", dependencies=[Depends(require_api_auth)])
+def feishu_set_active_jd(req: FeishuActiveJDRequest, db: Session = Depends(get_db)):
+    """Set & persist the default target JD used when resumes are dropped directly into Feishu groups."""
+    if req.jd_id.strip():
+        jd = db.query(JobDescription).filter(JobDescription.id == req.jd_id.strip()).first()
+        if not jd:
+            raise HTTPException(status_code=404, detail="指定的岗位 JD 不存在")
+        settings.feishu_active_jd_id = jd.id
+        try:
+            persist_env_values({"FEISHU_ACTIVE_JD_ID": jd.id})
+        except Exception:
+            pass
+        return {"ok": True, "active_jd_id": jd.id, "active_jd_title": jd.title}
+    settings.feishu_active_jd_id = ""
+    try:
+        persist_env_values({"FEISHU_ACTIVE_JD_ID": ""})
+    except Exception:
+        pass
+    jd = resolve_feishu_active_jd(db)
+    return {"ok": True, "active_jd_id": jd.id if jd else "", "active_jd_title": jd.title if jd else ""}
+
+
+@app.post("/api/feishu/sandbox/receive-resume", dependencies=[Depends(require_api_auth)])
+def feishu_sandbox_receive_resume(req: FeishuSandboxResumeDropRequest, db: Session = Depends(get_db)):
+    """Simulate dropping a PDF/DOCX resume directly into a Feishu recruiting group -> LangGraph -> Card 2.0 -> Bitable."""
+    ensure_sample_files_generated()
+    chosen_name = req.sample_filename.strip()
+    if not chosen_name:
+        chosen_name = SAMPLE_RESUMES[-1]["filename"]
+    file_path = (SAMPLE_RESUME_DIR / Path(chosen_name).name).resolve()
+    try:
+        file_path.relative_to(SAMPLE_RESUME_DIR.resolve())
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="非法的样本文件名") from exc
+    if not file_path.is_file():
+        raise HTTPException(status_code=404, detail=f"未找到示例简历文件：{chosen_name}")
+
+    return process_incoming_feishu_resume_file(
+        db,
+        filename=file_path.name,
+        raw_bytes=file_path.read_bytes(),
+        jd_id=req.jd_id,
+        chat_id=settings.feishu_default_chat_id.strip(),
+        operator=req.operator,
+        mode="live" if settings.is_feishu_app_bot_ready else "simulated",
+    )
 
 
 @app.post("/api/feishu/push-screening", dependencies=[Depends(require_api_auth)])
@@ -953,6 +1942,7 @@ def feishu_push_screening(req: FeishuPushRequest, db: Session = Depends(get_db))
         title=f"简历初筛审批卡片 · {cand.name}（{cand.overall_score:.1f} / 10）",
         candidate_id=cand.id,
         payload=card_payload,
+        chat_id=req.chat_id,
     )
     bitable_log = sync_candidate_to_bitable(db, cand, jd) if req.sync_bitable else None
 
@@ -981,16 +1971,29 @@ def feishu_push_interview(req: FeishuPushRequest, db: Session = Depends(get_db))
         raise HTTPException(status_code=400, detail="面试尚未生成评估报告")
 
     card_payload = build_interview_report_card(session, cand, jd, report)
+    report_is_complete = report.get("coverage_status") == "complete"
+    report_title = (
+        f"AI 面试评估报告卡片 · {cand.name}（{session.overall_score:.1f} / 10）"
+        if report_is_complete
+        else f"AI 面试初步记录卡片 · {cand.name}（待补充证据）"
+    )
     card_log = push_interactive_card(
         db,
         event_type="interview_card",
-        title=f"AI 面试评估报告卡片 · {cand.name}（{session.overall_score:.1f} / 10）",
+        title=report_title,
         candidate_id=cand.id,
         session_id=session.id,
         payload=card_payload,
+        chat_id=req.chat_id,
     )
     bitable_log = (
-        sync_candidate_to_bitable(db, cand, jd, interview_score=session.overall_score)
+        sync_candidate_to_bitable(
+            db,
+            cand,
+            jd,
+            interview_score=session.overall_score if report_is_complete else None,
+            interview_coverage_status=report.get("coverage_status", "insufficient"),
+        )
         if req.sync_bitable
         else None
     )
@@ -1025,6 +2028,12 @@ def feishu_sync_bitable(req: FeishuPushRequest, db: Session = Depends(get_db)):
     return {"ok": True, "log": _serialize_feishu_log(log)}
 
 
+@app.post("/api/feishu/sync-bitable-all", dependencies=[Depends(require_api_auth)])
+def feishu_sync_bitable_all(db: Session = Depends(get_db)):
+    """Batch-sync all candidates into Feishu Bitable in 1-2 requests via batch_create/batch_update."""
+    return sync_all_candidates_to_bitable(db)
+
+
 @app.post("/api/feishu/sandbox/card-action", dependencies=[Depends(require_api_auth)])
 def feishu_sandbox_card_action(req: FeishuSandboxActionRequest, db: Session = Depends(get_db)):
     """Authenticated UI sandbox endpoint for simulating interactive approval card button clicks."""
@@ -1032,7 +2041,7 @@ def feishu_sandbox_card_action(req: FeishuSandboxActionRequest, db: Session = De
         db,
         {
             "operator": req.operator,
-            "action": {"value": {"action": req.action, "candidate_id": req.candidate_id}},
+            "action": {"value": {"action": req.action, "candidate_id": req.candidate_id, "session_id": req.session_id, "decision_stage": req.decision_stage}},
         },
     )
 
@@ -1047,26 +2056,24 @@ async def feishu_card_webhook(request: Request, db: Session = Depends(get_db)):
 
 @app.post("/api/feishu/webhook/event")
 async def feishu_event_webhook(request: Request, db: Session = Depends(get_db)):
-    """Official Feishu Bot Event Subscription endpoint with Verification Token enforcement."""
+    """Official Feishu Bot Event Subscription endpoint with Verification Token enforcement,
+    real IM reply dispatch, file-drop resume screening, and `event_id` deduplication."""
     body = await request.json()
     verify_feishu_callback_origin(body, request)
     if "challenge" in body:
         return {"challenge": body["challenge"]}
-    msg_content = body.get("event", {}).get("message", {}).get("content", "")
-    text = ""
-    if msg_content:
-        try:
-            text = json.loads(msg_content).get("text", "")
-        except Exception:
-            text = str(msg_content)
-    else:
-        text = body.get("text", "")
+    if body.get("event", {}).get("message"):
+        return dispatch_feishu_im_message_payload(
+            body,
+            mode="live" if settings.is_feishu_app_configured else "simulated",
+        )
+    text = body.get("text", "")
     return handle_chatops_command(db, text or "/帮助", operator="飞书群成员")
 
 
 @app.post("/api/feishu/chatops/simulate", dependencies=[Depends(require_api_auth)])
 def feishu_chatops_simulate(req: FeishuChatOpsRequest, db: Session = Depends(get_db)):
-    return handle_chatops_command(db, req.text, operator=req.operator)
+    return handle_chatops_command(db, req.text, operator=req.operator, chat_id=req.chat_id)
 
 
 @app.get("/api/feishu/logs", dependencies=[Depends(require_api_auth)])
@@ -1167,6 +2174,7 @@ def feishu_cli_send_im(req: LarkCLIIMRequest, db: Session = Depends(get_db)):
         jd=jd,
         chat_id=req.chat_id,
         doc_url=req.doc_url,
+        doc_draft_ready=req.doc_draft_ready,
         dry_run=req.dry_run,
         idempotency_key=req.idempotency_key,
     )
@@ -1196,6 +2204,13 @@ def get_settings_view(db: Session = Depends(get_db)):
         "llm_temperature": settings.llm_temperature,
         "llm_api_key_masked": mask_secret(settings.llm_api_key),
         "llm_api_key_configured": bool(settings.llm_api_key.strip()),
+        "feishu_app_configured": settings.is_feishu_app_configured,
+        "feishu_app_id_masked": mask_secret(settings.feishu_app_id),
+        "feishu_default_chat_id": settings.feishu_default_chat_id.strip(),
+        "feishu_enable_ws": settings.feishu_enable_ws,
+        "feishu_auto_doc_on_advance": settings.feishu_auto_doc_on_advance,
+        "feishu_auto_sync_bitable": settings.feishu_auto_sync_bitable,
+        "feishu_ws_status": feishu_ws_manager.get_status(),
         "feishu_webhook_configured": settings.is_feishu_webhook_configured,
         "feishu_bitable_configured": settings.is_feishu_bitable_configured,
         "feishu_webhook_url_masked": mask_secret(settings.feishu_webhook_url),
@@ -1208,8 +2223,17 @@ def get_settings_view(db: Session = Depends(get_db)):
 
 @app.put("/api/settings", dependencies=[Depends(require_api_auth)])
 def put_settings(patch: RuntimeConfigUpdate, db: Session = Depends(get_db)):
-    update_runtime_settings(patch)
-    return {"ok": True, "settings": get_settings_view(db)}
+    update_runtime_settings(patch, persist=True)
+    # Hot-apply WebSocket Long Connection when Feishu App credentials or toggle change
+    if any(
+        getattr(patch, field) is not None
+        for field in ("feishu_app_id", "feishu_app_secret", "feishu_enable_ws")
+    ):
+        if settings.feishu_enable_ws and settings.is_feishu_app_configured:
+            feishu_ws_manager.restart()
+        else:
+            feishu_ws_manager.stop()
+    return {"ok": True, "persisted_to_env": True, "settings": get_settings_view(db)}
 
 
 @app.post("/api/settings/test-llm", dependencies=[Depends(require_api_auth)])
@@ -1224,7 +2248,7 @@ def get_prompts_catalog():
 
 @app.post("/api/screening/rescreen-samples", dependencies=[Depends(require_api_auth)])
 def rescreen_sample_resumes_for_jd(jd_id: str = Form(...), db: Session = Depends(get_db)):
-    """Run full Scenario-1 LangGraph pipeline for all 6 real reference resumes against any chosen JD."""
+    """Run full Scenario-1 LangGraph pipeline for all reference resumes against any chosen JD."""
     jd = db.query(JobDescription).filter(JobDescription.id == jd_id).first()
     if not jd:
         raise HTTPException(status_code=404, detail="指定的岗位 JD 不存在")
@@ -1244,6 +2268,8 @@ def rescreen_sample_resumes_for_jd(jd_id: str = Form(...), db: Session = Depends
         pending_items.append((fname, doc.text))
 
     saved_cands, _ = _screen_batch_concurrent(db, jd=jd, items=pending_items, max_workers=3)
+    if saved_cands:
+        schedule_live_bitable_upsert([c.id for c in saved_cands], reason="批量样本初筛入库")
     newly_created = [_serialize_candidate(c) for c in saved_cands]
 
     all_cands = (
@@ -1262,7 +2288,7 @@ def rescreen_sample_resumes_for_jd(jd_id: str = Form(...), db: Session = Depends
 
 @app.post("/api/demo/load-samples", dependencies=[Depends(require_api_auth)])
 def load_demo_samples(db: Session = Depends(get_db)):
-    """One-click loader: imports all 4 real enterprise JDs and screens 6 real PDF/DOCX resumes on the primary JD."""
+    """One-click loader: imports all 5 enterprise JDs (incl. Nuclear Fusion R&D) and screens sample resumes on the primary JD."""
     ensure_sample_files_generated()
 
     # Parse missing JDs concurrently for fast live-LLM startup
@@ -1308,8 +2334,8 @@ def load_demo_samples(db: Session = Depends(get_db)):
         c.source_filename for c in db.query(Candidate).filter(Candidate.jd_id == primary_jd.id).all()
     }
 
-    # In Live LLM mode, screen up to 3 representative resumes per click concurrently so browser never times out
-    target_resumes = SAMPLE_RESUMES[:3] if settings.is_llm_configured else SAMPLE_RESUMES
+    # In Live LLM mode, screen 3 representative resumes (Nuclear Fusion specialist + 2 strong AI engineers) concurrently
+    target_resumes = [SAMPLE_RESUMES[-1], SAMPLE_RESUMES[0], SAMPLE_RESUMES[1]] if settings.is_llm_configured else SAMPLE_RESUMES
     pending_items: list[tuple[str, str]] = []
     for item in target_resumes:
         fname = item["filename"]
@@ -1321,9 +2347,10 @@ def load_demo_samples(db: Session = Depends(get_db)):
 
     saved_cands, _ = _screen_batch_concurrent(db, jd=primary_jd, items=pending_items, max_workers=3)
     created_candidates: list[dict[str, Any]] = []
+    bg_demo_sync_ids: list[str] = []
     for cand in sorted(saved_cands, key=lambda x: x.overall_score, reverse=True):
         # Auto-push Feishu card & Bitable sync for top candidate(s) on 0–10 scale
-        if cand.overall_score >= 6.8 and len(created_candidates) < 2:
+        if _candidate_should_advance(cand) and len(created_candidates) < 2:
             eval_data = json.loads(cand.evaluation_json or "{}")
             questions = json.loads(cand.questions_json or "[]")
             card = build_screening_card(cand, primary_jd, eval_data, len(questions))
@@ -1334,9 +2361,14 @@ def load_demo_samples(db: Session = Depends(get_db)):
                 candidate_id=cand.id,
                 payload=card,
             )
-            sync_candidate_to_bitable(db, cand, primary_jd)
+            sync_candidate_to_bitable(db, cand, primary_jd, reason="演示包初筛入库")
+        else:
+            bg_demo_sync_ids.append(cand.id)
 
         created_candidates.append(_serialize_candidate(cand))
+
+    if bg_demo_sync_ids:
+        schedule_live_bitable_upsert(bg_demo_sync_ids, reason="演示包初筛入库")
 
     all_cands = (
         db.query(Candidate)

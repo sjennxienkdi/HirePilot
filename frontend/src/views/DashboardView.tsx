@@ -13,6 +13,7 @@ import {
   Loader2,
   SlidersHorizontal,
   RotateCcw,
+  RefreshCw,
 } from 'lucide-react';
 import { api } from '../api';
 import type { CandidateItem, DashboardData, NavTab, TalentSearchResponse } from '../types';
@@ -125,28 +126,28 @@ export function DashboardView({
         <div className="flex flex-col gap-5 lg:flex-row lg:items-center lg:justify-between">
           <div className="max-w-2xl space-y-2">
             <div className="inline-flex items-center gap-2 rounded-full bg-white/90 px-3 py-1 text-xs font-semibold text-brand-700 shadow-sm ring-1 ring-brand-200/70">
-              <Sparkles className="h-3.5 w-3.5" />
-              LangGraph Multi-Agent · Harness 防幻觉治理 · SQLite 结构化人才库 · 飞书深度融合
+              <Sparkles className="h-3.5 w-3.5 shrink-0" />
+              智能简历证据核验 · 定制出题 · 拟人模拟面试 · 飞书协同
             </div>
             <h1 className="text-2xl font-bold tracking-tight text-slate-900">
               HirePilot AI 智能招聘工作台
             </h1>
             <p className="text-sm leading-relaxed text-slate-600">
-              全链路自动化招聘 Agent 系统：支持批量 PDF/Word 简历结构化提取、SQLite 关系型人才库精准筛选、原文证据链核验打分（0–10）、Critic 自反思定制面试题库（≥10道）、多性格拟人语音模拟面试与飞书实时协同。
+              面向研发线与职能线的全链路智能招聘助手：支持批量解析 PDF/Word 简历、原文证据链打分（0–10）、自反思定制面试题库（≥10道）、多性格拟人语音模拟面试与飞书实时审批协同。
             </p>
           </div>
-          <div className="flex flex-wrap items-center gap-3">
+          <div className="flex flex-wrap items-center gap-2.5 lg:shrink-0">
             <button
               onClick={handleSeed}
               disabled={seeding || loading}
-              className="inline-flex items-center gap-2 rounded-xl bg-brand-500 px-4 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:bg-brand-600 disabled:opacity-60"
+              className="inline-flex items-center gap-2 whitespace-nowrap rounded-xl bg-brand-500 px-4 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:bg-brand-600 disabled:opacity-60"
             >
               {seeding ? <Loader2 className="h-4 w-4 animate-spin" /> : <Sparkles className="h-4 w-4" />}
-              一键加载真实演示包（4岗位JD + 6份PDF/Word简历）
+              一键加载示范包（含核聚变岗 · 5 JD）
             </button>
             <button
               onClick={() => onNavigate('screening')}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-sm font-medium text-slate-700 shadow-sm transition hover:bg-slate-50"
+              className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-sm font-medium text-slate-700 shadow-sm transition hover:bg-slate-50"
             >
               进入智能筛选
               <ArrowRight className="h-4 w-4" />
@@ -173,9 +174,9 @@ export function DashboardView({
             accent: 'text-emerald-600 bg-emerald-50',
           },
           {
-            label: 'Harness 原文核验率',
+            label: '原文证据核验率',
             value: `${metrics?.avg_grounding_rate ?? 0}%`,
-            sub: '防幻觉引用逐字核验 · 确定性算分校准',
+            sub: '每项打分锚定简历原文 · 防幻觉确定性校准',
             icon: ShieldCheck,
             accent: 'text-violet-600 bg-violet-50',
           },
@@ -214,10 +215,10 @@ export function DashboardView({
             </div>
             <div>
               <h2 className="text-sm font-semibold text-slate-900">
-                结构化人才库精准检索（SQLite 关系筛选 + NL2Filter）
+                精准找人 · 结构化人才库多维检索
               </h2>
               <p className="text-xs text-slate-500">
-                放弃模糊向量猜测，基于 AI 提取的结构化档案执行精确条件过滤与分字段加权命中（已去重索引{' '}
+                输入自然语言条件或勾选硬性标签，按技能、项目、年限与初筛分精确召回（已按人去重索引{' '}
                 {talentStats?.indexed_candidates ?? 0} 位人才）
               </p>
             </div>
@@ -391,7 +392,12 @@ export function DashboardView({
                   </span>
                 ))}
               </div>
-              <span className="font-mono text-[10px] text-slate-400">engine: {searchResult.backend}</span>
+              <span
+                title={`检索后端：${searchResult.backend}`}
+                className="rounded bg-slate-100 px-2 py-0.5 text-[10px] font-medium text-slate-500"
+              >
+                确定性结构化检索 · 零无关噪音
+              </span>
             </div>
 
             {searchResult.results.length === 0 ? (
@@ -426,6 +432,11 @@ export function DashboardView({
                               .filter(Boolean)
                               .join(' · ')}
                           </p>
+                          {(hit.jd_title || hit.source_filename) && (
+                            <p className="mt-0.5 truncate text-[10px] text-slate-400" title={`${hit.jd_title || ''} · ${hit.source_filename || ''}`}>
+                              {[hit.jd_title ? `岗位：${hit.jd_title}` : '', hit.source_filename].filter(Boolean).join(' · ')}
+                            </p>
+                          )}
                         </div>
                         <span className="shrink-0 rounded-full bg-indigo-50 px-2 py-0.5 text-[11px] font-bold text-indigo-700">
                           匹配度 {hit.match_rate}%
@@ -496,7 +507,7 @@ export function DashboardView({
               <Layers className="h-8 w-8 text-slate-300" />
               <p className="mt-2 text-sm font-medium text-slate-600">还没有候选人数据</p>
               <p className="mt-1 text-xs text-slate-400">
-                点击右上角「一键加载真实演示包」自动导入 4 个真实岗位 JD 并解析 6 份 PDF/Word 参考简历，或前往场景一自行上传。
+                点击右上角「一键加载示范包」自动导入含可控核聚变研发中心在内的 5 个岗位 JD 并解析 7 份 PDF/Word 参考简历，或前往场景一自行上传。
               </p>
             </div>
           ) : (
@@ -518,12 +529,23 @@ export function DashboardView({
                         </button>
                         <PipelineStatusPill status={c.pipeline_status} label={c.pipeline_status_label} />
                         <span className="rounded bg-emerald-50 px-1.5 py-0.5 text-[11px] font-medium text-emerald-700">
-                          证据核验 {Math.round(c.grounding_rate * 100)}%
+                          评分引文核验 {Math.round(c.grounding_rate * 100)}%
                         </span>
                       </div>
                       <p className="mt-1 text-xs text-slate-500">
-                        {c.education_level} · {c.years_experience}年经验 · {c.recommendation} · 已生成 {c.questions.length} 道面试题
+                        {[
+                          c.jd_title ? `岗位：${c.jd_title}` : '',
+                          c.education_level || '学历待核实',
+                          c.years_experience > 0 ? c.years_experience + '年经验' : '年限待核实',
+                          c.recommendation,
+                          c.questions.length > 0 ? `已生成 ${c.questions.length} 题` : '待按需出题',
+                        ]
+                          .filter(Boolean)
+                          .join(' · ')}
                       </p>
+                      {c.source_filename && (
+                        <p className="mt-0.5 text-[11px] text-slate-400">来源文件：{c.source_filename}</p>
+                      )}
                     </div>
                   </div>
                   <div className="flex items-center gap-2">
@@ -547,8 +569,66 @@ export function DashboardView({
           )}
         </div>
 
-        {/* Recruitment Funnel & Quick Scenarios */}
+        {/* Recruitment Funnel, Self-Improving Flywheel & Quick Scenarios */}
         <div className="space-y-6">
+          {/* Self-Improving HR Calibration Flywheel Card */}
+          <div className="rounded-2xl border border-violet-200/80 bg-gradient-to-br from-white via-violet-50/30 to-indigo-50/40 p-5 shadow-soft">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <div className="rounded-lg bg-violet-100 p-1.5 text-violet-700">
+                  <RefreshCw className="h-4 w-4" />
+                </div>
+                <h2 className="text-sm font-semibold text-slate-900">HR 校准数据飞轮</h2>
+              </div>
+              <span
+                className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
+                  data?.flywheel?.flywheel_active
+                    ? 'bg-emerald-100 text-emerald-800'
+                    : 'bg-slate-100 text-slate-600'
+                }`}
+              >
+                {data?.flywheel?.flywheel_active ? '已激活学习中' : '待采集反馈'}
+              </span>
+            </div>
+            <p className="mt-2 text-xs leading-relaxed text-slate-600">
+              {data?.flywheel?.flywheel_stage || '收集 HR 评分校准与面试题点赞/标踩，持续优化后续初筛与出题。'}
+            </p>
+            <div className="mt-3 grid grid-cols-3 gap-2 rounded-xl bg-white/90 p-2.5 text-center ring-1 ring-violet-100">
+              <div>
+                <p className="text-base font-bold tabular-nums text-violet-700">
+                  {data?.flywheel?.total_calibrations ?? 0}
+                </p>
+                <p className="text-[10px] text-slate-500">HR 校准样本</p>
+              </div>
+              <div>
+                <p className="text-base font-bold tabular-nums text-emerald-700">
+                  {data?.flywheel?.ai_hr_agreement_rate !== null && data?.flywheel?.ai_hr_agreement_rate !== undefined
+                    ? `${data.flywheel.ai_hr_agreement_rate}%`
+                    : '--'}
+                </p>
+                <p className="text-[10px] text-slate-500">AI-HR 一致率</p>
+              </div>
+              <div>
+                <p className="text-base font-bold tabular-nums text-brand-700">
+                  {data?.flywheel?.question_upvotes ?? 0} / {data?.flywheel?.question_downvotes ?? 0}
+                </p>
+                <p className="text-[10px] text-slate-500">好题赞 / 踩</p>
+              </div>
+            </div>
+            {data?.flywheel?.weight_rationale && (
+              <p className="mt-2.5 text-[11px] leading-relaxed text-violet-800/90">
+                💡 {data.flywheel.weight_rationale}
+              </p>
+            )}
+            <button
+              onClick={() => onNavigate('screening')}
+              className="mt-3 inline-flex w-full items-center justify-center gap-1 rounded-xl border border-violet-200 bg-white py-2 text-xs font-semibold text-violet-700 transition hover:bg-violet-50"
+            >
+              前往筛选页校准评分 / 调优权重
+              <ArrowRight className="h-3.5 w-3.5" />
+            </button>
+          </div>
+
           <div className="rounded-2xl border border-slate-200/80 bg-white p-5 shadow-soft">
             <h2 className="text-sm font-semibold text-slate-900">招聘流程漏斗分布</h2>
             <div className="mt-4 space-y-3">

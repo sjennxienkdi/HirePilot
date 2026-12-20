@@ -23,7 +23,7 @@ HirePilot AI 采用 **「结构化 Prompt 契约 + 外围 Harness 确定性治�
 
 ## 二、核心 Prompt 精讲
 
-### 2.1 证据链驱动的匹配打分与风险审计 Prompt（`evidence_matcher v3.0`）
+### 2.1 证据链驱动的匹配打分与风险审计 Prompt（`evidence_matcher v3.1`）
 
 **目标**：避免大模型「只看关键词堆砌给高分」与「虚构匹配理由」。
 
@@ -47,13 +47,13 @@ Harness 强制治理规则：
 ```
 
 **配套确定性治理（`backend/harness/grounding.py`）**：
-- 对每条 `evidence_quote` 去除标点与 PDF 断行空白后，先查精确子串，再算 4-gram 覆盖率（`>= 0.72` 判 `verified`，`>= 0.42` 判 `partial`，否则 `unverified`）；
+- 对每条 `evidence_quote` 去除空白并转小写后，先查精确子串命中判 `verified`，未精确命中时再计算 4-gram 覆盖率（`>= 0.42` 判 `partial`，否则 `unverified`）；
 - 若某维度 `verification_status == "unverified"` 且得分 > 8.5（内部 > 85），自动下调 0.5 分抑制幻觉膨胀；
 - 同时执行反偏见敏感词审计，确保评估理由合规。
 
 ---
 
-### 2.2 个性化题库生成 + Critic 自反思审校 Prompt（`question_generator v2.4` + `question_critic v2.0`）
+### 2.2 个性化题库生成 + Critic 自反思审校 Prompt（`question_generator v2.5` + `question_critic v2.0`）
 
 **常见痛点**：直接让模型「生成 10 道面试题」，往往会生成大量泛泛的八股文（如「介绍一下 Python GIL」），且评分标准空洞（「回答流利即可」）。
 
@@ -78,7 +78,7 @@ Harness 强制治理规则：
 2. **`route_strategy`（确定性代码护栏）**：
    - 若 `turn_index >= max_turns`，强制切为 `wrap_up`；
    - 若同一话题已连续追问 2 次（`consecutive_probes >= 2`），强制切为 `next_topic`，杜绝面试官死磕一个问题；
-3. **`interview_reply`（中温 `0.50`）**：专注拟人化表达！先简短回应候选人上一轮提到的关键细节（体现真实倾听与记忆），再严格按人设（严肃技术总监 / 亲和 HRBP / AI 架构师 / 产品负责人）与策略指令发问，禁止暴露内部打分机制。
+3. **`interview_reply`（中温 `0.50`）**：专注拟人化表达！先简短回应候选人上一轮提到的关键细节（体现真实倾听与记忆），再严格按人设（严肃技术总监 / 亲和 HRBP / AI 架构师 / 产品负责人 / 核聚变研发线负责人）与策略指令发问，禁止暴露内部打分机制。
 
 ---
 

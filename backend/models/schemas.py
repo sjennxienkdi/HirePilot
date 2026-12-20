@@ -28,10 +28,10 @@ class ParsedJD(BaseModel):
     """Structured Job Description extracted by the JD Parser Agent."""
 
     title: str = Field(..., description="岗位名称")
-    department: str = Field(default="技术研发部", description="所属部门")
-    level: str = Field(default="资深/高级", description="职级要求")
-    min_years: float = Field(default=3.0, ge=0, le=30, description="最低工作年限要求")
-    education_requirement: str = Field(default="本科及以上", description="学历要求")
+    department: str = Field(default="", description="所属部门")
+    level: str = Field(default="", description="职级要求")
+    min_years: float = Field(default=0.0, ge=0, le=30, description="明确要求的最低年限，未注明填 0")
+    education_requirement: str = Field(default="", description="学历要求")
     must_have_skills: list[str] = Field(default_factory=list, description="核心必备技能（硬性要求）")
     nice_to_have_skills: list[str] = Field(default_factory=list, description="加分项技能")
     core_responsibilities: list[str] = Field(default_factory=list, description="核心岗位职责")
@@ -56,7 +56,7 @@ class ProjectExperienceItem(BaseModel):
 
 class EducationItem(BaseModel):
     school: str = Field(..., description="毕业院校")
-    degree: str = Field(default="本科", description="学历")
+    degree: str = Field(default="", description="学历")
     major: str = Field(default="", description="专业")
     period: str = Field(default="", description="就读时间")
 
@@ -70,7 +70,7 @@ class ParsedResume(BaseModel):
     location: str = Field(default="", description="所在城市")
     current_title: str = Field(default="", description="当前/最近职位")
     years_experience: float = Field(default=0.0, ge=0, le=50, description="总工作年限（年）")
-    education_level: str = Field(default="本科", description="最高学历")
+    education_level: str = Field(default="", description="最高学历，未注明留空")
     skills: list[str] = Field(default_factory=list, description="技能清单（去重）")
     education: list[EducationItem] = Field(default_factory=list, description="教育背景")
     work_experience: list[WorkExperienceItem] = Field(default_factory=list, description="工作经历")
@@ -122,7 +122,7 @@ class RawMatchingEvaluation(BaseModel):
     dimensions: list[DimensionScore] = Field(..., min_length=5, max_length=5)
     matched_skills: list[str] = Field(default_factory=list, description="命中的岗位核心技能")
     missing_skills: list[str] = Field(default_factory=list, description="缺失的岗位核心技能")
-    strengths: list[str] = Field(..., min_length=1, description="核心优势列表")
+    strengths: list[str] = Field(..., description="有简历依据的核心优势，证据不足时返回空数组")
     red_flags: list[RedFlagItem] = Field(default_factory=list, description="潜在风险点列表")
     detailed_rationale: str = Field(..., description="综合匹配度深度评语（面向用人经理）")
 
@@ -134,7 +134,7 @@ class CalibratedMatchingEvaluation(RawMatchingEvaluation):
     overall_score: float = Field(..., ge=0, le=10, description="经 Harness 权重公式确定性校准后的总分（0-10）")
     overall_score_100: float = Field(..., ge=0, le=100, description="内部高精度百分制校准分（0-100）")
     risk_penalty: float = Field(default=0.0, ge=0, le=2.0, description="高/中风险扣分项（0-10 量纲）")
-    semantic_similarity: float = Field(default=0.0, ge=0, le=100, description="向量语义相似度（0-100%）")
+    semantic_similarity: float = Field(default=0.0, ge=0, le=100, description="基于技能和领域关键词覆盖的 JD-简历相关度参考值（0-100）")
     grounding_rate: float = Field(default=1.0, ge=0, le=1.0, description="原文证据链核验通过率（0-1）")
     should_advance: bool = Field(..., description="是否建议推进正式面试")
     recommendation: str = Field(..., description="明确录用/推进结论")
@@ -233,11 +233,15 @@ class InterviewEvaluationReport(BaseModel):
     score_scale: Literal["0-10"] = Field(default="0-10", description="对外统一评分量纲")
     overall_score: float = Field(..., ge=0, le=10, description="面试综合得分（0-10）")
     hiring_recommendation: Literal["强烈推荐进入终面", "推荐推进下一轮", "建议加面复核", "暂不推荐"] = Field(...)
+    coverage_status: Literal["complete", "partial", "insufficient"] = Field(
+        default="complete", description="对话证据覆盖程度，由确定性护栏校正"
+    )
+    evidence_note: str = Field(default="", description="证据覆盖提示，供 HR 判断报告是否可用于决策")
     executive_summary: str = Field(..., description="面试官核心结论总结（3-4句）")
     dimensions: list[InterviewCompetencyDimension] = Field(..., min_length=5, max_length=5)
     communication_assessment: str = Field(..., description="沟通表达与结构化思维专项评价")
     job_fit_assessment: str = Field(..., description="岗位核心匹配度复核结论")
-    highlights: list[str] = Field(..., min_length=1, description="面试亮点（附对话轮次证据）")
+    highlights: list[str] = Field(..., description="面试亮点（附对话轮次证据），证据不足时返回空数组")
     potential_risks: list[str] = Field(default_factory=list, description="潜在风险与存疑点")
     next_round_suggestions: list[str] = Field(..., min_length=2, description="下一轮面试重点考察建议")
 
@@ -264,7 +268,13 @@ class HarnessStepTrace(BaseModel):
 
 class JDCreateRequest(BaseModel):
     title: Optional[str] = None
-    department: Optional[str] = "技术研发部"
+    department: Optional[str] = None
+    raw_text: str = Field(..., min_length=20)
+
+
+class JDUpdateRequest(BaseModel):
+    title: Optional[str] = None
+    department: Optional[str] = None
     raw_text: str = Field(..., min_length=20)
 
 
@@ -273,15 +283,27 @@ class CandidateStatusUpdate(BaseModel):
     note: Optional[str] = ""
 
 
+class CandidateBatchStatusUpdate(BaseModel):
+    candidate_ids: list[str] = Field(..., min_length=1, max_length=100)
+    pipeline_status: Literal["screened", "advance_interview", "interviewing", "talent_pool", "rejected", "offer"]
+
+
 class InterviewStartRequest(BaseModel):
     jd_id: str
     candidate_id: str
-    persona_id: Literal["strict_cto", "warm_hr", "sharp_architect", "product_vp"] = "strict_cto"
+    persona_id: Literal["strict_cto", "warm_hr", "sharp_architect", "product_vp", "fusion_lead"] = "strict_cto"
     max_turns: int = Field(default=6, ge=3, le=12)
 
 
 class InterviewMessageRequest(BaseModel):
     message: str = Field(..., min_length=1, max_length=4000)
+
+    @field_validator("message")
+    @classmethod
+    def validate_answer(cls, message: str) -> str:
+        if not message.strip():
+            raise ValueError("请输入面试回答")
+        return message.strip()
 
 
 class TTSRequest(BaseModel):
@@ -293,17 +315,46 @@ class FeishuPushRequest(BaseModel):
     candidate_id: str
     session_id: Optional[str] = None
     sync_bitable: bool = True
+    chat_id: str = ""
 
 
 class FeishuChatOpsRequest(BaseModel):
     text: str = Field(..., min_length=1, max_length=500)
     operator: str = "招聘负责人(演示)"
+    chat_id: str = ""
 
 
 class FeishuSandboxActionRequest(BaseModel):
-    action: Literal["advance_interview", "talent_pool", "rejected", "offer"]
+    action: Literal["advance_interview", "talent_pool", "rejected", "offer", "generate_doc"]
     candidate_id: str
+    session_id: str = ""
+    decision_stage: Literal["screening", "interview"] = "screening"
     operator: str = "技术负责人(飞书卡片沙盒点击)"
+
+
+class FeishuDocCreateRequest(BaseModel):
+    candidate_id: str
+    folder_token: str = ""
+    sync_bitable: bool = True
+    notify_chat: bool = False
+    chat_id: str = ""
+
+
+class FeishuBitableBootstrapRequest(BaseModel):
+    app_token: str = ""
+    table_id: str = ""
+    name: str = "HirePilot AI · 智能招聘候选人中枢"
+    folder_token: str = ""
+
+
+class FeishuActiveJDRequest(BaseModel):
+    jd_id: str = ""
+
+
+class FeishuSandboxResumeDropRequest(BaseModel):
+    jd_id: str = ""
+    sample_filename: str = ""
+    operator: str = "招聘负责人(飞书群丢简历演练)"
 
 
 class LarkCLIDocRequest(BaseModel):
@@ -335,6 +386,7 @@ class LarkCLIIMRequest(BaseModel):
     candidate_id: str
     chat_id: str = "oc_recruitment_demo_group"
     doc_url: str = ""
+    doc_draft_ready: bool = False
     dry_run: bool = True
     idempotency_key: str = ""
 
@@ -358,6 +410,34 @@ class VectorSearchRequest(BaseModel):
     query: str = Field(default="", max_length=500)
     top_k: int = Field(default=5, ge=1, le=20)
     jd_id: Optional[str] = None
+
+
+class CandidateCalibrationRequest(BaseModel):
+    """HR score/decision calibration input feeding the self-improving Flywheel."""
+
+    hr_score: float = Field(..., ge=0.0, le=10.0, description="HR 校准评分（0-10）")
+    hr_decision: Literal["强烈推荐推进面试", "建议安排一面", "待人工复核", "暂不推进"] = Field(
+        default="建议安排一面", description="HR 复核结论"
+    )
+    note: str = Field(default="", max_length=600, description="业务偏好与校准理由")
+    sync_pipeline_status: bool = Field(default=False, description="是否联动更新候选人流程状态")
+
+
+class QuestionFeedbackRequest(BaseModel):
+    """HR thumbs-up / thumbs-down curation feedback for an interview question."""
+
+    rating: Literal["up", "down"]
+    note: str = Field(default="", max_length=300)
+
+
+class JDWeightsUpdateRequest(BaseModel):
+    """Custom 5-dimension evaluation weights tuned via the Calibration Flywheel."""
+
+    weights: dict[str, float] = Field(..., description="五维评估权重映射（自动归一化求和为 1.0）")
+    recalculate_existing: bool = Field(
+        default=True,
+        description="保存新权重后是否立即以确定性公式重算该岗位已有候选人总分与排序（零 LLM 消耗）",
+    )
 
 
 class GenericAPIResponse(BaseModel):

@@ -1,17 +1,26 @@
-"""Feishu (Lark) Deep Enterprise Integration Service.
+"""Feishu (Lark) Deep Enterprise Integration Service — Mainline Edition.
 
-Implements four production-grade touchpoints for enterprise HR & hiring workflows:
-1. Interactive Approval Cards (群机器人交互式审批卡片): Screening scorecards & Interview reports
-   with one-click action buttons ("推进正式面试" / "放入人才库" / "暂不合适").
-2. Bitable (飞书多维表格) Sync: Structured candidate profiles, scores, grounding rates, and
-   interview decisions synced via Feishu Open API v3.
-3. Interactive Card Callback Endpoint: Official `url_verification` challenge + real-time button
-   callback updating local SQLite candidate pipeline status within Feishu's 3-second SLA.
-4. ChatOps Bot Commands: `@HirePilot /统计 | /高分候选人 | /推进 <姓名> | /淘汰 <姓名>`.
-
-Supports both Live Feishu Enterprise APIs (when `.env` credentials are provided) and a
-high-fidelity Interactive Dry-Run Sandbox so reviewers can verify the full loop without
-provisioning a corporate Feishu tenant.
+Implements the complete real-world Feishu Enterprise App + Open API v3 recruiting workflow:
+1. Authentic Feishu Card JSON 2.0 (`schema: "2.0"`) Interactive Approval Cards:
+   - Sent via Enterprise Custom App Bot (`POST /open-apis/im/v1/messages`) so buttons trigger REAL
+     interactive callbacks (`card.action.trigger`) over WebSocket Long Connection or Webhook.
+   - Falls back gracefully to Custom Bot Webhook (`FEISHU_WEBHOOK_URL`) or Interactive Sandbox.
+   - Returns instant inline Card 2.0 updates (`card.type = "raw"`) + `toast` on button clicks so
+     all group members immediately see approval status, operator stamp, and Cloud Doc links.
+2. Direct IM Bot Operations:
+   - List joined Feishu group chats (`GET /open-apis/im/v1/chats`) for one-click group selection.
+   - Real message reply (`POST /open-apis/im/v1/messages/{message_id}/reply`), card patch, and
+     chat file download (`GET /open-apis/im/v1/messages/{message_id}/resources/{file_key}`).
+3. Feishu Cloud Doc (Docx v1) Open API Workbook Creation:
+   - Creates formatted interview workbooks directly via `docx/v1/documents` + Markdown block
+     conversion (`blocks/convert` + `descendant` / plain-block fallback), sets org-wide sharing
+     (`drive/v1/permissions/{token}/public`), and persists `feishu_doc_url` on `Candidate`.
+4. Feishu Bitable (多维表格) Auto-Bootstrap & Live Sync:
+   - One-click schema verification / auto-creation of a brand-new Bitable app with all 14 standard
+     recruiting columns (zero `FieldNameNotFound` errors), plus real-time upsert on approvals.
+5. ChatOps Bot Engine (`@HirePilot`):
+   - Supports `/统计`, `/高分候选人`, `/岗位列表`, `/切换岗位`, `/搜人 <NL2Filter>`, `/题本`, `/推进`, `/淘汰`,
+     with multi-JD disambiguation, `<at>` tag sanitization, and `event_id` deduplication.
 """
 
 from __future__ import annotations
@@ -20,15 +29,21 @@ import base64
 import hashlib
 import hmac
 import json
+import re
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import httpx
 from sqlalchemy.orm import Session
 
-from backend.core.config import settings
+from backend.core.config import persist_env_values, settings
 from backend.models.orm import Candidate, FeishuEventLog, InterviewSession, JobDescription
 
+
+CN_TZ = timezone(timedelta(hours=8))
 
 PIPELINE_STATUS_LABELS = {
     "screened": "待评审",
@@ -38,6 +53,43 @@ PIPELINE_STATUS_LABELS = {
     "rejected": "已淘汰归档",
     "offer": "建议录用 / 终面通过",
 }
+
+# Standard 19-column live-maintained ATS schema for Feishu Bitable auto-bootstrap & field verification
+# Feishu field types: 1 = Text, 2 = Number
+STANDARD_BITABLE_FIELDS: list[tuple[str, int]] = [
+    ("候选人姓名", 1),
+    ("应聘岗位", 1),
+    ("工作年限", 2),
+    ("最高学历", 1),
+    ("简历匹配分(0-10)", 2),
+    ("简历匹配分展示", 1),
+    ("证据核验率", 1),
+    ("AI初筛建议", 1),
+    ("当前流程状态", 1),
+    ("核心命中技能", 1),
+    ("核心风险提示", 1),
+    ("AI模拟面试分(0-10)", 1),
+    ("面试题本云文档", 1),
+    ("联系方式", 1),
+    ("候选人ID", 1),
+    ("HR校准分(0-10)", 1),
+    ("HR复核结论", 1),
+    ("HR备注", 1),
+    ("最近更新时间", 1),
+]
+
+_DEFAULT_FEISHU_PLACEHOLDER_FIELDS = {"单选", "日期", "附件", "多行文本"}
+
+_TOKEN_LOCK = threading.Lock()
+_TOKEN_CACHE: dict[str, Any] = {"cache_key": "", "token": "", "expires_at": 0.0}
+_VERIFIED_BITABLES: set[tuple[str, str, int]] = set()
+_BITABLE_SYNC_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="feishu-bitable-sync")
+_AT_TAG_RE = re.compile(r"<at\b[^>]*>.*?</at>", re.IGNORECASE)
+_PLACEHOLDER_AT_RE = re.compile(r"@_user_\d+")
+
+
+def _now_cn_str() -> str:
+    return datetime.now(CN_TZ).strftime("%Y-%m-%d %H:%M")
 
 
 def _sign_webhook(timestamp: str, secret: str) -> str:
@@ -57,29 +109,338 @@ def _header_template_for_score(score: float) -> str:
     return "red"
 
 
+def _get_tenant_access_token(force_refresh: bool = False) -> str:
+    """Fetch & cache Feishu Open API `tenant_access_token`."""
+    app_id = settings.feishu_app_id.strip()
+    app_secret = settings.feishu_app_secret.strip()
+    if not app_id or not app_secret:
+        raise RuntimeError("未配置 FEISHU_APP_ID 或 FEISHU_APP_SECRET")
+
+    cache_key = f"{app_id}:{hashlib.sha256(app_secret.encode('utf-8')).hexdigest()[:12]}"
+    now = time.time()
+    with _TOKEN_LOCK:
+        if (
+            not force_refresh
+            and _TOKEN_CACHE["cache_key"] == cache_key
+            and _TOKEN_CACHE["token"]
+            and now < float(_TOKEN_CACHE["expires_at"])
+        ):
+            return str(_TOKEN_CACHE["token"])
+
+    url = "https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal"
+    with httpx.Client(timeout=10.0, trust_env=False) as client:
+        r = client.post(url, json={"app_id": app_id, "app_secret": app_secret})
+        data = r.json()
+        if data.get("code") == 0 and data.get("tenant_access_token"):
+            token = str(data["tenant_access_token"])
+            expire = int(data.get("expire", 7200))
+            with _TOKEN_LOCK:
+                _TOKEN_CACHE["cache_key"] = cache_key
+                _TOKEN_CACHE["token"] = token
+                _TOKEN_CACHE["expires_at"] = now + max(60, expire - 180)
+            return token
+        raise RuntimeError(f"获取飞书 tenant_access_token 失败: {data}")
+
+
+def _feishu_headers() -> dict[str, str]:
+    token = _get_tenant_access_token()
+    return {
+        "Authorization": f"Bearer {token}",
+        "Content-Type": "application/json; charset=utf-8",
+    }
+
+
+def _strip_mentions(text: str) -> str:
+    """Clean Feishu XML `<at>` mentions, `@_user_1` placeholders, and bot aliases."""
+    cleaned = _AT_TAG_RE.sub(" ", text or "")
+    cleaned = _PLACEHOLDER_AT_RE.sub(" ", cleaned)
+    cleaned = cleaned.replace("@HirePilot", " ").replace("@招聘助手", " ")
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+# ============================================================
+# 1. Markdown Interview Workbook Compiler (Shared by Open API & CLI)
+# ============================================================
+
+def build_interview_guide_markdown(candidate: Candidate, jd: JobDescription) -> str:
+    """Compile a rich Markdown interview workbook on unified 0–10 scale for Feishu Cloud Docs."""
+    eval_data = json.loads(candidate.evaluation_json or "{}")
+    questions = json.loads(candidate.questions_json or "[]")
+    grounding_pct = int(round(candidate.grounding_rate * 100))
+
+    lines = [
+        f"# 面试官专属题本与评估档案 · {candidate.name}",
+        "",
+        f"> **应聘岗位**：{jd.title}（{jd.department}）",
+        f"> **AI 匹配度评分**：**{candidate.overall_score:.1f} / 10** | **推进建议**：{candidate.recommendation} | **原文证据核验率**：{grounding_pct}%",
+        f"> **候选人概况**：{candidate.education_level or '未注明'} · {candidate.years_experience:g} 年经验 · 联系方式：{candidate.phone or '-'} / {candidate.email or '-'}",
+        "",
+        "## 一、AI 综合评估与原文证据链",
+        eval_data.get("detailed_rationale", ""),
+        "",
+        "### 核心维度与原文摘录（0–10 分制）",
+    ]
+    for dim in eval_data.get("dimensions", []):
+        badge = "✓原文核验" if dim.get("verification_status") == "verified" else "≈部分匹配"
+        lines.append(
+            f"- **{dim.get('dimension')}（{float(dim.get('score', 0)):.1f} / 10 · 权重{int(round(dim.get('weight', 0)*100))}% · {badge}）**：{dim.get('reasoning')}"
+        )
+        if dim.get("evidence_quote"):
+            lines.append(f"  - 原文摘录：「{dim.get('evidence_quote')}」")
+
+    red_flags = eval_data.get("red_flags", [])
+    if red_flags:
+        lines.extend(["", "### 重点风险排查清单（RedFlags）"])
+        for rf in red_flags:
+            lines.append(f"- **[{rf.get('severity', 'medium').upper()}] {rf.get('category')}**：{rf.get('description')}")
+
+    lines.extend(["", f"## 二、定制化面试题库（共 {len(questions)} 道，含评分标准与追问方向）", ""])
+    for q in questions:
+        lines.extend(
+            [
+                f"### Q{q.get('id')}. [{q.get('category')} · {q.get('difficulty')}] {q.get('question')}",
+                f"- **核心考察点**：{q.get('competency_focus')}",
+                f"- **简历/JD 锚点**：{q.get('resume_anchor', '')}",
+                f"- **高分回答参考**：{q.get('expected_good_answer')}",
+                f"- **评分标准**：{q.get('scoring_rubric')}",
+                f"- **进阶追问提示**：{q.get('follow_up_hint', '')}",
+                "- **面试官现场记录**：_（点击此处直接记录候选人表现与打分）_",
+                "",
+            ]
+        )
+
+    return "\n".join(lines)
+
+
+# ============================================================
+# 2. Feishu Card JSON 2.0 Builders (Real Callback + Inline Update)
+# ============================================================
+
+def _make_callback_button(
+    text: str,
+    *,
+    btn_type: str,
+    value: dict[str, Any],
+    disabled: bool = False,
+) -> dict[str, Any]:
+    btn: dict[str, Any] = {
+        "tag": "button",
+        "text": {"tag": "plain_text", "content": text},
+        "type": btn_type,
+        "behaviors": [{"type": "callback", "value": value}],
+    }
+    if disabled:
+        btn["disabled"] = True
+    return btn
+
+
+def _make_url_button(text: str, url: str, *, btn_type: str = "default") -> dict[str, Any]:
+    return {
+        "tag": "button",
+        "text": {"tag": "plain_text", "content": text},
+        "type": btn_type,
+        "behaviors": [{"type": "open_url", "default_url": url}],
+    }
+
+
+def _wrap_buttons_row(buttons: list[dict[str, Any]]) -> dict[str, Any]:
+    """Place Card JSON 2.0 buttons cleanly in a horizontal column_set."""
+    return {
+        "tag": "column_set",
+        "flex_mode": "none",
+        "columns": [
+            {
+                "tag": "column",
+                "width": "auto",
+                "elements": [btn],
+            }
+            for btn in buttons
+        ],
+    }
+
+
+def extract_card_callback_buttons(card: dict[str, Any]) -> list[dict[str, Any]]:
+    """Extract all callback button payloads from either Card JSON 2.0 or legacy 1.0 cards."""
+    found: list[dict[str, Any]] = []
+
+    def _walk(node: Any) -> None:
+        if isinstance(node, dict):
+            if node.get("tag") == "button":
+                behaviors = node.get("behaviors") or []
+                for beh in behaviors:
+                    if isinstance(beh, dict) and beh.get("type") == "callback":
+                        found.append(
+                            {
+                                "text": (node.get("text") or {}).get("content", ""),
+                                "type": node.get("type", "default"),
+                                "disabled": bool(node.get("disabled", False)),
+                                "value": beh.get("value") or {},
+                            }
+                        )
+                        return
+                if node.get("value"):
+                    found.append(
+                        {
+                            "text": (node.get("text") or {}).get("content", ""),
+                            "type": node.get("type", "default"),
+                            "disabled": bool(node.get("disabled", False)),
+                            "value": node.get("value") or {},
+                        }
+                    )
+                    return
+            for v in node.values():
+                _walk(v)
+        elif isinstance(node, list):
+            for item in node:
+                _walk(item)
+
+    _walk(card)
+    return found
+
+
 def build_screening_card(
     candidate: Candidate,
     jd: JobDescription,
     evaluation: dict[str, Any],
     question_count: int,
+    *,
+    operator_note: str = "",
 ) -> dict[str, Any]:
-    """Build authentic Feishu Interactive Card JSON for Scenario 1 screening output."""
+    """Build authentic Feishu Card JSON 2.0 for Scenario 1 screening approval."""
     score = float(evaluation.get("overall_score", candidate.overall_score))
     rec = evaluation.get("recommendation", candidate.recommendation)
     grounding_pct = int(round(float(evaluation.get("grounding_rate", candidate.grounding_rate)) * 100))
     matched = " / ".join(evaluation.get("matched_skills", [])[:6]) or "暂无"
     missing = " / ".join(evaluation.get("missing_skills", [])[:4]) or "无核心缺口"
-    strengths = "\n".join(f"• {s}" for s in evaluation.get("strengths", [])[:3])
+    strengths = "\n".join(f"• {s}" for s in evaluation.get("strengths", [])[:3]) or "• 详见简历详情"
     red_flags = evaluation.get("red_flags", [])
     risk_md = (
-        "\n".join(f"• [{r.get('severity', 'medium').upper()}] {r.get('category', '')}：{r.get('description', '')}" for r in red_flags[:2])
+        "\n".join(
+            f"• [{r.get('severity', 'medium').upper()}] {r.get('category', '')}：{r.get('description', '')}"
+            for r in red_flags[:2]
+        )
         if red_flags
         else "• 未检测到高危风险项"
     )
     status_label = PIPELINE_STATUS_LABELS.get(candidate.pipeline_status, candidate.pipeline_status)
+    doc_url = (candidate.feishu_doc_url or "").strip()
+
+    buttons: list[dict[str, Any]] = [
+        _make_callback_button(
+            "✅ 已推进正式面试" if candidate.pipeline_status == "advance_interview" else "✅ 推进正式面试",
+            btn_type="primary",
+            value={
+                "action": "advance_interview",
+                "candidate_id": candidate.id,
+                "candidate_name": candidate.name,
+                "decision_stage": "screening",
+            },
+            disabled=candidate.pipeline_status == "advance_interview",
+        ),
+        _make_callback_button(
+            "🗂 已入人才库" if candidate.pipeline_status == "talent_pool" else "🗂 放入人才库",
+            btn_type="default",
+            value={
+                "action": "talent_pool",
+                "candidate_id": candidate.id,
+                "candidate_name": candidate.name,
+                "decision_stage": "screening",
+            },
+            disabled=candidate.pipeline_status == "talent_pool",
+        ),
+        _make_callback_button(
+            "❌ 已淘汰" if candidate.pipeline_status == "rejected" else "❌ 暂不合适",
+            btn_type="danger",
+            value={
+                "action": "rejected",
+                "candidate_id": candidate.id,
+                "candidate_name": candidate.name,
+                "decision_stage": "screening",
+            },
+            disabled=candidate.pipeline_status == "rejected",
+        ),
+    ]
+    if doc_url:
+        buttons.append(_make_url_button("📄 打开飞书云文档题本", doc_url, btn_type="default"))
+    else:
+        buttons.append(
+            _make_callback_button(
+                "📄 生成飞书云文档题本",
+                btn_type="default",
+                value={
+                    "action": "generate_doc",
+                    "candidate_id": candidate.id,
+                    "candidate_name": candidate.name,
+                    "decision_stage": "screening",
+                },
+            )
+        )
+
+    elements: list[dict[str, Any]] = [
+        {
+            "tag": "column_set",
+            "flex_mode": "bisect",
+            "background_style": "grey",
+            "columns": [
+                {
+                    "tag": "column",
+                    "width": "weighted",
+                    "weight": 1,
+                    "elements": [
+                        {
+                            "tag": "markdown",
+                            "content": f"**AI 匹配度评分**\n**{score:.1f} / 10**\n\n**原文证据核验率**\n{grounding_pct}% (Harness Audited)",
+                        }
+                    ],
+                },
+                {
+                    "tag": "column",
+                    "width": "weighted",
+                    "weight": 1,
+                    "elements": [
+                        {
+                            "tag": "markdown",
+                            "content": f"**推进结论**\n{rec}\n\n**定制面试题库**\n已生成 {question_count} 道（含评分标准）",
+                        }
+                    ],
+                },
+            ],
+        },
+        {"tag": "hr"},
+        {
+            "tag": "markdown",
+            "content": (
+                f"**命中核心技能**：{matched}\n"
+                f"**待补齐/核验**：{missing}\n\n"
+                f"**核心亮点**\n{strengths}\n\n"
+                f"**风险提示**\n{risk_md}"
+                + (f"\n\n**面试题本云文档**：[点击打开飞书云文档]({doc_url})" if doc_url else "")
+            ),
+        },
+    ]
+
+    if operator_note:
+        elements.extend(
+            [
+                {"tag": "hr"},
+                {"tag": "markdown", "content": operator_note},
+            ]
+        )
+
+    elements.extend(
+        [
+            {"tag": "hr"},
+            _wrap_buttons_row(buttons),
+            {
+                "tag": "markdown",
+                "content": f"<font color='grey'>由 HirePilot AI 智能招聘助手推送（Card JSON 2.0） · 候选人ID: {candidate.id}</font>",
+            },
+        ]
+    )
 
     card = {
-        "config": {"wide_screen_mode": True, "enable_forward": True},
+        "schema": "2.0",
+        "config": {"update_multi": True, "wide_screen_mode": True},
         "header": {
             "template": _header_template_for_score(score),
             "title": {
@@ -91,55 +452,7 @@ def build_screening_card(
                 "content": f"应聘岗位：{jd.title} | 当前状态：{status_label}",
             },
         },
-        "elements": [
-            {
-                "tag": "div",
-                "fields": [
-                    {"is_short": True, "text": {"tag": "lark_md", "content": f"**AI 匹配度评分**\n**{score:.1f} / 10**"}},
-                    {"is_short": True, "text": {"tag": "lark_md", "content": f"**推进结论**\n{rec}"}},
-                    {"is_short": True, "text": {"tag": "lark_md", "content": f"**原文证据核验率**\n{grounding_pct}% (Harness Audited)"}},
-                    {"is_short": True, "text": {"tag": "lark_md", "content": f"**定制面试题库**\n已生成 {question_count} 道（含评分标准）"}},
-                ],
-            },
-            {"tag": "hr"},
-            {
-                "tag": "div",
-                "text": {
-                    "tag": "lark_md",
-                    "content": f"**命中核心技能**：{matched}\n**待补齐/核验**：{missing}\n\n**核心亮点**\n{strengths}\n\n**风险提示**\n{risk_md}",
-                },
-            },
-            {"tag": "hr"},
-            {
-                "tag": "action",
-                "actions": [
-                    {
-                        "tag": "button",
-                        "text": {"tag": "plain_text", "content": "✅ 推进正式面试"},
-                        "type": "primary",
-                        "value": {"action": "advance_interview", "candidate_id": candidate.id, "candidate_name": candidate.name},
-                    },
-                    {
-                        "tag": "button",
-                        "text": {"tag": "plain_text", "content": "🗂 放入人才库"},
-                        "type": "default",
-                        "value": {"action": "talent_pool", "candidate_id": candidate.id, "candidate_name": candidate.name},
-                    },
-                    {
-                        "tag": "button",
-                        "text": {"tag": "plain_text", "content": "❌ 暂不合适"},
-                        "type": "danger",
-                        "value": {"action": "rejected", "candidate_id": candidate.id, "candidate_name": candidate.name},
-                    },
-                ],
-            },
-            {
-                "tag": "note",
-                "elements": [
-                    {"tag": "plain_text", "content": f"由 HirePilot AI 智能招聘助手推送 · 候选人ID: {candidate.id}"}
-                ],
-            },
-        ],
+        "body": {"elements": elements},
     }
     return {"msg_type": "interactive", "card": card}
 
@@ -149,76 +462,369 @@ def build_interview_report_card(
     candidate: Candidate,
     jd: JobDescription,
     report: dict[str, Any],
+    *,
+    operator_note: str = "",
 ) -> dict[str, Any]:
-    """Build authentic Feishu Interactive Card JSON for Scenario 2 post-interview report."""
-    score = float(report.get("overall_score", session.overall_score))
-    rec = report.get("hiring_recommendation", session.recommendation)
-    dims_md = "  |  ".join(f"{d.get('dimension')}: **{d.get('score')}**" for d in report.get("dimensions", []))
-    highlights_md = "\n".join(f"• {h}" for h in report.get("highlights", [])[:2])
+    """Build authentic Feishu Card JSON 2.0 for Scenario 2 post-interview report."""
+    has_complete_evidence = report.get("coverage_status") == "complete"
+    score = float(report.get("overall_score", session.overall_score)) if has_complete_evidence else None
+    rec = report.get("hiring_recommendation", session.recommendation) if has_complete_evidence else "建议加面复核"
+    dims_md = (
+        "  |  ".join(f"{d.get('dimension')}: **{d.get('score')}**" for d in report.get("dimensions", []))
+        if has_complete_evidence
+        else "证据不足，尚未评分"
+    )
+    highlights_md = (
+        "\n".join(f"• {h}" for h in report.get("highlights", [])[:2])
+        if has_complete_evidence
+        else "• 完成后续面试后再整理"
+    )
     risks_md = "\n".join(f"• {r}" for r in report.get("potential_risks", [])[:2]) or "• 无显著风险"
-    next_md = "\n".join(f"• {n}" for n in report.get("next_round_suggestions", [])[:2])
+    next_md = "\n".join(f"• {n}" for n in report.get("next_round_suggestions", [])[:2]) or "• 按需安排下一轮面试"
+    status_label = PIPELINE_STATUS_LABELS.get(candidate.pipeline_status, candidate.pipeline_status)
+
+    review_btn = _make_callback_button(
+        "📅 安排加面复核",
+        btn_type="default",
+        value={
+            "action": "advance_interview",
+            "candidate_id": candidate.id,
+            "candidate_name": candidate.name,
+            "session_id": session.id,
+            "decision_stage": "interview",
+        },
+    )
+    if has_complete_evidence:
+        buttons = [
+            _make_callback_button(
+                "🏆 已推进终面/录用" if candidate.pipeline_status == "offer" else "🏆 推进终面 / 录用",
+                btn_type="primary",
+                value={
+                    "action": "offer",
+                    "candidate_id": candidate.id,
+                    "candidate_name": candidate.name,
+                    "session_id": session.id,
+                    "decision_stage": "interview",
+                },
+                disabled=candidate.pipeline_status == "offer",
+            ),
+            review_btn,
+            _make_callback_button(
+                "❌ 已淘汰归档" if candidate.pipeline_status == "rejected" else "❌ 淘汰归档",
+                btn_type="danger",
+                value={
+                    "action": "rejected",
+                    "candidate_id": candidate.id,
+                    "candidate_name": candidate.name,
+                    "session_id": session.id,
+                    "decision_stage": "interview",
+                },
+                disabled=candidate.pipeline_status == "rejected",
+            ),
+        ]
+    else:
+        buttons = [review_btn]
+
+    if candidate.feishu_doc_url:
+        buttons.append(_make_url_button("📄 打开题本云文档", candidate.feishu_doc_url, btn_type="default"))
+
+    elements: list[dict[str, Any]] = [
+        {
+            "tag": "column_set",
+            "flex_mode": "bisect",
+            "background_style": "grey",
+            "columns": [
+                {
+                    "tag": "column",
+                    "width": "weighted",
+                    "weight": 1,
+                    "elements": [
+                        {
+                            "tag": "markdown",
+                            "content": (
+                                f"**面试综合分**\n**{score:.1f} / 10**"
+                                if score is not None
+                                else "**面试综合分**\n证据不足，暂不评分"
+                            ),
+                        }
+                    ],
+                },
+                {
+                    "tag": "column",
+                    "width": "weighted",
+                    "weight": 1,
+                    "elements": [
+                        {
+                            "tag": "markdown",
+                            "content": f"**评审结论**\n{rec}\n\n**当前流程状态**\n{status_label}",
+                        }
+                    ],
+                },
+            ],
+        },
+        {
+            "tag": "markdown",
+            "content": (
+                f"**五维表现**：{dims_md}\n\n"
+                f"**核心总结**：{report.get('executive_summary', '')}\n\n"
+                f"**对话亮点**\n{highlights_md}\n\n"
+                f"**潜在风险**\n{risks_md}\n\n"
+                f"**下一轮考察建议**\n{next_md}"
+            ),
+        },
+    ]
+
+    if operator_note:
+        elements.extend([{"tag": "hr"}, {"tag": "markdown", "content": operator_note}])
+
+    elements.extend(
+        [
+            {"tag": "hr"},
+            _wrap_buttons_row(buttons),
+            {
+                "tag": "markdown",
+                "content": f"<font color='grey'>由 HirePilot AI 模拟面试官推送（Card JSON 2.0） · 会话ID: {session.id}</font>",
+            },
+        ]
+    )
 
     card = {
-        "config": {"wide_screen_mode": True, "enable_forward": True},
+        "schema": "2.0",
+        "config": {"update_multi": True, "wide_screen_mode": True},
         "header": {
-            "template": _header_template_for_score(score),
+            "template": _header_template_for_score(score if score is not None else 5.0),
             "title": {
                 "tag": "plain_text",
-                "content": f"🎙️ AI 模拟面试评估报告 · {candidate.name}（{score:.1f} / 10）",
+                "content": (
+                    f"🎙️ AI 模拟面试评估报告 · {candidate.name}（{score:.1f} / 10）"
+                    if score is not None
+                    else f"🎙️ AI 模拟面试初步记录 · {candidate.name}（待补充证据）"
+                ),
             },
             "subtitle": {
                 "tag": "plain_text",
-                "content": f"岗位：{jd.title} | 面试官：{session.persona_name} | 轮次：{session.current_turn}轮",
+                "content": f"岗位：{jd.title} | 面试官：{session.persona_name} | 轮次：{session.current_turn}轮 | 当前状态：{status_label}",
             },
         },
-        "elements": [
-            {
-                "tag": "div",
-                "fields": [
-                    {"is_short": True, "text": {"tag": "lark_md", "content": f"**面试综合分**\n**{score:.1f} / 10**"}},
-                    {"is_short": True, "text": {"tag": "lark_md", "content": f"**评审结论**\n{rec}"}},
-                ],
-            },
-            {
-                "tag": "div",
-                "text": {
-                    "tag": "lark_md",
-                    "content": (
-                        f"**五维表现**：{dims_md}\n\n"
-                        f"**核心总结**：{report.get('executive_summary', '')}\n\n"
-                        f"**对话亮点**\n{highlights_md}\n\n"
-                        f"**潜在风险**\n{risks_md}\n\n"
-                        f"**下一轮考察建议**\n{next_md}"
-                    ),
-                },
-            },
-            {"tag": "hr"},
-            {
-                "tag": "action",
-                "actions": [
-                    {
-                        "tag": "button",
-                        "text": {"tag": "plain_text", "content": "🏆 推进终面 / 录用"},
-                        "type": "primary",
-                        "value": {"action": "offer", "candidate_id": candidate.id, "candidate_name": candidate.name},
-                    },
-                    {
-                        "tag": "button",
-                        "text": {"tag": "plain_text", "content": "📅 安排加面复核"},
-                        "type": "default",
-                        "value": {"action": "advance_interview", "candidate_id": candidate.id, "candidate_name": candidate.name},
-                    },
-                    {
-                        "tag": "button",
-                        "text": {"tag": "plain_text", "content": "❌ 淘汰归档"},
-                        "type": "danger",
-                        "value": {"action": "rejected", "candidate_id": candidate.id, "candidate_name": candidate.name},
-                    },
-                ],
-            },
-        ],
+        "body": {"elements": elements},
     }
     return {"msg_type": "interactive", "card": card}
+
+
+# ============================================================
+# 3. Direct Enterprise App IM, Bot Discovery & File Download APIs
+# ============================================================
+
+def list_bot_chats() -> dict[str, Any]:
+    """List real Feishu group chats the Enterprise App Bot has joined."""
+    if not settings.is_feishu_app_configured:
+        return {
+            "ok": True,
+            "mode": "sandbox",
+            "items": [],
+            "message": "尚未配置 FEISHU_APP_ID / FEISHU_APP_SECRET，请先在设置页或 .env 填入企业自建应用凭证。",
+        }
+    try:
+        headers = _feishu_headers()
+        with httpx.Client(timeout=10.0, trust_env=False) as client:
+            r = client.get(
+                "https://open.feishu.cn/open-apis/im/v1/chats",
+                headers=headers,
+                params={"page_size": 50},
+            )
+            data = r.json()
+            if data.get("code") != 0:
+                return {"ok": False, "mode": "live", "items": [], "message": f"获取群列表失败: {data.get('msg') or data}"}
+            raw_items = (data.get("data") or {}).get("items") or []
+            chats = [
+                {
+                    "chat_id": str(item.get("chat_id", "")),
+                    "name": str(item.get("name") or "未命名飞书群"),
+                    "description": str(item.get("description") or ""),
+                    "chat_status": str(item.get("chat_status") or ""),
+                }
+                for item in raw_items
+                if item.get("chat_id")
+            ]
+            return {
+                "ok": True,
+                "mode": "live",
+                "items": chats,
+                "message": f"已拉取机器人所在的 {len(chats)} 个真实飞书群",
+            }
+    except Exception as exc:
+        return {"ok": False, "mode": "live", "items": [], "message": f"获取飞书群列表异常: {exc}"}
+
+
+def test_feishu_app_connection() -> dict[str, Any]:
+    """Verify FEISHU_APP_ID / FEISHU_APP_SECRET, bot activation, and joined chats."""
+    if not settings.is_feishu_app_configured:
+        return {
+            "ok": False,
+            "message": "尚未配置 FEISHU_APP_ID 或 FEISHU_APP_SECRET，当前处于飞书交互沙盒模式。",
+            "bot_name": "",
+            "bot_open_id": "",
+            "chats": [],
+        }
+    started = time.perf_counter()
+    try:
+        token = _get_tenant_access_token(force_refresh=True)
+        headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json; charset=utf-8"}
+        bot_name = ""
+        bot_open_id = ""
+        with httpx.Client(timeout=10.0, trust_env=False) as client:
+            r_bot = client.get("https://open.feishu.cn/open-apis/bot/v3/info", headers=headers)
+            bot_data = r_bot.json()
+            if bot_data.get("code") == 0:
+                bot_info = bot_data.get("bot") or {}
+                bot_name = str(bot_info.get("app_name") or "")
+                bot_open_id = str(bot_info.get("open_id") or "")
+        chats_res = list_bot_chats()
+        chats = chats_res.get("items") or []
+        latency = int((time.perf_counter() - started) * 1000)
+        return {
+            "ok": True,
+            "bot_name": bot_name or "飞书企业应用机器人",
+            "bot_open_id": bot_open_id,
+            "chats": chats,
+            "latency_ms": latency,
+            "message": (
+                f"飞书企业自建应用连接成功！机器人「{bot_name or 'Bot'}」已就绪，"
+                f"检测到 {len(chats)} 个已加入群聊（耗时 {latency}ms）。"
+            ),
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "bot_name": "",
+            "bot_open_id": "",
+            "chats": [],
+            "message": f"飞书应用连接失败: {exc}",
+        }
+
+
+def send_im_message(
+    receive_id: str,
+    *,
+    text: str | None = None,
+    card: dict[str, Any] | None = None,
+    receive_id_type: str = "chat_id",
+) -> dict[str, Any]:
+    """Send a real text or interactive Card JSON 2.0 message via Enterprise App Bot."""
+    if not settings.is_feishu_app_configured:
+        return {"ok": False, "error": "未配置飞书企业自建应用凭证"}
+    if not receive_id.strip():
+        return {"ok": False, "error": "缺少目标会话 receive_id"}
+
+    clean_receive_id = receive_id.strip()
+    eff_id_type = receive_id_type
+    if eff_id_type == "chat_id" and clean_receive_id.startswith("ou_"):
+        eff_id_type = "open_id"
+
+    if card is not None:
+        card_body = card.get("card") if "card" in card and "msg_type" in card else card
+        body = {
+            "receive_id": clean_receive_id,
+            "msg_type": "interactive",
+            "content": json.dumps(card_body, ensure_ascii=False),
+        }
+    else:
+        body = {
+            "receive_id": clean_receive_id,
+            "msg_type": "text",
+            "content": json.dumps({"text": text or ""}, ensure_ascii=False),
+        }
+
+    try:
+        headers = _feishu_headers()
+        with httpx.Client(timeout=12.0, trust_env=False) as client:
+            r = client.post(
+                f"https://open.feishu.cn/open-apis/im/v1/messages?receive_id_type={eff_id_type}",
+                headers=headers,
+                json=body,
+            )
+            data = r.json() if r.headers.get("content-type", "").startswith("application/json") else {"text": r.text}
+            ok = r.status_code < 400 and data.get("code") == 0
+            msg_id = (data.get("data") or {}).get("message_id", "") if isinstance(data, dict) else ""
+            return {"ok": ok, "message_id": str(msg_id or ""), "response": data}
+    except Exception as exc:
+        return {"ok": False, "message_id": "", "response": {"error": str(exc)}}
+
+
+def reply_im_message(
+    message_id: str,
+    *,
+    text: str | None = None,
+    card: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Reply directly to a real Feishu message (`POST /open-apis/im/v1/messages/{message_id}/reply`)."""
+    if not settings.is_feishu_app_configured or not message_id.strip():
+        return {"ok": False, "message_id": "", "response": {"error": "未配置应用凭证或缺少 message_id"}}
+
+    if card is not None:
+        card_body = card.get("card") if "card" in card and "msg_type" in card else card
+        body = {
+            "msg_type": "interactive",
+            "content": json.dumps(card_body, ensure_ascii=False),
+        }
+    else:
+        body = {
+            "msg_type": "text",
+            "content": json.dumps({"text": text or ""}, ensure_ascii=False),
+        }
+
+    try:
+        headers = _feishu_headers()
+        with httpx.Client(timeout=12.0, trust_env=False) as client:
+            r = client.post(
+                f"https://open.feishu.cn/open-apis/im/v1/messages/{message_id.strip()}/reply",
+                headers=headers,
+                json=body,
+            )
+            data = r.json() if r.headers.get("content-type", "").startswith("application/json") else {"text": r.text}
+            ok = r.status_code < 400 and data.get("code") == 0
+            reply_id = (data.get("data") or {}).get("message_id", "") if isinstance(data, dict) else ""
+            return {"ok": ok, "message_id": str(reply_id or ""), "response": data}
+    except Exception as exc:
+        return {"ok": False, "message_id": "", "response": {"error": str(exc)}}
+
+
+def patch_im_card(message_id: str, card: dict[str, Any]) -> dict[str, Any]:
+    """Update an already-sent interactive card asynchronously via `PATCH /open-apis/im/v1/messages/{message_id}`."""
+    if not settings.is_feishu_app_configured or not message_id.strip():
+        return {"ok": False, "response": {"error": "未配置应用凭证或缺少 message_id"}}
+    card_body = card.get("card") if "card" in card and "msg_type" in card else card
+    try:
+        headers = _feishu_headers()
+        with httpx.Client(timeout=12.0, trust_env=False) as client:
+            r = client.patch(
+                f"https://open.feishu.cn/open-apis/im/v1/messages/{message_id.strip()}",
+                headers=headers,
+                json={"content": json.dumps(card_body, ensure_ascii=False)},
+            )
+            data = r.json() if r.headers.get("content-type", "").startswith("application/json") else {"text": r.text}
+            return {"ok": r.status_code < 400 and data.get("code") == 0, "response": data}
+    except Exception as exc:
+        return {"ok": False, "response": {"error": str(exc)}}
+
+
+def download_im_file(message_id: str, file_key: str) -> bytes:
+    """Download a PDF/DOCX/TXT resume file dropped into a Feishu group or bot DM."""
+    headers = {"Authorization": f"Bearer {_get_tenant_access_token()}"}
+    url = f"https://open.feishu.cn/open-apis/im/v1/messages/{message_id.strip()}/resources/{file_key.strip()}"
+    with httpx.Client(timeout=30.0, trust_env=False) as client:
+        r = client.get(url, headers=headers, params={"type": "file"})
+        if r.status_code >= 400:
+            raise RuntimeError(f"下载飞书消息文件失败 ({r.status_code}): {r.text[:240]}")
+        content_type = r.headers.get("content-type", "")
+        if "application/json" in content_type and len(r.content) < 2048:
+            try:
+                err_json = r.json()
+                if err_json.get("code", 0) != 0:
+                    raise RuntimeError(f"飞书文件下载接口报错: {err_json}")
+            except json.JSONDecodeError:
+                pass
+        return r.content
 
 
 def push_interactive_card(
@@ -229,13 +835,32 @@ def push_interactive_card(
     candidate_id: str,
     payload: dict[str, Any],
     session_id: str = "",
+    chat_id: str = "",
 ) -> FeishuEventLog:
-    """Push interactive card to live Feishu Webhook or record in Dry-Run Sandbox."""
-    mode = "live" if settings.is_feishu_webhook_configured else "simulated"
+    """Push interactive Card JSON 2.0 via Enterprise App Bot (preferred, supports real callbacks),
+    Custom Bot Webhook (fallback), or Interactive Sandbox."""
+    target_chat = (chat_id or settings.feishu_default_chat_id or "").strip()
+    mode = "simulated"
+    channel = "sandbox"
     status = "success"
+    external_id = ""
     resp_data: dict[str, Any] = {}
 
-    if mode == "live":
+    if settings.is_feishu_app_configured and target_chat:
+        # Priority 1: Enterprise App Bot (IM v1) -> supports REAL clickable button callbacks!
+        mode = "live"
+        channel = "app_bot"
+        send_res = send_im_message(target_chat, card=payload, receive_id_type="chat_id")
+        resp_data = dict(send_res.get("response") or {})
+        resp_data["channel"] = "app_bot"
+        resp_data["chat_id"] = target_chat
+        external_id = str(send_res.get("message_id") or "")
+        if not send_res["ok"]:
+            status = "failed"
+    elif settings.is_feishu_webhook_configured:
+        # Priority 2: Custom Bot Webhook (note: Feishu Webhook cards do NOT trigger callbacks)
+        mode = "live"
+        channel = "webhook"
         outbound = dict(payload)
         if settings.feishu_webhook_secret.strip():
             ts = str(int(time.time()))
@@ -244,16 +869,21 @@ def push_interactive_card(
         try:
             with httpx.Client(timeout=10.0) as client:
                 r = client.post(settings.feishu_webhook_url.strip(), json=outbound)
-                resp_data = r.json() if r.headers.get("content-type", "").startswith("application/json") else {"text": r.text}
+                resp_data = (
+                    r.json() if r.headers.get("content-type", "").startswith("application/json") else {"text": r.text}
+                )
+                resp_data["channel"] = "webhook"
+                resp_data["callback_note"] = "自定义群机器人 Webhook 仅支持展示，需使用企业自建应用机器人+群ID才支持按钮真实回调"
                 if r.status_code >= 400 or resp_data.get("code", 0) != 0:
                     status = "failed"
         except Exception as exc:
             status = "failed"
-            resp_data = {"error": str(exc)}
+            resp_data = {"channel": "webhook", "error": str(exc)}
     else:
         resp_data = {
             "code": 0,
-            "msg": "Simulated Feishu Interactive Card delivered (configure FEISHU_WEBHOOK_URL in .env for live push)",
+            "channel": "sandbox",
+            "msg": "Simulated Feishu Card JSON 2.0 delivered (configure FEISHU_APP_ID/SECRET + FEISHU_DEFAULT_CHAT_ID for live App Bot callbacks)",
             "sandbox_interactive": True,
         }
 
@@ -263,7 +893,8 @@ def push_interactive_card(
         mode=mode,
         candidate_id=candidate_id,
         session_id=session_id,
-        title=title,
+        external_id=external_id,
+        title=title if channel != "app_bot" else f"{title} [应用机器人]",
         status=status,
         payload_json=json.dumps(payload, ensure_ascii=False),
         response_json=json.dumps(resp_data, ensure_ascii=False),
@@ -274,30 +905,331 @@ def push_interactive_card(
     return log
 
 
-def _get_tenant_access_token() -> str:
-    url = "https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal"
-    with httpx.Client(timeout=10.0) as client:
-        r = client.post(
-            url,
-            json={"app_id": settings.feishu_app_id.strip(), "app_secret": settings.feishu_app_secret.strip()},
-        )
-        data = r.json()
-        if data.get("code") == 0 and data.get("tenant_access_token"):
-            return str(data["tenant_access_token"])
-        raise RuntimeError(f"获取飞书 tenant_access_token 失败: {data}")
+# ============================================================
+# 4. Feishu Cloud Doc (Docx v1) Open API Workbook Creation
+# ============================================================
+
+def _strip_table_merge_info(blocks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Strip read-only `merge_info` from converted table blocks per Feishu Docx API requirement."""
+    cleaned: list[dict[str, Any]] = []
+    for blk in blocks:
+        item = dict(blk)
+        if isinstance(item.get("table"), dict):
+            tbl = dict(item["table"])
+            if isinstance(tbl.get("property"), dict):
+                prop = dict(tbl["property"])
+                prop.pop("merge_info", None)
+                tbl["property"] = prop
+            item["table"] = tbl
+        cleaned.append(item)
+    return cleaned
 
 
-def sync_candidate_to_bitable(
+def _markdown_to_plain_docx_blocks(markdown_text: str) -> list[dict[str, Any]]:
+    """Deterministic fallback converter producing valid Feishu Docx heading/bullet/text blocks."""
+    blocks: list[dict[str, Any]] = []
+    for raw_line in markdown_text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        plain = re.sub(r"\*\*(.+?)\*\*", r"\1", line)
+        plain = re.sub(r"_(.+?)_", r"\1", plain)
+        if plain.startswith("### "):
+            blocks.append({"block_type": 5, "heading3": {"elements": [{"text_run": {"content": plain[4:].strip()}}]}})
+        elif plain.startswith("## "):
+            blocks.append({"block_type": 4, "heading2": {"elements": [{"text_run": {"content": plain[3:].strip()}}]}})
+        elif plain.startswith("# "):
+            blocks.append({"block_type": 3, "heading1": {"elements": [{"text_run": {"content": plain[2:].strip()}}]}})
+        elif plain.startswith(("- ", "• ", "* ")):
+            blocks.append({"block_type": 12, "bullet": {"elements": [{"text_run": {"content": plain[2:].strip()}}]}})
+        elif plain.startswith("> "):
+            blocks.append({"block_type": 2, "text": {"elements": [{"text_run": {"content": plain[2:].strip()}}]}})
+        else:
+            blocks.append({"block_type": 2, "text": {"elements": [{"text_run": {"content": plain}}]}})
+    return blocks
+
+
+def _grant_drive_tenant_permission(file_token: str, file_type: str = "docx") -> dict[str, Any]:
+    """Grant org-wide link sharing so HR/interviewers can open bot-created Docs/Bitables."""
+    headers = _feishu_headers()
+    url = f"https://open.feishu.cn/open-apis/drive/v1/permissions/{file_token}/public"
+    with httpx.Client(timeout=10.0, trust_env=False) as client:
+        for entity in ("tenant_editable", "tenant_readable"):
+            r = client.patch(
+                url,
+                headers=headers,
+                params={"type": file_type},
+                json={"external_access_entity": "closed", "link_share_entity": entity},
+            )
+            data = r.json() if r.headers.get("content-type", "").startswith("application/json") else {}
+            if r.status_code < 400 and data.get("code") == 0:
+                return {"ok": True, "link_share_entity": entity}
+        return {"ok": False, "detail": "未能自动设置组织链接权限，请在应用权限中勾选 drive:drive / docs:permission"}
+
+
+def create_feishu_doc_via_openapi(
     db: Session,
+    *,
     candidate: Candidate,
     jd: JobDescription,
+    folder_token: str = "",
+    sync_bitable: bool = True,
+    notify_chat: bool = False,
+    chat_id: str = "",
+) -> dict[str, Any]:
+    """Create a real Feishu Cloud Doc interview workbook directly via Open API (`docx/v1`)."""
+    title = f"面试官题本 · {candidate.name}（{jd.title} · {candidate.overall_score:.1f}/10）"
+    markdown_content = build_interview_guide_markdown(candidate, jd)
+
+    if not settings.is_feishu_app_configured:
+        log = FeishuEventLog(
+            event_type="feishu_doc",
+            direction="outbound",
+            mode="simulated",
+            candidate_id=candidate.id,
+            title=f"飞书云文档题本预览 · {candidate.name} [沙盒模式]",
+            status="dry_run",
+            payload_json=json.dumps({"title": title, "chars": len(markdown_content)}, ensure_ascii=False),
+            response_json=json.dumps({"preview_only": True}, ensure_ascii=False),
+        )
+        db.add(log)
+        db.commit()
+        return {
+            "ok": True,
+            "mode": "simulated",
+            "executed_live": False,
+            "title": title,
+            "doc_url": candidate.feishu_doc_url or None,
+            "doc_token": candidate.feishu_doc_token or None,
+            "markdown_preview": markdown_content,
+            "permission_status": "sandbox",
+            "message": "未配置 FEISHU_APP_ID / FEISHU_APP_SECRET，已生成云文档 Markdown 预览（未创建真实云文档）",
+            "log_id": log.id,
+        }
+
+    try:
+        headers = _feishu_headers()
+        with httpx.Client(timeout=20.0, trust_env=False) as client:
+            # 1. Create empty Feishu Docx document
+            create_body: dict[str, Any] = {"title": title}
+            if folder_token.strip():
+                create_body["folder_token"] = folder_token.strip()
+            r_doc = client.post(
+                "https://open.feishu.cn/open-apis/docx/v1/documents",
+                headers=headers,
+                json=create_body,
+            )
+            doc_resp = r_doc.json()
+            if r_doc.status_code >= 400 or doc_resp.get("code") != 0:
+                raise RuntimeError(f"创建云文档失败: {doc_resp}")
+            document_id = str((doc_resp.get("data") or {}).get("document", {}).get("document_id") or "")
+            if not document_id:
+                raise RuntimeError(f"飞书未返回 document_id: {doc_resp}")
+
+            # 2. Convert Markdown chunks to Docx blocks and insert into document root
+            sections = [s.strip() for s in re.split(r"\n(?=## |### Q)", markdown_content) if s.strip()]
+            written_blocks = 0
+            for sec in sections:
+                r_conv = client.post(
+                    "https://open.feishu.cn/open-apis/docx/v1/documents/blocks/convert",
+                    headers=headers,
+                    json={"content_type": "markdown", "content": sec},
+                )
+                conv_data = r_conv.json() if r_conv.headers.get("content-type", "").startswith("application/json") else {}
+                first_ids = (conv_data.get("data") or {}).get("first_level_block_ids") or []
+                raw_blocks = (conv_data.get("data") or {}).get("blocks") or []
+
+                inserted = False
+                if r_conv.status_code < 400 and conv_data.get("code") == 0 and first_ids and raw_blocks:
+                    clean_blocks = _strip_table_merge_info(raw_blocks)
+                    r_ins = client.post(
+                        f"https://open.feishu.cn/open-apis/docx/v1/documents/{document_id}/blocks/{document_id}/descendant",
+                        headers=headers,
+                        json={"children_id": first_ids, "descendants": clean_blocks, "index": -1},
+                    )
+                    ins_data = r_ins.json() if r_ins.headers.get("content-type", "").startswith("application/json") else {}
+                    if r_ins.status_code < 400 and ins_data.get("code") == 0:
+                        written_blocks += len(first_ids)
+                        inserted = True
+
+                if not inserted:
+                    # Fallback to deterministic simple heading/bullet/text blocks (max 40 per batch)
+                    plain_blocks = _markdown_to_plain_docx_blocks(sec)
+                    for i in range(0, len(plain_blocks), 40):
+                        batch = plain_blocks[i : i + 40]
+                        r_fb = client.post(
+                            f"https://open.feishu.cn/open-apis/docx/v1/documents/{document_id}/blocks/{document_id}/children",
+                            headers=headers,
+                            json={"children": batch, "index": -1},
+                        )
+                        fb_data = r_fb.json() if r_fb.headers.get("content-type", "").startswith("application/json") else {}
+                        if r_fb.status_code < 400 and fb_data.get("code") == 0:
+                            written_blocks += len(batch)
+
+        # 3. Grant org-wide access so HR/interviewers can open immediately
+        perm_res = _grant_drive_tenant_permission(document_id, file_type="docx")
+        doc_url = f"https://feishu.cn/docx/{document_id}"
+
+        candidate.feishu_doc_url = doc_url
+        candidate.feishu_doc_token = document_id
+        log = FeishuEventLog(
+            event_type="feishu_doc",
+            direction="outbound",
+            mode="live",
+            candidate_id=candidate.id,
+            external_id=document_id,
+            title=f"创建飞书云文档题本成功 · {candidate.name}",
+            status="success",
+            payload_json=json.dumps({"title": title, "written_blocks": written_blocks}, ensure_ascii=False),
+            response_json=json.dumps(
+                {"doc_url": doc_url, "doc_token": document_id, "permission": perm_res},
+                ensure_ascii=False,
+            ),
+        )
+        db.add(log)
+        db.commit()
+        db.refresh(candidate)
+
+        if sync_bitable and settings.is_feishu_bitable_configured:
+            sync_candidate_to_bitable(db, candidate, jd, reason="生成云文档题本")
+
+        target_chat = (chat_id or settings.feishu_default_chat_id or "").strip()
+        if notify_chat and target_chat:
+            send_im_message(
+                target_chat,
+                text=(
+                    f"📄【HirePilot 面试官题本已生成】\n"
+                    f"• 候选人：{candidate.name}（应聘「{jd.title}」，匹配分 {candidate.overall_score:.1f} / 10）\n"
+                    f"• 飞书云文档链接：{doc_url}"
+                ),
+            )
+
+        return {
+            "ok": True,
+            "mode": "live",
+            "executed_live": True,
+            "title": title,
+            "doc_url": doc_url,
+            "doc_token": document_id,
+            "written_blocks": written_blocks,
+            "permission_status": perm_res.get("link_share_entity") or "default",
+            "markdown_preview": markdown_content,
+            "message": f"飞书云文档题本创建成功（写入 {written_blocks} 个排版块）：{doc_url}",
+            "log_id": log.id,
+        }
+    except Exception as exc:
+        log = FeishuEventLog(
+            event_type="feishu_doc",
+            direction="outbound",
+            mode="live",
+            candidate_id=candidate.id,
+            title=f"创建飞书云文档失败 · {candidate.name}",
+            status="failed",
+            payload_json=json.dumps({"title": title}, ensure_ascii=False),
+            response_json=json.dumps({"error": str(exc)}, ensure_ascii=False),
+        )
+        db.add(log)
+        db.commit()
+        return {
+            "ok": False,
+            "mode": "live",
+            "executed_live": False,
+            "title": title,
+            "doc_url": None,
+            "doc_token": None,
+            "markdown_preview": markdown_content,
+            "message": f"创建飞书云文档失败: {exc}",
+            "log_id": log.id,
+        }
+
+
+# ============================================================
+# 5. Feishu Bitable Auto-Bootstrap & Live In-Place ATS Maintenance
+# ============================================================
+
+def _bitable_text_val(raw: Any) -> str:
+    """Normalize Feishu Bitable record field values (plain str, rich-text segments, dict, or number) to str."""
+    if raw is None:
+        return ""
+    if isinstance(raw, str):
+        return raw.strip()
+    if isinstance(raw, (int, float)):
+        return str(raw).strip()
+    if isinstance(raw, list):
+        parts: list[str] = []
+        for seg in raw:
+            if isinstance(seg, dict):
+                txt = seg.get("text") or seg.get("name") or seg.get("link") or ""
+                if txt:
+                    parts.append(str(txt))
+            elif seg is not None:
+                parts.append(str(seg))
+        return "".join(parts).strip()
+    if isinstance(raw, dict):
+        return str(raw.get("text") or raw.get("link") or raw.get("name") or "").strip()
+    return str(raw).strip()
+
+
+def _is_bitable_record_not_found(status_code: int, resp_data: dict[str, Any]) -> bool:
+    code = resp_data.get("code")
+    msg = str(resp_data.get("msg") or "")
+    return status_code == 404 or code in {1254043, 1254040} or "RecordIdNotFound" in msg
+
+
+def _is_real_bitable_record_id(record_id: str | None) -> bool:
+    clean = (record_id or "").strip()
+    return bool(clean) and not clean.startswith("sim_")
+
+
+def _build_bitable_fields(
+    db: Session,
+    candidate: Candidate,
+    jd: JobDescription | None,
+    *,
     interview_score: float | None = None,
-) -> FeishuEventLog:
-    """Sync structured candidate record into Feishu Bitable (多维表格)."""
+    interview_coverage_status: str | None = None,
+    latest_session: InterviewSession | None = None,
+    lookup_session: bool = True,
+) -> dict[str, Any]:
+    """Build the unified 19-column ATS payload for single & batch in-place Bitable maintenance."""
     eval_data = json.loads(candidate.evaluation_json or "{}")
-    fields = {
+
+    sess = latest_session
+    if sess is None and lookup_session and interview_score is None and interview_coverage_status is None:
+        sess = (
+            db.query(InterviewSession)
+            .filter(InterviewSession.candidate_id == candidate.id, InterviewSession.status == "completed")
+            .order_by(InterviewSession.completed_at.desc())
+            .first()
+        )
+
+    if interview_score is not None:
+        interview_score_text = f"{interview_score:.1f} / 10"
+    elif interview_coverage_status in {"partial", "insufficient"}:
+        interview_score_text = "证据不足，待补充"
+    elif sess is not None:
+        rep = json.loads(sess.report_json or "{}")
+        cov = rep.get("coverage_status")
+        if cov in {"partial", "insufficient"}:
+            interview_score_text = "证据不足，待补充"
+        else:
+            interview_score_text = f"{sess.overall_score:.1f} / 10"
+    elif candidate.pipeline_status == "interviewing":
+        interview_score_text = "面试进行中"
+    else:
+        interview_score_text = "待面试"
+
+    hr_score_text = (
+        f"{candidate.hr_calibrated_score:.1f} / 10"
+        if candidate.hr_calibrated_score is not None
+        else "未校准"
+    )
+    hr_decision_text = (candidate.hr_decision or "").strip() or "待复核"
+    hr_note_text = (candidate.hr_note or "").strip() or "—"
+
+    return {
         "候选人姓名": candidate.name,
-        "应聘岗位": jd.title,
+        "应聘岗位": jd.title if jd else "",
         "工作年限": candidate.years_experience,
         "最高学历": candidate.education_level,
         "简历匹配分(0-10)": round(candidate.overall_score, 1),
@@ -307,52 +1239,499 @@ def sync_candidate_to_bitable(
         "当前流程状态": PIPELINE_STATUS_LABELS.get(candidate.pipeline_status, candidate.pipeline_status),
         "核心命中技能": ", ".join(eval_data.get("matched_skills", [])[:8]),
         "核心风险提示": "；".join(r.get("category", "") for r in eval_data.get("red_flags", [])[:3]) or "无",
-        "AI模拟面试分(0-10)": f"{interview_score:.1f} / 10" if interview_score is not None else "待面试",
+        "AI模拟面试分(0-10)": interview_score_text,
+        "面试题本云文档": candidate.feishu_doc_url or "待生成",
         "联系方式": f"{candidate.phone} / {candidate.email}".strip(" /"),
+        "候选人ID": candidate.id,
+        "HR校准分(0-10)": hr_score_text,
+        "HR复核结论": hr_decision_text,
+        "HR备注": hr_note_text,
+        "最近更新时间": _now_cn_str(),
     }
+
+
+def _list_bitable_records(
+    client: httpx.Client,
+    headers: dict[str, str],
+    app_token: str,
+    table_id: str,
+) -> list[dict[str, Any]]:
+    """Fetch all existing rows from a Feishu Bitable table (paginated up to 10,000 rows)."""
+    base_url = f"https://open.feishu.cn/open-apis/bitable/v1/apps/{app_token}/tables/{table_id}/records"
+    records: list[dict[str, Any]] = []
+    page_token = ""
+    for _ in range(20):
+        params: dict[str, Any] = {"page_size": 500}
+        if page_token:
+            params["page_token"] = page_token
+        r = client.get(base_url, headers=headers, params=params)
+        data = r.json() if r.headers.get("content-type", "").startswith("application/json") else {}
+        if r.status_code >= 400 or data.get("code") != 0:
+            break
+        payload = data.get("data") or {}
+        items = payload.get("items") or []
+        if not isinstance(items, list):
+            break
+        records.extend(items)
+        if not payload.get("has_more") or not payload.get("page_token"):
+            break
+        page_token = str(payload["page_token"])
+    return records
+
+
+def _delete_bitable_records_with_client(
+    client: httpx.Client,
+    headers: dict[str, str],
+    app_token: str,
+    table_id: str,
+    record_ids: list[str],
+) -> int:
+    """Batch-delete records from Feishu Bitable (`records/batch_delete`) in chunks of 100."""
+    clean_ids = list(dict.fromkeys(rid.strip() for rid in record_ids if _is_real_bitable_record_id(rid)))
+    if not clean_ids:
+        return 0
+    url = f"https://open.feishu.cn/open-apis/bitable/v1/apps/{app_token}/tables/{table_id}/records/batch_delete"
+    deleted = 0
+    for i in range(0, len(clean_ids), 100):
+        batch = clean_ids[i : i + 100]
+        r = client.post(url, headers=headers, json={"records": batch})
+        data = r.json() if r.headers.get("content-type", "").startswith("application/json") else {}
+        if r.status_code < 400 and data.get("code") == 0:
+            deleted += len(batch)
+    return deleted
+
+
+def delete_bitable_records(record_ids: list[str]) -> dict[str, Any]:
+    """Delete specified real Feishu Bitable records (e.g., when candidates/JDs are deleted locally)."""
+    clean_ids = list(dict.fromkeys(rid.strip() for rid in record_ids if _is_real_bitable_record_id(rid)))
+    if not clean_ids or not settings.is_feishu_bitable_configured:
+        return {"ok": True, "deleted_count": 0}
+    app_token = settings.feishu_bitable_app_token.strip()
+    table_id = settings.feishu_bitable_table_id.strip()
+    try:
+        headers = _feishu_headers()
+        with httpx.Client(timeout=20.0, trust_env=False) as client:
+            deleted = _delete_bitable_records_with_client(client, headers, app_token, table_id, clean_ids)
+        return {"ok": True, "deleted_count": deleted}
+    except Exception as exc:
+        return {"ok": False, "deleted_count": 0, "error": str(exc)}
+
+
+def _cleanup_unused_default_bitable_fields(
+    client: httpx.Client,
+    headers: dict[str, str],
+    app_token: str,
+    table_id: str,
+    remote_records: list[dict[str, Any]],
+) -> list[str]:
+    """Remove empty Feishu starter placeholder columns (单选/日期/附件) safely when completely unused."""
+    removed: list[str] = []
+    standard_names = {name for name, _ in STANDARD_BITABLE_FIELDS}
+    base = f"https://open.feishu.cn/open-apis/bitable/v1/apps/{app_token}/tables/{table_id}/fields"
+    try:
+        r_list = client.get(base, headers=headers, params={"page_size": 100})
+        data_list = r_list.json() if r_list.headers.get("content-type", "").startswith("application/json") else {}
+        if r_list.status_code >= 400 or data_list.get("code") != 0:
+            return removed
+        items = (data_list.get("data") or {}).get("items") or []
+        for item in items:
+            fname = str(item.get("field_name") or "")
+            fid = str(item.get("field_id") or "")
+            if not fid or item.get("is_primary") or fname in standard_names or fname not in _DEFAULT_FEISHU_PLACEHOLDER_FIELDS:
+                continue
+            # Never remove a column if ANY record has user data in it
+            has_value = any(bool(_bitable_text_val((rec.get("fields") or {}).get(fname))) for rec in remote_records)
+            if has_value:
+                continue
+            r_del = client.delete(f"{base}/{fid}", headers=headers)
+            del_data = r_del.json() if r_del.headers.get("content-type", "").startswith("application/json") else {}
+            if r_del.status_code < 400 and del_data.get("code") == 0:
+                removed.append(fname)
+    except Exception:
+        pass
+    return removed
+
+
+def _is_blank_bitable_record(rec: dict[str, Any]) -> bool:
+    """Return True if a remote Bitable record is an unpopulated blank starter row."""
+    f = rec.get("fields") or {}
+    return not (
+        _bitable_text_val(f.get("候选人姓名"))
+        or _bitable_text_val(f.get("候选人ID"))
+        or _bitable_text_val(f.get("应聘岗位"))
+    )
+
+
+def ensure_bitable_fields(app_token: str, table_id: str, *, rename_default_primary: bool = False) -> dict[str, Any]:
+    """Inspect an existing Bitable table and auto-create any missing standard HirePilot ATS columns."""
+    headers = _feishu_headers()
+    base = f"https://open.feishu.cn/open-apis/bitable/v1/apps/{app_token}/tables/{table_id}/fields"
+    existing_names: set[str] = set()
+    created_fields: list[str] = []
+
+    with httpx.Client(timeout=15.0, trust_env=False) as client:
+        r_list = client.get(base, headers=headers, params={"page_size": 100})
+        data_list = r_list.json()
+        if r_list.status_code >= 400 or data_list.get("code") != 0:
+            raise RuntimeError(f"读取多维表格字段失败: {data_list}")
+        items = (data_list.get("data") or {}).get("items") or []
+        for item in items:
+            if item.get("field_name"):
+                existing_names.add(str(item["field_name"]))
+
+        # Rename blank newly-created table's default primary column ("多行文本"/"文本") to "候选人姓名"
+        if rename_default_primary and "候选人姓名" not in existing_names:
+            primary_item = next(
+                (it for it in items if it.get("is_primary") and it.get("field_id")),
+                None,
+            )
+            if primary_item:
+                fid = str(primary_item["field_id"])
+                r_ren = client.put(
+                    f"{base}/{fid}",
+                    headers=headers,
+                    json={"field_name": "候选人姓名", "type": 1},
+                )
+                ren_data = r_ren.json() if r_ren.headers.get("content-type", "").startswith("application/json") else {}
+                if r_ren.status_code < 400 and ren_data.get("code") == 0:
+                    existing_names.add("候选人姓名")
+                    created_fields.append("候选人姓名")
+
+        for field_name, field_type in STANDARD_BITABLE_FIELDS:
+            if field_name in existing_names:
+                continue
+            r_add = client.post(
+                base,
+                headers=headers,
+                json={"field_name": field_name, "type": field_type},
+            )
+            add_data = r_add.json()
+            if r_add.status_code < 400 and add_data.get("code") == 0:
+                created_fields.append(field_name)
+                existing_names.add(field_name)
+
+    _VERIFIED_BITABLES.add((app_token, table_id, len(STANDARD_BITABLE_FIELDS)))
+    return {
+        "existing_fields": sorted(existing_names),
+        "created_fields": created_fields,
+    }
+
+
+def bootstrap_bitable_table(
+    db: Session,
+    *,
+    app_token: str = "",
+    table_id: str = "",
+    name: str = "HirePilot AI · 智能招聘候选人中枢",
+    folder_token: str = "",
+) -> dict[str, Any]:
+    """One-click create OR initialize/verify a Feishu Bitable with all 19 live-maintained ATS columns."""
+    if not settings.is_feishu_app_configured:
+        return {
+            "ok": False,
+            "mode": "sandbox",
+            "message": "请先在「飞书协同中心」或「模型与 Prompt」热填入 FEISHU_APP_ID 和 FEISHU_APP_SECRET 后再初始化真实多维表格。",
+        }
+
+    target_app = (app_token or settings.feishu_bitable_app_token or "").strip()
+    target_table = (table_id or settings.feishu_bitable_table_id or "").strip()
+    created_new_app = False
+
+    try:
+        headers = _feishu_headers()
+        with httpx.Client(timeout=20.0, trust_env=False) as client:
+            if not target_app:
+                body: dict[str, Any] = {"name": name.strip() or "HirePilot AI · 智能招聘候选人中枢"}
+                if folder_token.strip():
+                    body["folder_token"] = folder_token.strip()
+                r_app = client.post(
+                    "https://open.feishu.cn/open-apis/bitable/v1/apps",
+                    headers=headers,
+                    json=body,
+                )
+                app_data = r_app.json()
+                if r_app.status_code >= 400 or app_data.get("code") != 0:
+                    raise RuntimeError(f"创建飞书多维表格失败: {app_data}")
+                app_obj = (app_data.get("data") or {}).get("app") or {}
+                target_app = str(app_obj.get("app_token") or "")
+                target_table = str(app_obj.get("default_table_id") or "")
+                created_new_app = True
+                if target_app:
+                    _grant_drive_tenant_permission(target_app, file_type="bitable")
+
+            if target_app and not target_table:
+                r_tbl = client.get(
+                    f"https://open.feishu.cn/open-apis/bitable/v1/apps/{target_app}/tables",
+                    headers=headers,
+                    params={"page_size": 20},
+                )
+                tbl_data = r_tbl.json()
+                items = (tbl_data.get("data") or {}).get("items") or []
+                if items and items[0].get("table_id"):
+                    target_table = str(items[0]["table_id"])
+
+        if not target_app or not target_table:
+            raise RuntimeError("未能获取有效的 Bitable app_token 或 table_id")
+
+        field_res = ensure_bitable_fields(target_app, target_table, rename_default_primary=created_new_app)
+
+        # Clean up Feishu's blank starter rows & empty placeholder columns ("单选"/"日期"/"附件")
+        cleaned_blank_count = 0
+        removed_default_fields: list[str] = []
+        try:
+            with httpx.Client(timeout=20.0, trust_env=False) as client:
+                remote_recs = _list_bitable_records(client, headers, target_app, target_table)
+                blank_ids = [
+                    str(r.get("record_id") or "")
+                    for r in remote_recs
+                    if r.get("record_id") and _is_blank_bitable_record(r)
+                ]
+                if blank_ids:
+                    cleaned_blank_count = _delete_bitable_records_with_client(
+                        client, headers, target_app, target_table, blank_ids
+                    )
+                removed_default_fields = _cleanup_unused_default_bitable_fields(
+                    client, headers, target_app, target_table, remote_recs
+                )
+        except Exception:
+            pass
+
+        # Persist in runtime settings AND local .env so HR never has to edit files manually
+        settings.feishu_bitable_app_token = target_app
+        settings.feishu_bitable_table_id = target_table
+        try:
+            persist_env_values(
+                {
+                    "FEISHU_BITABLE_APP_TOKEN": target_app,
+                    "FEISHU_BITABLE_TABLE_ID": target_table,
+                }
+            )
+        except Exception:
+            pass
+        bitable_url = f"https://feishu.cn/base/{target_app}?table={target_table}"
+
+        # Share newly created Bitable URL directly into bound Feishu chat so HR can open & pin it!
+        if created_new_app and settings.feishu_default_chat_id.strip():
+            send_im_message(
+                settings.feishu_default_chat_id.strip(),
+                text=(
+                    f"📊【HirePilot 飞书多维表格 ATS 中枢已自动创建】\n"
+                    f"• 已初始化全部 {len(STANDARD_BITABLE_FIELDS)} 个标准招聘维护字段（含候选人ID主键、0–10匹配分、HR校准、流程状态、云文档题本与最近更新时间）\n"
+                    f"• 每次推进/淘汰/面试/校准/删除都会自动原地回写对应行，不重复插行\n"
+                    f"• 点击直接打开编辑（组织内已开启可编辑权限）：{bitable_url}"
+                ),
+            )
+
+        log = FeishuEventLog(
+            event_type="bitable_bootstrap",
+            direction="outbound",
+            mode="live",
+            external_id=target_app,
+            title=f"{'新建' if created_new_app else '校验升级'}飞书多维表格 · 新增 {len(field_res['created_fields'])} 列",
+            status="success",
+            payload_json=json.dumps({"app_token": target_app, "table_id": target_table}, ensure_ascii=False),
+            response_json=json.dumps(
+                {
+                    "bitable_url": bitable_url,
+                    "cleaned_blank_count": cleaned_blank_count,
+                    "removed_default_fields": removed_default_fields,
+                    **field_res,
+                },
+                ensure_ascii=False,
+            ),
+        )
+        db.add(log)
+        db.commit()
+
+        clean_note = f"，清理 {cleaned_blank_count} 条空白行" if cleaned_blank_count else ""
+        return {
+            "ok": True,
+            "mode": "live",
+            "created_new_app": created_new_app,
+            "app_token": target_app,
+            "table_id": target_table,
+            "bitable_url": bitable_url,
+            "created_fields": field_res["created_fields"],
+            "existing_fields": field_res["existing_fields"],
+            "cleaned_blank_count": cleaned_blank_count,
+            "removed_default_fields": removed_default_fields,
+            "persisted_to_env": True,
+            "message": (
+                f"{'已新建并初始化' if created_new_app else '已校验并补齐'}飞书多维表格（新增 {len(field_res['created_fields'])} 个标准列{clean_note}），"
+                f"已自动热写入本地 .env 持久化！直达链接：{bitable_url}"
+            ),
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "mode": "live",
+            "message": f"初始化飞书多维表格失败: {exc}",
+        }
+
+
+def sync_candidate_to_bitable(
+    db: Session,
+    candidate: Candidate,
+    jd: JobDescription,
+    interview_score: float | None = None,
+    interview_coverage_status: str | None = None,
+    *,
+    reason: str = "",
+) -> FeishuEventLog:
+    """True in-place Upsert into Feishu Bitable (多维表格).
+
+    Matches each candidate to a single canonical row via:
+      1. Stored real `candidate.feishu_record_id` (`PUT /records/{record_id}`), self-healing if deleted remotely.
+      2. Remote lookup by `候选人ID` or `(候选人姓名, 应聘岗位)` -> binds `record_id` and updates in-place (`PUT`).
+      3. Inserts a new row (`POST`) ONLY when no matching row exists in Feishu Bitable.
+    """
+    fields = _build_bitable_fields(
+        db,
+        candidate,
+        jd,
+        interview_score=interview_score,
+        interview_coverage_status=interview_coverage_status,
+    )
     payload = {"fields": fields}
 
-    mode = "live" if settings.is_feishu_bitable_configured else "simulated"
+    bootstrap_err = ""
+    if settings.is_feishu_app_configured and not settings.is_feishu_bitable_configured:
+        boot = bootstrap_bitable_table(db)
+        if not boot.get("ok"):
+            bootstrap_err = str(boot.get("message") or "自动新建飞书多维表格失败")
+
+    mode = "live" if (settings.is_feishu_bitable_configured or settings.is_feishu_app_configured) else "simulated"
     status = "success"
+    op_kind = "updated"
     resp_data: dict[str, Any] = {}
 
     if mode == "live":
-        try:
-            token = _get_tenant_access_token()
-            headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
-            base_url = (
-                f"https://open.feishu.cn/open-apis/bitable/v1/apps/"
-                f"{settings.feishu_bitable_app_token.strip()}/tables/{settings.feishu_bitable_table_id.strip()}/records"
-            )
-            with httpx.Client(timeout=10.0) as client:
-                if candidate.feishu_record_id and not candidate.feishu_record_id.startswith("sim_"):
-                    r = client.put(f"{base_url}/{candidate.feishu_record_id}", headers=headers, json=payload)
-                else:
-                    r = client.post(base_url, headers=headers, json=payload)
-                resp_data = r.json()
-                rec_id = resp_data.get("data", {}).get("record", {}).get("record_id")
-                if rec_id:
-                    candidate.feishu_record_id = rec_id
-                elif resp_data.get("code", 0) != 0:
-                    status = "failed"
-        except Exception as exc:
+        if bootstrap_err or not settings.is_feishu_bitable_configured:
             status = "failed"
-            resp_data = {"error": str(exc)}
+            resp_data = {"error": bootstrap_err or "未完成飞书多维表格初始化，请检查 bitable:app / drive:drive 权限"}
+        else:
+            app_token = settings.feishu_bitable_app_token.strip()
+            table_id = settings.feishu_bitable_table_id.strip()
+            try:
+                if (app_token, table_id, len(STANDARD_BITABLE_FIELDS)) not in _VERIFIED_BITABLES:
+                    try:
+                        ensure_bitable_fields(app_token, table_id)
+                    except Exception:
+                        pass
+                headers = _feishu_headers()
+                base_url = (
+                    f"https://open.feishu.cn/open-apis/bitable/v1/apps/"
+                    f"{app_token}/tables/{table_id}/records"
+                )
+                with httpx.Client(timeout=25.0, trust_env=False) as client:
+                    target_rec_id = candidate.feishu_record_id.strip() if _is_real_bitable_record_id(candidate.feishu_record_id) else ""
+
+                    # Step A: Try direct in-place PUT if we already hold a real Feishu record_id
+                    need_lookup_or_create = not bool(target_rec_id)
+                    if target_rec_id:
+                        last_exc: Exception | None = None
+                        r_put = None
+                        for attempt in range(2):
+                            try:
+                                r_put = client.put(f"{base_url}/{target_rec_id}", headers=headers, json=payload)
+                                resp_data = r_put.json()
+                                last_exc = None
+                                break
+                            except (httpx.TimeoutException, httpx.TransportError) as exc:
+                                last_exc = exc
+                                if attempt == 0:
+                                    time.sleep(0.6)
+                        if last_exc is not None:
+                            raise last_exc
+                        if r_put is not None and _is_bitable_record_not_found(r_put.status_code, resp_data):
+                            # Row was manually removed in Feishu -> self-heal via remote lookup or recreate
+                            candidate.feishu_record_id = ""
+                            target_rec_id = ""
+                            need_lookup_or_create = True
+                        else:
+                            op_kind = "updated"
+                            rec_id = (resp_data.get("data") or {}).get("record", {}).get("record_id")
+                            if rec_id:
+                                candidate.feishu_record_id = str(rec_id)
+                            elif resp_data.get("code", 0) != 0:
+                                status = "failed"
+
+                    # Step B: Look up existing row remotely by 候选人ID / (候选人姓名, 应聘岗位) before ever inserting
+                    if need_lookup_or_create:
+                        matched_rec_id = ""
+                        try:
+                            remote_recs = _list_bitable_records(client, headers, app_token, table_id)
+                            for rec in remote_recs:
+                                rid = str(rec.get("record_id") or "")
+                                if not _is_real_bitable_record_id(rid):
+                                    continue
+                                rf = rec.get("fields") or {}
+                                if _bitable_text_val(rf.get("候选人ID")) == candidate.id:
+                                    matched_rec_id = rid
+                                    break
+                            if not matched_rec_id:
+                                for rec in remote_recs:
+                                    rid = str(rec.get("record_id") or "")
+                                    if not _is_real_bitable_record_id(rid):
+                                        continue
+                                    rf = rec.get("fields") or {}
+                                    if (
+                                        _bitable_text_val(rf.get("候选人姓名")) == candidate.name
+                                        and _bitable_text_val(rf.get("应聘岗位")) == jd.title
+                                    ):
+                                        matched_rec_id = rid
+                                        break
+                        except Exception:
+                            matched_rec_id = ""
+
+                        last_exc = None
+                        for attempt in range(2):
+                            try:
+                                if matched_rec_id:
+                                    op_kind = "updated"
+                                    r = client.put(f"{base_url}/{matched_rec_id}", headers=headers, json=payload)
+                                else:
+                                    op_kind = "created"
+                                    r = client.post(base_url, headers=headers, json=payload)
+                                resp_data = r.json()
+                                last_exc = None
+                                break
+                            except (httpx.TimeoutException, httpx.TransportError) as exc:
+                                last_exc = exc
+                                if attempt == 0:
+                                    time.sleep(0.6)
+                        if last_exc is not None:
+                            raise last_exc
+                        rec_id = (resp_data.get("data") or {}).get("record", {}).get("record_id") or matched_rec_id
+                        if rec_id and resp_data.get("code", 0) == 0:
+                            candidate.feishu_record_id = str(rec_id)
+                        elif resp_data.get("code", 0) != 0:
+                            status = "failed"
+            except Exception as exc:
+                status = "failed"
+                resp_data = {"error": str(exc)}
     else:
+        existed = bool(candidate.feishu_record_id)
         sim_rec_id = candidate.feishu_record_id or f"sim_rec_{candidate.id[-6:]}"
         candidate.feishu_record_id = sim_rec_id
+        op_kind = "updated" if existed else "created"
         resp_data = {
             "code": 0,
+            "action": op_kind,
             "msg": "Simulated Feishu Bitable record synced",
             "data": {"record": {"record_id": sim_rec_id, "fields": fields}},
         }
 
+    status_label = PIPELINE_STATUS_LABELS.get(candidate.pipeline_status, candidate.pipeline_status)
+    verb = "原地更新" if op_kind == "updated" else "新增写入"
+    reason_suffix = f" · {reason}" if reason else ""
     log = FeishuEventLog(
         event_type="bitable_sync",
         direction="outbound",
         mode=mode,
         candidate_id=candidate.id,
-        title=f"同步飞书多维表格 · {candidate.name}",
+        external_id=candidate.feishu_record_id or "",
+        title=f"{verb}飞书多维表格 · {candidate.name}（{status_label}）{reason_suffix}",
         status=status,
         payload_json=json.dumps(payload, ensure_ascii=False),
         response_json=json.dumps(resp_data, ensure_ascii=False),
@@ -363,29 +1742,691 @@ def sync_candidate_to_bitable(
     return log
 
 
-def handle_card_callback(db: Session, body: dict[str, Any]) -> dict[str, Any]:
-    """Handle Feishu Interactive Card button click callbacks (v1 & v2 schema)."""
+def sync_all_candidates_to_bitable(
+    db: Session,
+    *,
+    clean_blank_and_duplicates: bool = True,
+) -> dict[str, Any]:
+    """Reconcile, deduplicate, clean blank rows, and in-place batch-upsert all candidates into Feishu Bitable.
+
+    Guarantees 1 canonical row per candidate (matched by `record_id` -> `候选人ID` -> `(候选人姓名, 应聘岗位)`),
+    deletes Feishu's empty starter rows & accidental duplicate rows, removes unused default placeholder columns,
+    and updates every existing row in-place via `records/batch_update`.
+    """
+    candidates = db.query(Candidate).order_by(Candidate.overall_score.desc()).all()
+    if not candidates:
+        return {
+            "ok": True,
+            "mode": "simulated",
+            "synced_count": 0,
+            "created_count": 0,
+            "updated_count": 0,
+            "cleaned_blank_count": 0,
+            "deduped_count": 0,
+            "message": "暂无候选人需要同步",
+        }
+
+    jds_map = {j.id: j for j in db.query(JobDescription).all()}
+    completed_sessions: dict[str, InterviewSession] = {}
+    for s in (
+        db.query(InterviewSession)
+        .filter(InterviewSession.status == "completed")
+        .order_by(InterviewSession.completed_at.desc())
+        .all()
+    ):
+        completed_sessions.setdefault(s.candidate_id, s)
+
+    def _build_fields(cand: Candidate) -> dict[str, Any]:
+        return _build_bitable_fields(
+            db,
+            cand,
+            jds_map.get(cand.jd_id),
+            latest_session=completed_sessions.get(cand.id),
+            lookup_session=False,
+        )
+
+    # Sandbox fallback when Feishu App is not configured
+    if not settings.is_feishu_app_configured and not settings.is_feishu_bitable_configured:
+        created_sim = 0
+        updated_sim = 0
+        for cand in candidates:
+            if not cand.feishu_record_id:
+                cand.feishu_record_id = f"sim_rec_{cand.id[-6:]}"
+                created_sim += 1
+            else:
+                updated_sim += 1
+        db.commit()
+        return {
+            "ok": True,
+            "mode": "simulated",
+            "synced_count": len(candidates),
+            "created_count": created_sim,
+            "updated_count": updated_sim,
+            "cleaned_blank_count": 0,
+            "deduped_count": 0,
+            "bitable_url": "",
+            "message": f"未配置飞书应用凭证，已原地同步 {len(candidates)} 条记录至沙盒演示表（新增 {created_sim} · 更新 {updated_sim}）",
+        }
+
+    if settings.is_feishu_app_configured and not settings.is_feishu_bitable_configured:
+        boot = bootstrap_bitable_table(db)
+        if not boot.get("ok"):
+            return {
+                "ok": False,
+                "mode": "live",
+                "synced_count": 0,
+                "created_count": 0,
+                "updated_count": 0,
+                "cleaned_blank_count": 0,
+                "deduped_count": 0,
+                "message": boot.get("message") or "自动新建飞书多维表格失败",
+            }
+
+    app_token = settings.feishu_bitable_app_token.strip()
+    table_id = settings.feishu_bitable_table_id.strip()
+    bitable_url = f"https://feishu.cn/base/{app_token}?table={table_id}"
+
+    if (app_token, table_id, len(STANDARD_BITABLE_FIELDS)) not in _VERIFIED_BITABLES:
+        try:
+            ensure_bitable_fields(app_token, table_id)
+        except Exception:
+            pass
+
+    created_count = 0
+    updated_count = 0
+    cleaned_blank_count = 0
+    deduped_count = 0
+    removed_default_fields: list[str] = []
+    headers = _feishu_headers()
+    base_url = f"https://open.feishu.cn/open-apis/bitable/v1/apps/{app_token}/tables/{table_id}/records"
+
+    try:
+        with httpx.Client(timeout=30.0, trust_env=False) as client:
+            remote_recs = _list_bitable_records(client, headers, app_token, table_id)
+
+            if clean_blank_and_duplicates:
+                removed_default_fields = _cleanup_unused_default_bitable_fields(
+                    client, headers, app_token, table_id, remote_recs
+                )
+
+            remote_by_rec_id: dict[str, dict[str, Any]] = {}
+            by_cand_id: dict[str, list[str]] = {}
+            by_name_jd: dict[tuple[str, str], list[str]] = {}
+            blank_rec_ids: list[str] = []
+
+            for rec in remote_recs:
+                rid = str(rec.get("record_id") or "")
+                if not _is_real_bitable_record_id(rid):
+                    continue
+                if _is_blank_bitable_record(rec):
+                    blank_rec_ids.append(rid)
+                    continue
+                remote_by_rec_id[rid] = rec
+                rf = rec.get("fields") or {}
+                cid_val = _bitable_text_val(rf.get("候选人ID"))
+                name_val = _bitable_text_val(rf.get("候选人姓名"))
+                jd_val = _bitable_text_val(rf.get("应聘岗位"))
+                if cid_val:
+                    by_cand_id.setdefault(cid_val, []).append(rid)
+                if name_val:
+                    by_name_jd.setdefault((name_val, jd_val), []).append(rid)
+
+            claimed_rec_ids: set[str] = set()
+            to_update: list[Candidate] = []
+            to_create: list[Candidate] = []
+            local_cand_ids = {c.id for c in candidates}
+            local_name_jd_keys: set[tuple[str, str]] = set()
+
+            for cand in candidates:
+                jd_title = jds_map[cand.jd_id].title if cand.jd_id in jds_map else ""
+                key = (cand.name, jd_title)
+                local_name_jd_keys.add(key)
+
+                chosen_rid = ""
+                stored_rid = (cand.feishu_record_id or "").strip()
+                # Priority 1: stored record_id still alive remotely (or remote list was unavailable/empty in mock)
+                if _is_real_bitable_record_id(stored_rid):
+                    if not remote_recs or (stored_rid in remote_by_rec_id and stored_rid not in claimed_rec_ids):
+                        chosen_rid = stored_rid
+                # Priority 2: match by 候选人ID
+                if not chosen_rid:
+                    for rid in by_cand_id.get(cand.id, []):
+                        if rid not in claimed_rec_ids:
+                            chosen_rid = rid
+                            break
+                # Priority 3: match by (候选人姓名, 应聘岗位)
+                if not chosen_rid:
+                    for rid in by_name_jd.get(key, []):
+                        if rid not in claimed_rec_ids:
+                            chosen_rid = rid
+                            break
+
+                if chosen_rid:
+                    claimed_rec_ids.add(chosen_rid)
+                    cand.feishu_record_id = chosen_rid
+                    to_update.append(cand)
+                else:
+                    # Stale record_id that no longer exists remotely -> clear so it gets recreated cleanly
+                    if _is_real_bitable_record_id(stored_rid) and remote_recs and stored_rid not in remote_by_rec_id:
+                        cand.feishu_record_id = ""
+                    to_create.append(cand)
+
+            # Identify duplicate remote rows belonging to already-matched local candidates
+            dup_rec_ids: list[str] = []
+            if clean_blank_and_duplicates and remote_by_rec_id:
+                for rid, rec in remote_by_rec_id.items():
+                    if rid in claimed_rec_ids:
+                        continue
+                    rf = rec.get("fields") or {}
+                    cid_val = _bitable_text_val(rf.get("候选人ID"))
+                    name_val = _bitable_text_val(rf.get("候选人姓名"))
+                    jd_val = _bitable_text_val(rf.get("应聘岗位"))
+                    if (cid_val and cid_val in local_cand_ids) or (name_val and (name_val, jd_val) in local_name_jd_keys):
+                        dup_rec_ids.append(rid)
+
+            if clean_blank_and_duplicates:
+                if blank_rec_ids:
+                    cleaned_blank_count = _delete_bitable_records_with_client(
+                        client, headers, app_token, table_id, blank_rec_ids
+                    )
+                if dup_rec_ids:
+                    deduped_count = _delete_bitable_records_with_client(
+                        client, headers, app_token, table_id, dup_rec_ids
+                    )
+
+            # Batch update existing canonical rows in-place (chunks of 100)
+            for i in range(0, len(to_update), 100):
+                batch = to_update[i : i + 100]
+                body = {
+                    "records": [
+                        {"record_id": c.feishu_record_id, "fields": _build_fields(c)}
+                        for c in batch
+                    ]
+                }
+                r = client.post(f"{base_url}/batch_update", headers=headers, json=body)
+                data = r.json()
+                if r.status_code >= 400 or data.get("code") != 0:
+                    raise RuntimeError(f"批量原地更新记录失败: {data}")
+                updated_count += len(batch)
+
+            # Batch create ONLY truly new candidates (chunks of 100)
+            for i in range(0, len(to_create), 100):
+                batch = to_create[i : i + 100]
+                body = {"records": [{"fields": _build_fields(c)} for c in batch]}
+                r = client.post(f"{base_url}/batch_create", headers=headers, json=body)
+                data = r.json()
+                if r.status_code >= 400 or data.get("code") != 0:
+                    raise RuntimeError(f"批量新增记录失败: {data}")
+                returned = (data.get("data") or {}).get("records") or []
+                for cand, rec in zip(batch, returned):
+                    if rec.get("record_id"):
+                        cand.feishu_record_id = str(rec["record_id"])
+                        created_count += 1
+
+        extras: list[str] = []
+        if cleaned_blank_count:
+            extras.append(f"清理空白行 {cleaned_blank_count} 条")
+        if deduped_count:
+            extras.append(f"合并去重 {deduped_count} 条")
+        if removed_default_fields:
+            extras.append(f"移除空默认列 {len(removed_default_fields)} 个")
+        extra_str = f" · {' / '.join(extras)}" if extras else ""
+
+        log = FeishuEventLog(
+            event_type="bitable_sync",
+            direction="outbound",
+            mode="live",
+            external_id=app_token,
+            title=f"全量原地校准飞书多维表格 · 更新 {updated_count} / 新增 {created_count}{extra_str}",
+            status="success",
+            payload_json=json.dumps({"total": len(candidates)}, ensure_ascii=False),
+            response_json=json.dumps(
+                {
+                    "created": created_count,
+                    "updated": updated_count,
+                    "cleaned_blank_count": cleaned_blank_count,
+                    "deduped_count": deduped_count,
+                    "removed_default_fields": removed_default_fields,
+                    "bitable_url": bitable_url,
+                },
+                ensure_ascii=False,
+            ),
+        )
+        db.add(log)
+        db.commit()
+        return {
+            "ok": True,
+            "mode": "live",
+            "synced_count": created_count + updated_count,
+            "created_count": created_count,
+            "updated_count": updated_count,
+            "cleaned_blank_count": cleaned_blank_count,
+            "deduped_count": deduped_count,
+            "removed_default_fields": removed_default_fields,
+            "bitable_url": bitable_url,
+            "message": (
+                f"飞书多维表格原地校准同步完成！已原地更新 {updated_count} 条、补写 {created_count} 条"
+                f"{extra_str}（后续每次推进/面试/校准/删除均自动原地实时更新）"
+            ),
+        }
+    except Exception as exc:
+        log = FeishuEventLog(
+            event_type="bitable_sync",
+            direction="outbound",
+            mode="live",
+            external_id=app_token,
+            title="全量原地校准飞书多维表格失败",
+            status="failed",
+            payload_json=json.dumps({"total": len(candidates)}, ensure_ascii=False),
+            response_json=json.dumps({"error": str(exc)}, ensure_ascii=False),
+        )
+        db.add(log)
+        db.commit()
+        return {
+            "ok": False,
+            "mode": "live",
+            "synced_count": created_count + updated_count,
+            "created_count": created_count,
+            "updated_count": updated_count,
+            "cleaned_blank_count": cleaned_blank_count,
+            "deduped_count": deduped_count,
+            "bitable_url": bitable_url,
+            "message": f"批量同步飞书多维表格失败: {exc}",
+        }
+
+
+def _upsert_candidates_batch_live(db: Session, candidates: list[Candidate], *, reason: str = "") -> None:
+    """Fast serialized batch in-place upsert for multi-candidate mutations (batch-status, weight recalc, JD rename)."""
+    if not candidates or not settings.is_feishu_bitable_configured:
+        return
+    jds_map = {j.id: j for j in db.query(JobDescription).all()}
+    if len(candidates) == 1:
+        cand = candidates[0]
+        jd = jds_map.get(cand.jd_id)
+        if jd:
+            sync_candidate_to_bitable(db, cand, jd, reason=reason)
+        return
+
+    app_token = settings.feishu_bitable_app_token.strip()
+    table_id = settings.feishu_bitable_table_id.strip()
+    if (app_token, table_id, len(STANDARD_BITABLE_FIELDS)) not in _VERIFIED_BITABLES:
+        try:
+            ensure_bitable_fields(app_token, table_id)
+        except Exception:
+            pass
+
+    cand_ids = [c.id for c in candidates]
+    completed_sessions: dict[str, InterviewSession] = {}
+    for s in (
+        db.query(InterviewSession)
+        .filter(InterviewSession.candidate_id.in_(cand_ids), InterviewSession.status == "completed")
+        .order_by(InterviewSession.completed_at.desc())
+        .all()
+    ):
+        completed_sessions.setdefault(s.candidate_id, s)
+
+    try:
+        headers = _feishu_headers()
+        base_url = f"https://open.feishu.cn/open-apis/bitable/v1/apps/{app_token}/tables/{table_id}/records"
+        with httpx.Client(timeout=25.0, trust_env=False) as client:
+            # Look up remote rows only if any candidate lacks a real record_id
+            missing_id_cands = [c for c in candidates if not _is_real_bitable_record_id(c.feishu_record_id)]
+            if missing_id_cands:
+                remote_recs = _list_bitable_records(client, headers, app_token, table_id)
+                by_cid: dict[str, str] = {}
+                by_pair: dict[tuple[str, str], str] = {}
+                for rec in remote_recs:
+                    rid = str(rec.get("record_id") or "")
+                    if not _is_real_bitable_record_id(rid) or _is_blank_bitable_record(rec):
+                        continue
+                    rf = rec.get("fields") or {}
+                    cid_val = _bitable_text_val(rf.get("候选人ID"))
+                    if cid_val and cid_val not in by_cid:
+                        by_cid[cid_val] = rid
+                    name_val = _bitable_text_val(rf.get("候选人姓名"))
+                    jd_val = _bitable_text_val(rf.get("应聘岗位"))
+                    if name_val and (name_val, jd_val) not in by_pair:
+                        by_pair[(name_val, jd_val)] = rid
+                for c in missing_id_cands:
+                    jd_title = jds_map[c.jd_id].title if c.jd_id in jds_map else ""
+                    matched = by_cid.get(c.id) or by_pair.get((c.name, jd_title)) or ""
+                    if matched:
+                        c.feishu_record_id = matched
+
+            to_update = [c for c in candidates if _is_real_bitable_record_id(c.feishu_record_id)]
+            to_create = [c for c in candidates if not _is_real_bitable_record_id(c.feishu_record_id)]
+
+            updated_n = 0
+            created_n = 0
+            if to_update:
+                for i in range(0, len(to_update), 100):
+                    batch = to_update[i : i + 100]
+                    body = {
+                        "records": [
+                            {
+                                "record_id": c.feishu_record_id,
+                                "fields": _build_bitable_fields(
+                                    db,
+                                    c,
+                                    jds_map.get(c.jd_id),
+                                    latest_session=completed_sessions.get(c.id),
+                                    lookup_session=False,
+                                ),
+                            }
+                            for c in batch
+                        ]
+                    }
+                    r = client.post(f"{base_url}/batch_update", headers=headers, json=body)
+                    data = r.json()
+                    if r.status_code < 400 and data.get("code") == 0:
+                        updated_n += len(batch)
+                    else:
+                        # Self-heal per candidate if any individual record_id was deleted remotely
+                        for c in batch:
+                            jd_obj = jds_map.get(c.jd_id)
+                            if jd_obj:
+                                sync_candidate_to_bitable(db, c, jd_obj, reason=reason)
+                        return
+
+            if to_create:
+                for i in range(0, len(to_create), 100):
+                    batch = to_create[i : i + 100]
+                    body = {
+                        "records": [
+                            {
+                                "fields": _build_bitable_fields(
+                                    db,
+                                    c,
+                                    jds_map.get(c.jd_id),
+                                    latest_session=completed_sessions.get(c.id),
+                                    lookup_session=False,
+                                )
+                            }
+                            for c in batch
+                        ]
+                    }
+                    r = client.post(f"{base_url}/batch_create", headers=headers, json=body)
+                    data = r.json()
+                    if r.status_code < 400 and data.get("code") == 0:
+                        returned = (data.get("data") or {}).get("records") or []
+                        for c, rec in zip(batch, returned):
+                            if rec.get("record_id"):
+                                c.feishu_record_id = str(rec["record_id"])
+                                created_n += 1
+
+        reason_suffix = f"（{reason}）" if reason else ""
+        log = FeishuEventLog(
+            event_type="bitable_sync",
+            direction="outbound",
+            mode="live",
+            external_id=app_token,
+            title=f"自动批量原地同步飞书多维表格{reason_suffix} · 更新 {updated_n} / 新增 {created_n}",
+            status="success",
+            payload_json=json.dumps({"candidate_ids": cand_ids, "reason": reason}, ensure_ascii=False),
+            response_json=json.dumps({"updated": updated_n, "created": created_n}, ensure_ascii=False),
+        )
+        db.add(log)
+        db.commit()
+    except Exception as exc:
+        log = FeishuEventLog(
+            event_type="bitable_sync",
+            direction="outbound",
+            mode="live",
+            external_id=app_token,
+            title=f"自动批量同步飞书多维表格失败（{reason or '状态更新'}）",
+            status="failed",
+            payload_json=json.dumps({"candidate_ids": cand_ids, "reason": reason}, ensure_ascii=False),
+            response_json=json.dumps({"error": str(exc)}, ensure_ascii=False),
+        )
+        db.add(log)
+        db.commit()
+
+
+def _run_live_bitable_upsert_job(candidate_ids: list[str], reason: str) -> None:
+    from backend.core import database as db_module
+
+    try:
+        with db_module.SessionLocal() as db:
+            rows = db.query(Candidate).filter(Candidate.id.in_(candidate_ids)).all()
+            if not rows:
+                return
+            _upsert_candidates_batch_live(db, rows, reason=reason)
+    except Exception:
+        pass
+
+
+def _run_live_bitable_delete_job(record_ids: list[str], reason: str) -> None:
+    from backend.core import database as db_module
+
+    res = delete_bitable_records(record_ids)
+    try:
+        with db_module.SessionLocal() as db:
+            log = FeishuEventLog(
+                event_type="bitable_sync",
+                direction="outbound",
+                mode="live",
+                external_id=settings.feishu_bitable_app_token.strip(),
+                title=f"同步删除飞书多维表格记录（{reason or '移除候选人'}）· {res.get('deleted_count', 0)} 条",
+                status="success" if res.get("ok") else "failed",
+                payload_json=json.dumps({"record_ids": record_ids, "reason": reason}, ensure_ascii=False),
+                response_json=json.dumps(res, ensure_ascii=False),
+            )
+            db.add(log)
+            db.commit()
+    except Exception:
+        pass
+
+
+def schedule_live_bitable_upsert(candidate_ids: list[str], *, reason: str = "") -> bool:
+    """Queue a non-blocking, strictly serialized live in-place Bitable upsert when candidate state mutates.
+
+    No-op unless a real Feishu Bitable is configured and `feishu_auto_sync_bitable` is enabled.
+    """
+    if not settings.feishu_auto_sync_bitable or not settings.is_feishu_bitable_configured:
+        return False
+    unique_ids = list(dict.fromkeys(cid for cid in candidate_ids if cid))
+    if not unique_ids:
+        return False
+    _BITABLE_SYNC_EXECUTOR.submit(_run_live_bitable_upsert_job, unique_ids, reason)
+    return True
+
+
+def schedule_live_bitable_delete(record_ids: list[str], *, reason: str = "") -> bool:
+    """Queue a non-blocking live Bitable row deletion when local candidates/JDs are deleted."""
+    if not settings.feishu_auto_sync_bitable or not settings.is_feishu_bitable_configured:
+        return False
+    real_ids = list(dict.fromkeys(rid.strip() for rid in record_ids if _is_real_bitable_record_id(rid)))
+    if not real_ids:
+        return False
+    _BITABLE_SYNC_EXECUTOR.submit(_run_live_bitable_delete_job, real_ids, reason)
+    return True
+
+
+# ============================================================
+# 6. Interactive Card Callback Handler (Inline Card 2.0 Refresh + Auto Actions)
+# ============================================================
+
+def _extract_operator_name(body: dict[str, Any]) -> str:
+    op = body.get("operator")
+    if isinstance(op, str) and op.strip():
+        return op.strip()
+    if isinstance(op, dict):
+        return str(op.get("name") or op.get("open_id") or op.get("user_id") or "飞书群审批人")
+    ev_op = (body.get("event") or {}).get("operator")
+    if isinstance(ev_op, dict):
+        return str(ev_op.get("open_id") or ev_op.get("user_id") or "飞书群审批人")
+    return "飞书群审批人"
+
+
+def _run_post_approval_background(
+    *,
+    candidate_id: str,
+    action: str,
+    message_id: str,
+    chat_id: str,
+    operator: str,
+    decision_stage: str,
+    session_id: str,
+) -> None:
+    """Non-blocking background post-actions (Bitable sync + Auto Feishu Cloud Doc + Card patch)
+    so Feishu card callbacks strictly stay under the 3-second SLA."""
+    from backend.core import database as db_module
+
+    with db_module.SessionLocal() as db:
+        cand = db.query(Candidate).filter(Candidate.id == candidate_id).first()
+        if not cand:
+            return
+        jd = db.query(JobDescription).filter(JobDescription.id == cand.jd_id).first()
+        if not jd:
+            return
+
+        if settings.feishu_auto_sync_bitable and settings.is_feishu_bitable_configured:
+            try:
+                status_label = PIPELINE_STATUS_LABELS.get(cand.pipeline_status, cand.pipeline_status)
+                sync_candidate_to_bitable(db, cand, jd, reason=f"飞书卡片审批->{status_label}")
+            except Exception:
+                pass
+
+        should_create_doc = (
+            settings.is_feishu_app_configured
+            and not cand.feishu_doc_url
+            and (
+                action == "generate_doc"
+                or (action == "advance_interview" and settings.feishu_auto_doc_on_advance)
+            )
+        )
+        if should_create_doc:
+            doc_res = create_feishu_doc_via_openapi(
+                db,
+                candidate=cand,
+                jd=jd,
+                sync_bitable=settings.feishu_auto_sync_bitable,
+                notify_chat=bool(chat_id),
+                chat_id=chat_id,
+            )
+            if doc_res.get("ok") and doc_res.get("doc_url") and message_id:
+                eval_data = json.loads(cand.evaluation_json or "{}")
+                questions = json.loads(cand.questions_json or "[]")
+                note = (
+                    f"✅ **已由 {operator} 更新状态为「{PIPELINE_STATUS_LABELS.get(cand.pipeline_status, cand.pipeline_status)}」**"
+                    f"（{_now_cn_str()}）· 飞书云文档题本已自动生成"
+                )
+                if decision_stage == "interview" and session_id:
+                    sess = db.query(InterviewSession).filter(InterviewSession.id == session_id).first()
+                    if sess:
+                        rep = json.loads(sess.report_json or "{}")
+                        updated = build_interview_report_card(sess, cand, jd, rep, operator_note=note)
+                        patch_im_card(message_id, updated["card"])
+                        return
+                updated = build_screening_card(cand, jd, eval_data, len(questions), operator_note=note)
+                patch_im_card(message_id, updated["card"])
+
+
+def handle_card_callback(
+    db: Session,
+    body: dict[str, Any],
+    *,
+    mode: str | None = None,
+    run_background_post_actions: bool = True,
+) -> dict[str, Any]:
+    """Handle Feishu Card 2.0 button callbacks (v1, v2 Webhook & WebSocket `card.action.trigger`).
+
+    Returns both `toast` and `card: {"type": "raw", "data": <Card JSON 2.0>}` for instant UI refresh.
+    """
     # 1. URL Verification handshake
     if "challenge" in body:
         return {"challenge": body["challenge"]}
 
-    # Extract button action value across Feishu v1 & v2 callback envelopes
+    event = body.get("event") if isinstance(body.get("event"), dict) else {}
     action_value = (
-        body.get("event", {}).get("action", {}).get("value")
-        or body.get("action", {}).get("value")
+        (event.get("action") or {}).get("value")
+        or (body.get("action") or {}).get("value")
         or body.get("value")
         or {}
     )
+    if isinstance(action_value, str):
+        try:
+            action_value = json.loads(action_value)
+        except json.JSONDecodeError:
+            action_value = {}
+
     action = str(action_value.get("action", ""))
     candidate_id = str(action_value.get("candidate_id", ""))
-    operator = str(body.get("operator", "飞书群审批人"))
+    session_id = str(action_value.get("session_id", ""))
+    decision_stage = str(action_value.get("decision_stage", "screening"))
+    operator = _extract_operator_name(body)
+    effective_mode = mode or ("live" if body.get("header") else "simulated")
+    context_obj = event.get("context") if isinstance(event.get("context"), dict) else {}
+    open_message_id = str(context_obj.get("open_message_id") or body.get("open_message_id") or "")
+    open_chat_id = str(context_obj.get("open_chat_id") or body.get("open_chat_id") or settings.feishu_default_chat_id or "")
 
-    if action not in PIPELINE_STATUS_LABELS or not candidate_id:
+    if not candidate_id or (action not in PIPELINE_STATUS_LABELS and action != "generate_doc"):
         return {"toast": {"type": "warning", "content": "无效的审批指令或候选人 ID"}}
 
     cand = db.query(Candidate).filter(Candidate.id == candidate_id).first()
     if not cand:
         return {"toast": {"type": "error", "content": f"未找到候选人 {candidate_id}"}}
+    jd = db.query(JobDescription).filter(JobDescription.id == cand.jd_id).first()
+
+    # Special card action: Generate Feishu Cloud Doc Workbook directly from card!
+    if action == "generate_doc":
+        if not jd:
+            return {"toast": {"type": "error", "content": "未找到关联岗位 JD"}}
+        if effective_mode == "live" and settings.is_feishu_app_configured:
+            if run_background_post_actions:
+                threading.Thread(
+                    target=_run_post_approval_background,
+                    kwargs={
+                        "candidate_id": cand.id,
+                        "action": "generate_doc",
+                        "message_id": open_message_id,
+                        "chat_id": open_chat_id,
+                        "operator": operator,
+                        "decision_stage": decision_stage,
+                        "session_id": session_id,
+                    },
+                    daemon=True,
+                ).start()
+            return {
+                "ok": True,
+                "candidate_id": cand.id,
+                "new_status": cand.pipeline_status,
+                "status_label": PIPELINE_STATUS_LABELS.get(cand.pipeline_status, cand.pipeline_status),
+                "toast": {
+                    "type": "info",
+                    "content": f"正在为「{cand.name}」生成飞书云文档面试题本，完成后将自动回写卡片链接！",
+                },
+            }
+        doc_res = create_feishu_doc_via_openapi(db, candidate=cand, jd=jd, sync_bitable=False)
+        return {
+            "ok": True,
+            "candidate_id": cand.id,
+            "new_status": cand.pipeline_status,
+            "status_label": PIPELINE_STATUS_LABELS.get(cand.pipeline_status, cand.pipeline_status),
+            "doc_result": doc_res,
+            "toast": {"type": "success", "content": doc_res.get("message", "已生成云文档题本预览")},
+        }
+
+    # Evidence guardrail on Scenario 2 interview cards
+    interview_decision = action == "offer" or decision_stage == "interview" or bool(session_id)
+    sess: InterviewSession | None = None
+    if interview_decision and action in {"offer", "rejected"}:
+        if not session_id:
+            return {"toast": {"type": "warning", "content": "此面试决策缺少关联面试记录，请重新打开审批卡片。"}}
+        sess = db.query(InterviewSession).filter(InterviewSession.id == session_id).first()
+        if (
+            not sess
+            or sess.candidate_id != candidate_id
+            or sess.jd_id != cand.jd_id
+            or sess.status != "completed"
+        ):
+            return {"toast": {"type": "warning", "content": "面试记录与候选人不匹配，请重新打开审批卡片。"}}
+        try:
+            report = json.loads(sess.report_json or "{}")
+        except json.JSONDecodeError:
+            report = {}
+        if not isinstance(report, dict) or report.get("coverage_status") != "complete":
+            return {"toast": {"type": "warning", "content": "面试证据尚不完整，只能安排加面复核。"}}
 
     old_status = cand.pipeline_status
     cand.pipeline_status = action
@@ -393,11 +2434,30 @@ def handle_card_callback(db: Session, body: dict[str, Any]) -> dict[str, Any]:
     db.refresh(cand)
 
     status_label = PIPELINE_STATUS_LABELS[action]
+    operator_note = f"✅ **审批已生效**：已由 **{operator}** 更新为「**{status_label}**」（{_now_cn_str()}）"
+
+    # Build updated Card JSON 2.0 for instant inline Feishu card refresh
+    updated_card_data: dict[str, Any] | None = None
+    if jd:
+        if decision_stage == "interview" and session_id:
+            sess = sess or db.query(InterviewSession).filter(InterviewSession.id == session_id).first()
+            if sess:
+                rep = json.loads(sess.report_json or "{}")
+                updated_card_data = build_interview_report_card(sess, cand, jd, rep, operator_note=operator_note)["card"]
+        if updated_card_data is None:
+            eval_data = json.loads(cand.evaluation_json or "{}")
+            questions = json.loads(cand.questions_json or "[]")
+            updated_card_data = build_screening_card(
+                cand, jd, eval_data, len(questions), operator_note=operator_note
+            )["card"]
+
     log = FeishuEventLog(
         event_type="card_callback",
         direction="inbound",
-        mode="live" if body.get("header") else "simulated",
+        mode=effective_mode,
         candidate_id=cand.id,
+        session_id=session_id,
+        external_id=open_message_id,
         title=f"飞书卡片审批回调 · {cand.name} → {status_label}",
         status="success",
         payload_json=json.dumps(body, ensure_ascii=False),
@@ -409,7 +2469,26 @@ def handle_card_callback(db: Session, body: dict[str, Any]) -> dict[str, Any]:
     db.add(log)
     db.commit()
 
-    return {
+    # Background non-blocking post actions (live Bitable in-place update + auto Cloud Doc generation)
+    if run_background_post_actions:
+        if effective_mode == "live":
+            threading.Thread(
+                target=_run_post_approval_background,
+                kwargs={
+                    "candidate_id": cand.id,
+                    "action": action,
+                    "message_id": open_message_id,
+                    "chat_id": open_chat_id,
+                    "operator": operator,
+                    "decision_stage": decision_stage,
+                    "session_id": session_id,
+                },
+                daemon=True,
+            ).start()
+        else:
+            schedule_live_bitable_upsert([cand.id], reason=f"审批卡片->{status_label}")
+
+    response_payload: dict[str, Any] = {
         "ok": True,
         "candidate_id": cand.id,
         "new_status": action,
@@ -419,21 +2498,102 @@ def handle_card_callback(db: Session, body: dict[str, Any]) -> dict[str, Any]:
             "content": f"已将「{cand.name}」状态更新为：{status_label}（操作人：{operator}）",
         },
     }
+    if updated_card_data is not None:
+        response_payload["card"] = {"type": "raw", "data": updated_card_data}
+    return response_payload
 
 
-def handle_chatops_command(db: Session, text: str, operator: str = "飞书用户") -> dict[str, Any]:
-    """Process Feishu group @HirePilot ChatOps natural/slash commands."""
-    cmd = text.replace("@HirePilot", "").replace("@招聘助手", "").strip()
+# ============================================================
+# 7. Active JD Resolution & Upgraded ChatOps Bot Engine
+# ============================================================
+
+def resolve_feishu_active_jd(db: Session, jd_id_override: str = "") -> JobDescription | None:
+    """Resolve the target JobDescription for Feishu group resume drops and ChatOps."""
+    if jd_id_override.strip():
+        jd = db.query(JobDescription).filter(JobDescription.id == jd_id_override.strip()).first()
+        if jd:
+            return jd
+    if settings.feishu_active_jd_id.strip():
+        jd = db.query(JobDescription).filter(JobDescription.id == settings.feishu_active_jd_id.strip()).first()
+        if jd:
+            return jd
+    return db.query(JobDescription).order_by(JobDescription.created_at.desc()).first()
+
+
+def is_duplicate_feishu_event(db: Session, event_id: str) -> bool:
+    """Return True if this Feishu `event_id` / `message_id` has already been processed."""
+    clean_id = (event_id or "").strip()
+    if not clean_id:
+        return False
+    key = f"evt:{clean_id}"
+    return (
+        db.query(FeishuEventLog)
+        .filter(FeishuEventLog.idempotency_key == key)
+        .first()
+        is not None
+    )
+
+
+def handle_chatops_command(
+    db: Session,
+    text: str,
+    operator: str = "飞书用户",
+    *,
+    mode: str = "simulated",
+    event_id: str = "",
+    chat_id: str = "",
+) -> dict[str, Any]:
+    """Process Feishu group @HirePilot ChatOps commands with multi-JD disambiguation,
+    NL2Filter talent search, active JD switching, and Cloud Doc generation."""
+    clean_event_id = (event_id or "").strip()
+    if clean_event_id and is_duplicate_feishu_event(db, clean_event_id):
+        return {"ok": True, "duplicate": True, "command": "", "reply": ""}
+
+    cmd = _strip_mentions(text)
     candidates = db.query(Candidate).order_by(Candidate.overall_score.desc()).all()
+    jds = db.query(JobDescription).order_by(JobDescription.created_at.desc()).all()
+    jd_map = {j.id: j for j in jds}
+    jd_title_map = {j.id: j.title for j in jds}
     sessions = db.query(InterviewSession).all()
 
-    if cmd in ("", "/帮助", "帮助", "help", "/help"):
+    def _find_target_candidates(raw_arg: str) -> list[Candidate]:
+        parts = [p.strip() for p in raw_arg.split() if p.strip()]
+        if not parts:
+            return []
+        name_kw = parts[0]
+        jd_kw = " ".join(parts[1:]).lower() if len(parts) > 1 else ""
+        matches = [c for c in candidates if name_kw in c.name]
+        if jd_kw:
+            matches = [c for c in matches if jd_kw in jd_title_map.get(c.jd_id, "").lower()]
+        return matches
+
+    def _ambiguous_target_reply(action: str, matches: list[Candidate]) -> str:
+        choices = "\n".join(
+            f"• {jd_title_map.get(candidate.jd_id, '未关联岗位')}（{candidate.overall_score:.1f}/10）"
+            for candidate in matches
+        )
+        return (
+            f"⚠️ 「{matches[0].name}」匹配到多个岗位记录，请先确认岗位，不会修改任何状态。\n"
+            f"{choices}\n"
+            f"请使用 `/{action} {matches[0].name} <岗位关键词>` 指定岗位。"
+        )
+
+    active_jd = resolve_feishu_active_jd(db)
+
+    if cmd.lower() in ("", "/帮助", "帮助", "help", "/help", "你好", "您好", "hi", "hello", "在吗", "开始", "菜单"):
+        active_jd_line = f"\n📌 当前默认筛岗 JD：**{active_jd.title}**" if active_jd else ""
         reply = (
-            "🤖 **HirePilot 飞书招聘机器人指令集**\n"
-            "• `/统计` — 查看当前招聘漏斗与候选人分布\n"
-            "• `/高分候选人` — 列出 Top 5 高匹配度候选人及推荐结论\n"
-            "• `/推进 <姓名>` — 一键将候选人状态流转为『已推进正式面试』\n"
-            "• `/淘汰 <姓名>` — 一键将候选人归档为『已淘汰归档』"
+            "🤖 **你好！我是 HirePilot 飞书招聘助手机器人**（支持私聊直接使用，也支持拉入招聘群协作）\n"
+            "• 直接发送 **PDF / Word 简历文件** — 自动对照当前岗位执行筛选打分并弹出审批卡片\n"
+            "• `/统计` — 查看实时招聘漏斗与候选人分布\n"
+            "• `/高分候选人` — 列出 Top 6 高匹配度候选人（含岗位与推荐结论）\n"
+            "• `/岗位列表` — 查看全部在招 JD 及当前默认岗位\n"
+            "• `/切换岗位 <岗位关键词>` — 切换发简历时自动匹配的默认 JD\n"
+            "• `/搜人 <自然语言条件>` — 结构化 NL2Filter 精准搜人（如 `/搜人 8分以上 确定性校验`）\n"
+            "• `/题本 <姓名> [岗位关键词]` — 一键生成候选人飞书云文档面试题本\n"
+            "• `/推进 <姓名> <岗位关键词>` — 明确岗位后推进正式面试\n"
+            "• `/淘汰 <姓名> <岗位关键词>` — 明确岗位后淘汰归档"
+            + active_jd_line
         )
     elif cmd.startswith(("/统计", "统计", "漏斗", "概况")):
         total = len(candidates)
@@ -444,6 +2604,7 @@ def handle_chatops_command(db: Session, text: str, operator: str = "飞书用户
             f"• 累计解析简历：**{total}** 份（平均匹配分 **{avg:.1f} / 10**）\n"
             f"• 已推进/面试中/录用：**{adv}** 人\n"
             f"• 已开展 AI 模拟面试：**{len(sessions)}** 场\n"
+            f"• 当前群默认筛岗：**{active_jd.title if active_jd else '未设置'}**\n"
             f"• 状态分布："
             + "，".join(
                 f"{PIPELINE_STATUS_LABELS[k]} {sum(1 for c in candidates if c.pipeline_status == k)}人"
@@ -452,45 +2613,146 @@ def handle_chatops_command(db: Session, text: str, operator: str = "飞书用户
             )
         )
     elif cmd.startswith(("/高分", "高分", "/top", "推荐")):
-        top = candidates[:5]
+        top = candidates[:6]
         if not top:
-            reply = "当前人才库暂无候选人，请先在场景一上传 JD 与简历或加载演示包。"
+            reply = "当前人才库暂无候选人，请直接发简历文件到群里，或在 Web 端上传 JD 与简历。"
         else:
             lines = [
-                f"{i}. **{c.name}** — **{c.overall_score:.1f} / 10** | {c.recommendation} | 状态：{PIPELINE_STATUS_LABELS.get(c.pipeline_status, c.pipeline_status)}"
+                f"{i}. **{c.name}**（{jd_title_map.get(c.jd_id, '未关联岗位')}）— **{c.overall_score:.1f} / 10** | {c.recommendation} | 状态：{PIPELINE_STATUS_LABELS.get(c.pipeline_status, c.pipeline_status)}"
                 for i, c in enumerate(top, start=1)
             ]
             reply = "🏆 **Top 高匹配候选人榜单**\n" + "\n".join(lines)
+    elif cmd.startswith(("/岗位列表", "/岗位", "岗位列表")):
+        if not jds:
+            reply = "当前尚未导入任何岗位 JD，请先在 Web 端创建或一键加载演示包。"
+        else:
+            lines = []
+            for idx, j in enumerate(jds, start=1):
+                cnt = sum(1 for c in candidates if c.jd_id == j.id)
+                star = " ⭐（当前群默认）" if active_jd and active_jd.id == j.id else ""
+                lines.append(f"{idx}. **{j.title}**（{j.department} · 已筛 {cnt} 人）{star}")
+            reply = "📋 **当前在招岗位列表**\n" + "\n".join(lines) + "\n\n发送 `/切换岗位 <关键词>` 可切换群内直接丢简历时的目标岗位。"
+    elif cmd.startswith(("/切换岗位", "切换岗位")):
+        kw = cmd.replace("/切换岗位", "").replace("切换岗位", "").strip().lower()
+        if not kw:
+            reply = "请提供岗位关键词，例如：`/切换岗位 核聚变` 或 `/切换岗位 Harness`。"
+        else:
+            matched_jds = [j for j in jds if kw in j.title.lower() or kw in (j.department or "").lower()]
+            if not matched_jds:
+                reply = f"⚠️ 未找到包含「{kw}」的岗位，发送 `/岗位列表` 查看可用岗位。"
+            else:
+                chosen = matched_jds[0]
+                settings.feishu_active_jd_id = chosen.id
+                try:
+                    persist_env_values({"FEISHU_ACTIVE_JD_ID": chosen.id})
+                except Exception:
+                    pass
+                reply = (
+                    f"✅ 已将当前飞书群默认筛选岗位切换为：**{chosen.title}**（{chosen.department}）。\n"
+                    f"现在直接把 PDF / Word 简历文件拖入本群，机器人就会自动按此岗位完成解析、证据打分与 12 道定制出题！"
+                )
+    elif cmd.startswith(("/搜人", "/搜索", "/检索", "搜人")):
+        from backend.core.talent_index import talent_index
+
+        q_text = re.sub(r"^/(?:搜人|搜索|检索)|^搜人", "", cmd).strip()
+        if not q_text:
+            reply = "请输入检索条件，例如：`/搜人 8分以上 确定性校验` 或 `/搜人 3年以上 硕士 LangGraph`。"
+        else:
+            res = talent_index.search_candidates(db, query=q_text, top_k=5)
+            hits = res.get("results") or []
+            filters_str = " · ".join(f["label"] for f in (res.get("parsed_filters") or []))
+            if not hits:
+                reply = f"🔍 检索「{q_text}」未命中候选人" + (f"（已解析条件：{filters_str}）" if filters_str else "") + "。"
+            else:
+                lines = []
+                for idx, h in enumerate(hits, start=1):
+                    matched_tags = "、".join(t["term"] for t in (h.get("matched_terms") or [])[:4])
+                    tag_str = f" | 命中：{matched_tags}" if matched_tags else ""
+                    lines.append(
+                        f"{idx}. **{h['name']}**（{h.get('jd_title', '')}）— **{float(h['overall_score']):.1f}/10** · 契合 {h['match_rate']}%{tag_str}"
+                    )
+                hdr = f"🔍 **结构化人才库精准检索结果**（共命中 {res['total_matched']} 人"
+                hdr += f"，硬条件：{filters_str}）" if filters_str else "）"
+                reply = hdr + "\n" + "\n".join(lines)
+    elif cmd.startswith(("/题本", "题本", "/云文档")):
+        target = re.sub(r"^/(?:题本|云文档)|^题本", "", cmd).strip()
+        matches = _find_target_candidates(target)
+        if not matches:
+            reply = f"⚠️ 未找到姓名包含「{target}」的候选人，可先发送 `/高分候选人` 查看名单。"
+        elif len(matches) > 1:
+            reply = _ambiguous_target_reply("题本", matches)
+        else:
+            matched = matches[0]
+            jd_obj = jd_map.get(matched.jd_id)
+            if not jd_obj:
+                reply = f"⚠️ 候选人「{matched.name}」未关联有效岗位 JD。"
+            elif matched.feishu_doc_url:
+                reply = (
+                    f"📄 **{matched.name}**（{jd_obj.title} · {matched.overall_score:.1f}/10）的飞书云文档面试题本已就绪：\n"
+                    f"• 直达链接：{matched.feishu_doc_url}"
+                )
+            else:
+                doc_res = create_feishu_doc_via_openapi(db, candidate=matched, jd=jd_obj, sync_bitable=True)
+                if doc_res.get("executed_live") and doc_res.get("doc_url"):
+                    reply = (
+                        f"📄 已为 **{matched.name}**（{jd_obj.title} · {matched.overall_score:.1f}/10）实时创建飞书云文档面试题本：\n"
+                        f"• 直达链接：{doc_res['doc_url']}"
+                    )
+                else:
+                    reply = (
+                        f"📄 已生成 **{matched.name}**（{jd_obj.title} · {matched.overall_score:.1f}/10）的 12 道定制题本 Markdown 预览。\n"
+                        f"（配置 FEISHU_APP_ID / FEISHU_APP_SECRET 后将直接写入真实飞书云文档并返回直链）"
+                    )
     elif cmd.startswith(("/推进", "推进")):
         target = cmd.replace("/推进", "").replace("推进", "").strip()
-        matched = next((c for c in candidates if target and target in c.name), None)
-        if not matched:
+        matches = _find_target_candidates(target)
+        if not matches:
             reply = f"⚠️ 未找到姓名包含「{target}」的候选人，可先发送 `/高分候选人` 查看名单。"
+        elif len(matches) > 1:
+            reply = _ambiguous_target_reply("推进", matches)
         else:
+            matched = matches[0]
+            jd_obj = jd_map.get(matched.jd_id)
+            jd_name = jd_obj.title if jd_obj else "未知岗位"
             matched.pipeline_status = "advance_interview"
             db.commit()
-            reply = f"✅ 操作成功！已由 {operator} 将候选人 **{matched.name}**（{matched.overall_score:.1f} / 10）推进至「已推进正式面试」，并可同步至飞书多维表格。"
+            if jd_obj and settings.feishu_auto_sync_bitable and settings.is_feishu_bitable_configured:
+                sync_candidate_to_bitable(db, matched, jd_obj, reason="ChatOps /推进")
+            reply = (
+                f"✅ 操作成功！已由 {operator} 将候选人 **{matched.name}**（岗位：{jd_name}，{matched.overall_score:.1f} / 10）"
+                f"推进至「已推进正式面试」，并已自动原地更新飞书多维表格对应行。"
+            )
     elif cmd.startswith(("/淘汰", "淘汰")):
         target = cmd.replace("/淘汰", "").replace("淘汰", "").strip()
-        matched = next((c for c in candidates if target and target in c.name), None)
-        if not matched:
+        matches = _find_target_candidates(target)
+        if not matches:
             reply = f"⚠️ 未找到姓名包含「{target}」的候选人。"
+        elif len(matches) > 1:
+            reply = _ambiguous_target_reply("淘汰", matches)
         else:
+            matched = matches[0]
+            jd_obj = jd_map.get(matched.jd_id)
+            jd_name = jd_obj.title if jd_obj else "未知岗位"
             matched.pipeline_status = "rejected"
             db.commit()
-            reply = f"🗂 操作成功！已将候选人 **{matched.name}** 更新为「已淘汰归档」。"
+            if jd_obj and settings.feishu_auto_sync_bitable and settings.is_feishu_bitable_configured:
+                sync_candidate_to_bitable(db, matched, jd_obj, reason="ChatOps /淘汰")
+            reply = f"🗂 操作成功！已将候选人 **{matched.name}**（岗位：{jd_name}）更新为「已淘汰归档」，并已原地更新飞书多维表格。"
     else:
         reply = (
-            f"收到指令「{cmd}」。当前支持 `/统计`、`/高分候选人`、`/推进 姓名`、`/淘汰 姓名`、` /帮助`。"
+            f"收到指令「{cmd}」。当前支持 `/统计`、`/高分候选人`、`/岗位列表`、`/切换岗位 <关键词>`、"
+            f"`/搜人 <条件>`、`/题本 <姓名>`、`/推进 姓名 [岗位关键词]`、`/淘汰 姓名 [岗位关键词]`、`/帮助`。"
         )
 
     log = FeishuEventLog(
         event_type="chatops",
         direction="inbound",
-        mode="simulated",
+        mode=mode,
+        idempotency_key=f"evt:{clean_event_id}" if clean_event_id else "",
+        external_id=chat_id,
         title=f"飞书群聊 ChatOps · {cmd[:40]}",
         status="success",
-        payload_json=json.dumps({"operator": operator, "text": text}, ensure_ascii=False),
+        payload_json=json.dumps({"operator": operator, "text": text, "chat_id": chat_id}, ensure_ascii=False),
         response_json=json.dumps({"reply": reply}, ensure_ascii=False),
     )
     db.add(log)

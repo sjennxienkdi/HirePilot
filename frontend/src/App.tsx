@@ -47,7 +47,7 @@ export default function App() {
     }, 4500);
   }, []);
 
-  const refreshAll = useCallback(async () => {
+  const refreshAll = useCallback(async (preferredJdId?: string, preferredCandidateId?: string) => {
     try {
       const [dash, jdRes, candRes, personaRes, sessRes] = await Promise.all([
         api.getDashboard(),
@@ -62,12 +62,20 @@ export default function App() {
       setPersonas(personaRes.personas);
       setSessions(sessRes.items);
 
-      if (!selectedJdId && jdRes.items.length > 0) {
-        setSelectedJdId(jdRes.items[0].id);
-      }
-      if (!selectedCandidateId && candRes.items.length > 0) {
-        setSelectedCandidateId(candRes.items[0].id);
-      }
+      const preferredJd =
+        jdRes.items.find((jd) => jd.id === preferredJdId)?.id ||
+        jdRes.items.find((jd) => jd.id === selectedJdId)?.id ||
+        jdRes.items.find((jd) => jd.candidate_count > 0)?.id ||
+        jdRes.items[0]?.id ||
+        '';
+      const candidatesForJd = candRes.items.filter((candidate) => candidate.jd_id === preferredJd);
+      const preferredCandidate =
+        candidatesForJd.find((candidate) => candidate.id === preferredCandidateId)?.id ||
+        candidatesForJd.find((candidate) => candidate.id === selectedCandidateId)?.id ||
+        candidatesForJd[0]?.id ||
+        '';
+      if (preferredJd !== selectedJdId) setSelectedJdId(preferredJd);
+      if (preferredCandidate !== selectedCandidateId) setSelectedCandidateId(preferredCandidate);
     } catch (err: any) {
       showToast(err.message || '加载数据失败，请确认后端服务已启动', 'error');
     } finally {
@@ -79,14 +87,14 @@ export default function App() {
     refreshAll();
   }, []);
 
+  useEffect(() => {
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }, [activeTab]);
+
   const handleLoadSamples = async () => {
     try {
       const res = await api.loadDemoSamples();
-      setSelectedJdId(res.jd.id);
-      if (res.candidates.length > 0) {
-        setSelectedCandidateId(res.candidates[0].id);
-      }
-      await refreshAll();
+      await refreshAll(res.jd.id, res.candidates[0]?.id);
       showToast(
         res.newly_created > 0
           ? `演示包加载成功！已真实解析 ${res.newly_created} 份 PDF/Word 简历并生成 12 道定制题与飞书审批卡片`
@@ -115,7 +123,7 @@ export default function App() {
     {
       id: 'feishu',
       label: '飞书协同中心',
-      badge: '加分项',
+      badge: '主线',
       icon: Send,
     },
     { id: 'settings', label: '模型与 Prompt', icon: Settings },
@@ -190,7 +198,7 @@ export default function App() {
             </span>
           </div>
           <p className="mt-1.5 text-[11px] leading-relaxed text-slate-500">
-            人才索引：SQLite 结构化关系库 + NL2Filter
+            人才库引擎：结构化精准检索
           </p>
           <button
             onClick={() => setActiveTab('settings')}
@@ -259,7 +267,7 @@ export default function App() {
               onSelectJd={(id) => {
                 setSelectedJdId(id);
                 const first = candidates.find((c) => c.jd_id === id);
-                if (first) setSelectedCandidateId(first.id);
+                setSelectedCandidateId(first?.id || '');
               }}
               onSelectCandidate={setSelectedCandidateId}
               onRefresh={refreshAll}
@@ -287,7 +295,7 @@ export default function App() {
           )}
 
           {activeTab === 'feishu' && (
-            <FeishuHubView onRefreshGlobal={refreshAll} onToast={showToast} />
+            <FeishuHubView jds={jds} onRefreshGlobal={refreshAll} onToast={showToast} />
           )}
 
           {activeTab === 'settings' && (

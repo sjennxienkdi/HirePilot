@@ -26,9 +26,12 @@ from pypdf import PdfReader
 from backend.core.config import settings
 
 try:
-    import fitz  # PyMuPDF
+    import pymupdf as fitz  # PyMuPDF (>=1.24 recommended import)
 except ImportError:
-    fitz = None
+    try:
+        import fitz  # type: ignore[no-redef]
+    except ImportError:
+        fitz = None
 
 
 MAX_FILE_SIZE_BYTES = 15 * 1024 * 1024  # 15 MB

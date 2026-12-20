@@ -12,14 +12,43 @@ Security defaults:
 from __future__ import annotations
 
 import hmac
+import re
+import threading
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 from pydantic import BaseModel, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 BASE_DIR = Path(__file__).resolve().parent.parent.parent
 DATA_DIR = BASE_DIR / "data"
+ENV_FILE_PATH = BASE_DIR / ".env"
+_ENV_WRITE_LOCK = threading.Lock()
+
+# Strict allowlist of runtime settings that may be persisted to local `.env` from Web UI.
+# Server security gates (`API_ACCESS_TOKEN`, `ENABLE_LIVE_FEISHU_CLI_WRITES`,
+# `FEISHU_VERIFICATION_TOKEN`, `APP_HOST`) are intentionally EXCLUDED.
+FIELD_TO_ENV_KEY: dict[str, str] = {
+    "demo_mode": "DEMO_MODE",
+    "llm_provider": "LLM_PROVIDER",
+    "llm_api_key": "LLM_API_KEY",
+    "llm_base_url": "LLM_BASE_URL",
+    "llm_model": "LLM_MODEL",
+    "llm_temperature": "LLM_TEMPERATURE",
+    "feishu_webhook_url": "FEISHU_WEBHOOK_URL",
+    "feishu_webhook_secret": "FEISHU_WEBHOOK_SECRET",
+    "feishu_app_id": "FEISHU_APP_ID",
+    "feishu_app_secret": "FEISHU_APP_SECRET",
+    "feishu_default_chat_id": "FEISHU_DEFAULT_CHAT_ID",
+    "feishu_enable_ws": "FEISHU_ENABLE_WS",
+    "feishu_auto_doc_on_advance": "FEISHU_AUTO_DOC_ON_ADVANCE",
+    "feishu_auto_sync_bitable": "FEISHU_AUTO_SYNC_BITABLE",
+    "feishu_active_jd_id": "FEISHU_ACTIVE_JD_ID",
+    "feishu_bitable_app_token": "FEISHU_BITABLE_APP_TOKEN",
+    "feishu_bitable_table_id": "FEISHU_BITABLE_TABLE_ID",
+    "enable_edge_tts": "ENABLE_EDGE_TTS",
+}
+ALLOWED_PERSIST_ENV_KEYS: frozenset[str] = frozenset(FIELD_TO_ENV_KEY.values())
 
 
 class Settings(BaseSettings):
@@ -47,19 +76,10 @@ class Settings(BaseSettings):
     llm_timeout: int = Field(default=60, alias="LLM_TIMEOUT")
     llm_max_retries: int = Field(default=3, alias="LLM_MAX_RETRIES")
 
-    # Embedding (optional; falls back to local bilingual hashing vectorizer)
-    embedding_api_key: str = Field(default="", alias="EMBEDDING_API_KEY")
-    embedding_base_url: str = Field(default="", alias="EMBEDDING_BASE_URL")
-    embedding_model: str = Field(default="", alias="EMBEDDING_MODEL")
-
-    # Storage
+    # Storage (SQLite single-source-of-truth + uploads + TTS cache)
     database_url: str = Field(
         default=f"sqlite:///{(DATA_DIR / 'hirepilot.db').as_posix()}",
         alias="DATABASE_URL",
-    )
-    chroma_persist_dir: str = Field(
-        default=str(DATA_DIR / "chroma_db"),
-        alias="CHROMA_PERSIST_DIR",
     )
     upload_dir: str = Field(
         default=str(DATA_DIR / "uploads"),
@@ -71,6 +91,11 @@ class Settings(BaseSettings):
     feishu_webhook_secret: str = Field(default="", alias="FEISHU_WEBHOOK_SECRET")
     feishu_app_id: str = Field(default="", alias="FEISHU_APP_ID")
     feishu_app_secret: str = Field(default="", alias="FEISHU_APP_SECRET")
+    feishu_default_chat_id: str = Field(default="", alias="FEISHU_DEFAULT_CHAT_ID")
+    feishu_enable_ws: bool = Field(default=True, alias="FEISHU_ENABLE_WS")
+    feishu_auto_doc_on_advance: bool = Field(default=True, alias="FEISHU_AUTO_DOC_ON_ADVANCE")
+    feishu_auto_sync_bitable: bool = Field(default=True, alias="FEISHU_AUTO_SYNC_BITABLE")
+    feishu_active_jd_id: str = Field(default="", alias="FEISHU_ACTIVE_JD_ID")
     feishu_verification_token: str = Field(default="", alias="FEISHU_VERIFICATION_TOKEN")
     feishu_bitable_app_token: str = Field(default="", alias="FEISHU_BITABLE_APP_TOKEN")
     feishu_bitable_table_id: str = Field(default="", alias="FEISHU_BITABLE_TABLE_ID")
@@ -88,7 +113,7 @@ class Settings(BaseSettings):
 
     def ensure_dirs(self) -> None:
         """Create required runtime data directories."""
-        for p in [DATA_DIR, Path(self.chroma_persist_dir), Path(self.upload_dir), DATA_DIR / "tts_cache"]:
+        for p in [DATA_DIR, Path(self.upload_dir), DATA_DIR / "tts_cache"]:
             p.mkdir(parents=True, exist_ok=True)
 
     @property
@@ -102,6 +127,14 @@ class Settings(BaseSettings):
     @property
     def is_loopback_host(self) -> bool:
         return self.app_host.strip() in {"127.0.0.1", "localhost", "::1"}
+
+    @property
+    def is_feishu_app_configured(self) -> bool:
+        return bool(self.feishu_app_id.strip() and self.feishu_app_secret.strip())
+
+    @property
+    def is_feishu_app_bot_ready(self) -> bool:
+        return self.is_feishu_app_configured and bool(self.feishu_default_chat_id.strip())
 
     @property
     def is_feishu_webhook_configured(self) -> bool:
@@ -139,6 +172,11 @@ class RuntimeConfigUpdate(BaseModel):
     feishu_webhook_secret: Optional[str] = None
     feishu_app_id: Optional[str] = None
     feishu_app_secret: Optional[str] = None
+    feishu_default_chat_id: Optional[str] = None
+    feishu_enable_ws: Optional[bool] = None
+    feishu_auto_doc_on_advance: Optional[bool] = None
+    feishu_auto_sync_bitable: Optional[bool] = None
+    feishu_active_jd_id: Optional[str] = None
     feishu_bitable_app_token: Optional[str] = None
     feishu_bitable_table_id: Optional[str] = None
     enable_edge_tts: Optional[bool] = None
@@ -172,8 +210,8 @@ PROVIDER_PRESETS = {
     },
     "custom": {
         "label": "自定义 OpenAI 兼容网关",
-        "base_url": "http://127.0.0.1:3425/v1",
-        "models": ["auto/deepseek-v4.1-flash"],
+        "base_url": "https://api.openai.com/v1",
+        "models": ["gpt-4o-mini", "deepseek-chat", "qwen-plus"],
     },
 }
 
@@ -182,12 +220,73 @@ settings = Settings()
 settings.ensure_dirs()
 
 
-def update_runtime_settings(patch: RuntimeConfigUpdate) -> Settings:
-    """Apply safe in-memory settings overrides without modifying `.env` or security gates."""
+def _format_env_value(value: Any) -> str:
+    """Format a safe single-line `.env` value (blocks newline injection)."""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    raw = str("" if value is None else value).replace("\r", "").replace("\n", "").strip()
+    if not raw:
+        return ""
+    if any(ch in raw for ch in (" ", "#", '"', "'", "\t")):
+        escaped = raw.replace("\\", "\\\\").replace('"', '\\"')
+        return f'"{escaped}"'
+    return raw
+
+
+def persist_env_values(env_updates: dict[str, Any]) -> list[str]:
+    """Atomically upsert allowlisted keys into local `.env` while preserving comments & formatting."""
+    filtered = {k: _format_env_value(v) for k, v in env_updates.items() if k in ALLOWED_PERSIST_ENV_KEYS}
+    if not filtered:
+        return []
+
+    with _ENV_WRITE_LOCK:
+        target = ENV_FILE_PATH
+        if target.exists():
+            lines = target.read_text(encoding="utf-8").splitlines()
+        else:
+            example = BASE_DIR / ".env.example"
+            lines = example.read_text(encoding="utf-8").splitlines() if example.exists() else []
+
+        remaining = dict(filtered)
+        updated_lines: list[str] = []
+        key_re = re.compile(r"^\s*([A-Z0-9_]+)\s*=")
+
+        for line in lines:
+            m = key_re.match(line)
+            if m and m.group(1) in remaining:
+                key = m.group(1)
+                updated_lines.append(f"{key}={remaining.pop(key)}")
+            else:
+                updated_lines.append(line)
+
+        if remaining:
+            if updated_lines and updated_lines[-1].strip():
+                updated_lines.append("")
+            for key, val in remaining.items():
+                updated_lines.append(f"{key}={val}")
+
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = target.with_suffix(target.suffix + ".tmp")
+        tmp_path.write_text("\n".join(updated_lines) + "\n", encoding="utf-8")
+        tmp_path.replace(target)
+
+    return sorted(filtered.keys())
+
+
+def update_runtime_settings(patch: RuntimeConfigUpdate, *, persist: bool = True) -> Settings:
+    """Hot-apply safe settings overrides in memory and persist allowlisted keys into local `.env`."""
     data = patch.model_dump(exclude_none=True)
+    env_updates: dict[str, Any] = {}
     for key, value in data.items():
         if hasattr(settings, key):
             setattr(settings, key, value)
+            if key in FIELD_TO_ENV_KEY:
+                env_updates[FIELD_TO_ENV_KEY[key]] = value
+    if persist and env_updates:
+        try:
+            persist_env_values(env_updates)
+        except Exception:
+            pass
     return settings
 
 

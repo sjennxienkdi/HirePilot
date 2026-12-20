@@ -17,6 +17,8 @@ export interface JobDescriptionItem {
   department: string;
   raw_text: string;
   parsed: ParsedJD;
+  custom_weights?: Record<string, number>;
+  has_custom_weights?: boolean;
   source_filename: string;
   candidate_count: number;
   created_at: string;
@@ -64,6 +66,8 @@ export interface InterviewQuestion {
   expected_good_answer: string;
   scoring_rubric: string;
   follow_up_hint: string;
+  hr_rating?: 'up' | 'down';
+  hr_feedback_note?: string;
 }
 
 export interface HarnessStepTrace {
@@ -107,23 +111,30 @@ export interface CandidateItem {
   years_experience: number;
   education_level: string;
   source_filename: string;
+  has_original_file?: boolean;
+  jd_title?: string;
   parsed: ParsedResume;
   evaluation: MatchingEvaluation;
   questions: InterviewQuestion[];
   harness_trace: HarnessStepTrace[];
   overall_score: number;
+  hr_calibrated_score?: number | null;
+  hr_decision?: string;
+  hr_note?: string;
   semantic_similarity: number;
   grounding_rate: number;
   recommendation: string;
   pipeline_status: string;
   pipeline_status_label: string;
   feishu_record_id: string;
+  feishu_doc_url?: string;
+  feishu_doc_token?: string;
   raw_text?: string;
   created_at: string;
 }
 
 export interface InterviewerPersona {
-  id: 'strict_cto' | 'warm_hr' | 'sharp_architect' | 'product_vp';
+  id: 'strict_cto' | 'warm_hr' | 'sharp_architect' | 'product_vp' | 'fusion_lead';
   name: string;
   title: string;
   badge: string;
@@ -157,6 +168,8 @@ export interface TranscriptMessage {
 export interface InterviewEvaluationReport {
   overall_score: number;
   hiring_recommendation: string;
+  coverage_status?: 'complete' | 'partial' | 'insufficient';
+  evidence_note?: string;
   executive_summary: string;
   dimensions: {
     dimension: string;
@@ -174,6 +187,7 @@ export interface InterviewEvaluationReport {
 export interface InterviewSessionItem {
   id: string;
   jd_id: string;
+  jd_title?: string;
   candidate_id: string;
   candidate_name: string;
   persona_id: string;
@@ -182,12 +196,37 @@ export interface InterviewSessionItem {
   current_turn: number;
   max_turns: number;
   transcript: TranscriptMessage[];
+  state?: {
+    flywheel_active?: boolean;
+    flywheel_signals?: number;
+    [key: string]: any;
+  };
   report: InterviewEvaluationReport | null;
   harness_trace: HarnessStepTrace[];
   overall_score: number;
   recommendation: string;
   created_at: string;
   completed_at: string | null;
+}
+
+export interface FeishuWsStatus {
+  sdk_available: boolean;
+  enabled: boolean;
+  app_configured: boolean;
+  state: 'disabled' | 'starting' | 'connected' | 'reconnecting' | 'error' | 'stopped' | string;
+  connected: boolean;
+  app_id_active: string;
+  connected_at: string;
+  last_event_at: string;
+  events_received: number;
+  last_error: string;
+}
+
+export interface FeishuChatItem {
+  chat_id: string;
+  name: string;
+  description?: string;
+  chat_status?: string;
 }
 
 export interface FeishuEventLogItem {
@@ -218,6 +257,54 @@ export interface TalentIndexStats {
   locations?: { label: string; count: number }[];
 }
 
+export interface FlywheelInsights {
+  jd_id: string | null;
+  jd_title: string;
+  flywheel_active: boolean;
+  flywheel_stage: string;
+  total_signals: number;
+  total_calibrations: number;
+  total_question_ratings: number;
+  question_upvotes: number;
+  question_downvotes: number;
+  ai_hr_agreement_rate: number | null;
+  avg_score_delta: number;
+  has_custom_weights: boolean;
+  active_weights: Record<string, number>;
+  recommended_weights: Record<string, number>;
+  weight_rationale: string;
+  preference_rules: {
+    candidate_name: string;
+    ai_score: number;
+    hr_score: number | null;
+    hr_decision: string;
+    note: string;
+    created_at: string;
+  }[];
+  liked_questions: { question_text: string; note: string; candidate_name: string }[];
+  disliked_questions: { question_text: string; note: string; candidate_name: string }[];
+}
+
+export interface ScreeningStreamEvent {
+  type: 'init' | 'file_start' | 'stage' | 'candidate_done' | 'file_error' | 'complete';
+  total_files?: number;
+  filenames?: string[];
+  flywheel_active?: boolean;
+  index?: number;
+  total?: number;
+  filename?: string;
+  node?: string;
+  label?: string;
+  step?: number;
+  candidate?: CandidateItem;
+  error?: string;
+  jd_id?: string;
+  processed_count?: number;
+  error_count?: number;
+  candidates?: CandidateItem[];
+  errors?: { filename: string; error: string }[];
+}
+
 export interface DashboardData {
   metrics: {
     total_jds: number;
@@ -229,6 +316,7 @@ export interface DashboardData {
     avg_match_score: number;
     avg_grounding_rate: number;
     feishu_events_count: number;
+    flywheel_signals?: number;
   };
   pipeline_distribution: { status: string; label: string; count: number }[];
   top_candidates: CandidateItem[];
@@ -236,6 +324,7 @@ export interface DashboardData {
   recent_feishu_logs: FeishuEventLogItem[];
   talent_index?: TalentIndexStats;
   vector_store: TalentIndexStats;
+  flywheel?: FlywheelInsights;
   demo_mode: boolean;
 }
 
@@ -250,6 +339,8 @@ export interface TalentSearchHit {
   name: string;
   jd_id: string;
   jd_title?: string;
+  source_filename?: string;
+  created_at?: string;
   current_title?: string;
   education_level?: string;
   years_experience?: number;

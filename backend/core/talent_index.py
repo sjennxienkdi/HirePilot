@@ -56,6 +56,7 @@ SYNONYM_GROUPS: list[tuple[str, ...]] = [
     ("prompt", "提示词", "prompt registry", "eval", "benchmark", "评测", "回归", "防幻觉", "结构化输出"),
     ("design_pm", "建筑学", "室内设计", "景观设计", "全屋定制", "装修", "酷家乐", "comfyui", "设计作品集", "审美", "产品经理"),
     ("game_trade", "游戏资产", "估值", "动态定价", "交易撮合", "供需匹配", "议价", "反欺诈", "风控"),
+    ("fusion_rd", "可控核聚变", "核聚变", "聚变装置", "托卡马克", "等离子体", "磁体", "真空", "诊断控制", "实验数据", "科研", "工业制造", "能源", "硬件研发", "图纸"),
 ]
 
 # Build reverse lookup: term -> small cluster of closely related synonyms
@@ -83,8 +84,19 @@ _TIGHT_SYNONYMS: dict[str, set[str]] = {
     "trace": {"可观测", "langsmith"},
     "提示词": {"prompt"},
     "prompt": {"提示词"},
-    "评测": {"eval", "benchmark"},
-    "eval": {"评测", "benchmark"},
+    "评测": {"eval", "benchmark", "ragas"},
+    "eval": {"评测", "benchmark", "ragas"},
+    "benchmark": {"评测", "eval", "ragas"},
+    "防幻觉": {"幻觉", "溯源", "校验", "harness", "grounding"},
+    "幻觉": {"防幻觉", "溯源"},
+    "结构化输出": {"pydantic", "json schema", "structured output", "schema", "确定性校验"},
+    "结构化信息抽取": {"结构化", "实体", "抽取", "提取"},
+    "多轮对话记忆": {"记忆", "memory", "长短期记忆", "滑动窗口", "上下文"},
+    "记忆": {"memory", "长短期记忆", "滑动窗口"},
+    "数据飞轮": {"badcase", "回流", "闭环", "迭代", "评测"},
+    "端到端": {"0-1", "0 到 1", "从 0 到 1", "全流程", "落地"},
+    "核聚变": {"可控核聚变", "聚变", "托卡马克", "等离子体"},
+    "可控核聚变": {"核聚变", "聚变", "托卡马克"},
     "golang": {"go"},
     "nodejs": {"node.js"},
     "node.js": {"nodejs"},
@@ -292,6 +304,130 @@ def _contains_term(haystack_lower: str, term: str) -> str | None:
     return None
 
 
+def _decompose_skill_phrase(skill_phrase: str) -> tuple[list[str], list[str]]:
+    """Split a composite Live-LLM JD skill phrase into (parenthetical_options, atomic_terms).
+
+    Example:
+        "多智能体编排（LangGraph / Function Calling / MCP）"
+        -> options=['langgraph', 'function calling', 'mcp'], atomic=['多智能体编排', '多智能体', '编排', ...]
+    """
+    raw = (skill_phrase or "").strip()
+    if not raw:
+        return [], []
+
+    # Extract explicit OR-alternatives inside parentheses: e.g. （A / B / C） or (A/B)
+    options: list[str] = []
+    for m in re.finditer(r"[（(]([^）)]{2,120})[）)]", raw):
+        inner = m.group(1)
+        for part in re.split(r"[/|、,，;；]|(?:\s+or\s+)|(?:或)", inner, flags=re.IGNORECASE):
+            cleaned = part.strip().lower()
+            if len(cleaned) >= 2 and cleaned not in STOP_WORDS:
+                options.append(cleaned)
+
+    # Also treat top-level slash-separated items as alternatives (e.g. "飞书开放平台 / lark-cli")
+    stripped_parens = re.sub(r"[（(][^）)]*[）)]", " ", raw)
+    if "/" in stripped_parens or "／" in stripped_parens:
+        for part in re.split(r"[/／|]", stripped_parens):
+            cleaned = part.strip().lower()
+            if len(cleaned) >= 2 and cleaned not in STOP_WORDS:
+                options.append(cleaned)
+
+    # Extract atomic tokens from the full phrase (splitting compound Chinese clauses on 与/和/及/的/与/构建/设计/机制/治理/编排)
+    normalized_for_terms = re.sub(r"(构建|设计|机制|治理|体系|框架|能力|落地|交付|梳理|生产|应用|开放平台)", " ", raw)
+    normalized_for_terms = re.sub(r"[与和及的到在]+", " ", normalized_for_terms)
+    atomic = _extract_terms(normalized_for_terms)
+    # Keep high-signal multi-word terms from original phrase too
+    for tok in _extract_terms(raw):
+        if tok not in atomic:
+            atomic.append(tok)
+
+    # Deduplicate options preserving order
+    uniq_options = list(dict.fromkeys(options))
+    uniq_atomic = [t for t in dict.fromkeys(atomic) if t not in {"mvp", "llm"} or len(atomic) <= 2]
+    if not uniq_atomic:
+        uniq_atomic = list(dict.fromkeys(atomic))
+    return uniq_options, uniq_atomic
+
+
+def _split_required_skill_clauses(skill_phrase: str) -> list[str]:
+    """Split conjunctions outside parentheses while preserving parenthetical alternatives."""
+    clauses: list[str] = []
+    start = 0
+    depth = 0
+    index = 0
+    conjunctions = ("并且", "以及", "与", "和", "及")
+    while index < len(skill_phrase):
+        char = skill_phrase[index]
+        if char in "（(":
+            depth += 1
+        elif char in "）)":
+            depth = max(0, depth - 1)
+        if depth == 0:
+            conjunction = next((item for item in conjunctions if skill_phrase.startswith(item, index)), None)
+            if conjunction:
+                clause = skill_phrase[start:index].strip(" ，,、;；")
+                if clause:
+                    clauses.append(clause)
+                index += len(conjunction)
+                start = index
+                continue
+        index += 1
+    final_clause = skill_phrase[start:].strip(" ，,、;；")
+    if final_clause:
+        clauses.append(final_clause)
+    return clauses
+
+
+def skill_phrase_search_terms(skill_phrase: str) -> list[str]:
+    """Return useful lexical terms for searching evidence for a composite skill phrase."""
+    options, atomic = _decompose_skill_phrase(skill_phrase)
+    return list(dict.fromkeys([*options, *atomic]))
+
+
+def _score_skill_segment(haystack_lower: str, skill_phrase: str) -> float:
+    if not haystack_lower or not (skill_phrase or "").strip():
+        return 0.0
+
+    # 1. Exact atomic/synonym match
+    if _contains_term(haystack_lower, skill_phrase):
+        return 1.0
+
+    options, atomic = _decompose_skill_phrase(skill_phrase)
+
+    # 2. Alternatives inside a single requirement count as one capability.
+    if options:
+        opt_hits = sum(1 for opt in options if _contains_term(haystack_lower, opt))
+        if opt_hits >= 1:
+            non_opt_atomic = [t for t in atomic if t not in options]
+            prefix_hit = any(_contains_term(haystack_lower, t) for t in non_opt_atomic)
+            if opt_hits >= 2 or prefix_hit or len(options) <= 2:
+                return 1.0
+            return 0.85
+
+    # 3. Decomposed atomic token overlap (for composite Chinese/English JD requirements)
+    if not atomic:
+        return 0.0
+    hits = [t for t in atomic if _contains_term(haystack_lower, t)]
+    if not hits:
+        return 0.0
+    ratio = len(hits) / len(atomic)
+    if ratio >= 0.5 or len(hits) >= 2:
+        return 1.0
+    # Single sub-token match on a multi-token composite phrase gets calibrated partial credit
+    return round(min(0.75, 0.4 + ratio * 0.6), 2)
+
+
+def skill_phrase_match_score(haystack_lower: str, skill_phrase: str) -> float:
+    """Return [0, 1] coverage while requiring every conjunction clause to be represented."""
+    clauses = _split_required_skill_clauses(skill_phrase)
+    if len(clauses) <= 1:
+        return _score_skill_segment(haystack_lower, skill_phrase)
+    return round(
+        sum(_score_skill_segment(haystack_lower, clause) for clause in clauses) / len(clauses),
+        2,
+    )
+
+
 def _extract_context_snippet(text: str, matched_tokens: list[str], max_len: int = 220) -> str:
     """Extract a clean context snippet centered around the first matched term."""
     clean = re.sub(r"\s+", " ", (text or "")).strip()
@@ -359,11 +495,23 @@ class StructuredTalentIndexService:
         all_candidates = q.order_by(Candidate.overall_score.desc()).all()
         jd_title_map = {j.id: j.title for j in db.query(JobDescription).all()}
 
-        # Deduplicate same candidate screened across multiple JDs (unless user scoped to a specific JD)
+        # Deduplicate same candidate screened across multiple JDs or uploaded under different filenames
+        def _person_key(cand: Candidate) -> str:
+            email = (cand.email or "").strip().lower()
+            if email and "@" in email:
+                return f"email:{email}"
+            phone_digits = re.sub(r"\D+", "", cand.phone or "")
+            if len(phone_digits) >= 7:
+                return f"phone:{phone_digits[-11:]}"
+            norm_name = re.sub(r"\s+", "", (cand.name or "")).strip().lower()
+            if norm_name and norm_name not in {"未命名候选人", "候选人"}:
+                return f"name:{norm_name}"
+            return f"file:{(cand.source_filename or cand.id).strip().lower()}"
+
         if deduplicate_by_person and not jd_id:
             best_by_person: dict[str, Candidate] = {}
             for cand in all_candidates:
-                person_key = (cand.source_filename or cand.name or cand.id).strip().lower()
+                person_key = _person_key(cand)
                 if person_key not in best_by_person or cand.overall_score > best_by_person[person_key].overall_score:
                     best_by_person[person_key] = cand
             candidates = list(best_by_person.values())
@@ -512,6 +660,12 @@ class StructuredTalentIndexService:
                     "name": cand.name,
                     "jd_id": cand.jd_id,
                     "jd_title": jd_title_map.get(cand.jd_id, ""),
+                    "source_filename": cand.source_filename,
+                    "created_at": (
+                        cand.created_at.replace(tzinfo=None).isoformat() + "+00:00"
+                        if cand.created_at and cand.created_at.tzinfo is None
+                        else (cand.created_at.isoformat() if cand.created_at else "")
+                    ),
                     "current_title": parsed.get("current_title", ""),
                     "education_level": cand_edu,
                     "years_experience": cand.years_experience,
@@ -550,10 +704,20 @@ class StructuredTalentIndexService:
     def get_facets_and_stats(self, db: Session) -> dict[str, Any]:
         """Aggregate live structured facets (top skills, educations, locations, counts) from SQLite."""
         candidates = db.query(Candidate).all()
-        # Deduplicate unique talent profiles by source_filename/name
+        # Deduplicate unique talent profiles by normalized identity (email -> phone -> name -> filename)
         unique_map: dict[str, Candidate] = {}
         for c in candidates:
-            key = (c.source_filename or c.name or c.id).strip().lower()
+            email = (c.email or "").strip().lower()
+            phone_digits = re.sub(r"\D+", "", c.phone or "")
+            norm_name = re.sub(r"\s+", "", (c.name or "")).strip().lower()
+            if email and "@" in email:
+                key = f"email:{email}"
+            elif len(phone_digits) >= 7:
+                key = f"phone:{phone_digits[-11:]}"
+            elif norm_name and norm_name not in {"未命名候选人", "候选人"}:
+                key = f"name:{norm_name}"
+            else:
+                key = f"file:{(c.source_filename or c.id).strip().lower()}"
             if key not in unique_map or c.overall_score > unique_map[key].overall_score:
                 unique_map[key] = c
 
@@ -609,17 +773,17 @@ class StructuredTalentIndexService:
         ).lower()
         resume_full = f"{resume_skills_str} {resume_projects_str} {(raw_resume_text or '').lower()}"
 
-        # 1. Must-have skill coverage (55% weight)
-        must_hits = sum(1 for sk in must_skills if _contains_term(resume_full, sk))
+        # 1. Must-have skill coverage (55% weight) — handles both atomic and composite Live-LLM skill phrases
+        must_hits = sum(skill_phrase_match_score(resume_full, sk) for sk in must_skills)
         must_ratio = must_hits / max(1, len(must_skills)) if must_skills else 0.5
 
         # 2. Domain keyword & concept alignment (30% weight)
         domain_pool = domain_kws or _extract_terms(raw_jd_text)[:12]
-        dom_hits = sum(1 for kw in domain_pool if _contains_term(resume_full, kw))
+        dom_hits = sum(skill_phrase_match_score(resume_full, kw) for kw in domain_pool)
         dom_ratio = dom_hits / max(1, len(domain_pool)) if domain_pool else 0.5
 
         # 3. Nice-to-have skill bonus (15% weight)
-        nice_hits = sum(1 for sk in nice_skills if _contains_term(resume_full, sk))
+        nice_hits = sum(skill_phrase_match_score(resume_full, sk) for sk in nice_skills)
         nice_ratio = nice_hits / max(1, len(nice_skills)) if nice_skills else 0.4
 
         raw_score = (must_ratio * 0.55 + dom_ratio * 0.30 + nice_ratio * 0.15) * 100.0
@@ -668,17 +832,32 @@ class StructuredTalentIndexService:
         if not units:
             return [(raw_resume_text or "")[:300]]
 
-        # Build weighted query keyword list from ParsedJD
+        # Build weighted query keyword list from ParsedJD (expanding composite phrases cleanly)
         weighted_keywords: list[tuple[str, float]] = []
+        seen_kw: set[str] = set()
+
+        def _add_weighted(phrase: str, weight: float) -> None:
+            clean = str(phrase).strip().lower()
+            if not clean:
+                return
+            if clean not in seen_kw:
+                seen_kw.add(clean)
+                weighted_keywords.append((clean, weight))
+            opts, atomics = _decompose_skill_phrase(clean)
+            for sub in [*opts, *atomics[:4]]:
+                if sub and sub not in seen_kw:
+                    seen_kw.add(sub)
+                    weighted_keywords.append((sub, weight * 0.75))
+
         for sk in parsed_jd.get("must_have_skills") or []:
-            weighted_keywords.append((str(sk).strip().lower(), 3.0))
+            _add_weighted(sk, 3.0)
         for kw in parsed_jd.get("domain_keywords") or []:
-            weighted_keywords.append((str(kw).strip().lower(), 2.2))
+            _add_weighted(kw, 2.2)
         for sk in parsed_jd.get("nice_to_have_skills") or []:
-            weighted_keywords.append((str(sk).strip().lower(), 1.5))
+            _add_weighted(sk, 1.5)
         if not weighted_keywords:
             for t in _extract_terms(raw_jd_text)[:15]:
-                weighted_keywords.append((t, 2.0))
+                _add_weighted(t, 2.0)
 
         # BM25-inspired lexical scoring with length normalization
         avg_len = sum(len(u) for u in units) / max(1, len(units))

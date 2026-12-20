@@ -61,6 +61,10 @@ class ScreeningState(TypedDict, total=False):
     parsed_resume: dict[str, Any]
     semantic_similarity: float
     rag_chunks: list[str]
+    calibration_memory: str
+    custom_weights: dict[str, float] | None
+    flywheel_meta: dict[str, Any]
+    generate_questions_mode: str  # "all" | "recommended_only" | "skip"
     evaluation: dict[str, Any]
     questions: list[dict[str, Any]]
     critique: dict[str, Any]
@@ -153,12 +157,16 @@ def _node_match_and_score(state: ScreeningState) -> ScreeningState:
     rag_chunks = state.get("rag_chunks", [])
     raw_resume = state["raw_resume_text"]
     sim = float(state.get("semantic_similarity", 60.0))
+    calibration_memory = state.get("calibration_memory") or ""
+    custom_weights = state.get("custom_weights")
+    flywheel_meta = state.get("flywheel_meta") or {}
 
     user_prompt = (
         f"<job_description_structured>\n{json.dumps(jd.model_dump(), ensure_ascii=False)}\n</job_description_structured>\n\n"
         f"<resume_structured>\n{json.dumps(resume.model_dump(), ensure_ascii=False)}\n</resume_structured>\n\n"
         f"<rag_top_evidence_chunks>\n" + "\n---\n".join(rag_chunks) + "\n</rag_top_evidence_chunks>\n\n"
-        f"<resume_text>\n{raw_resume[:7500]}\n</resume_text>"
+        + (f"{calibration_memory}\n\n" if calibration_memory else "")
+        + f"<resume_text>\n{raw_resume[:7500]}\n</resume_text>"
     )
 
     raw_eval, llm_trace = llm_gateway.invoke_structured(
@@ -166,14 +174,15 @@ def _node_match_and_score(state: ScreeningState) -> ScreeningState:
         schema_cls=RawMatchingEvaluation,
         system_prompt=PROMPTS["evidence_matcher"]["system"],
         user_prompt=user_prompt,
-        demo_builder=lambda: demo_match_and_score(jd, resume, raw_resume, rag_chunks),
+        demo_builder=lambda: demo_match_and_score(jd, resume, raw_resume, rag_chunks, state["raw_jd_text"]),
     )
 
     # Harness deterministic Evidence Grounding + Score Calibration + Anti-Bias Audit
     cal_started = time.perf_counter()
-    calibrated, audit_meta = calibrate_evaluation(raw_eval, raw_resume, sim)
+    calibrated, audit_meta = calibrate_evaluation(raw_eval, raw_resume, sim, custom_weights=custom_weights)
     cal_latency = max(3, int((time.perf_counter() - cal_started) * 1000))
 
+    weight_note = "，已启用岗位自定义飞轮权重" if audit_meta.get("custom_weights_applied") else ""
     cal_trace = HarnessStepTrace(
         node="harness_grounding_calibrator",
         status="success",
@@ -182,13 +191,32 @@ def _node_match_and_score(state: ScreeningState) -> ScreeningState:
         detail=(
             f"证据链原文核验率 {int(audit_meta['grounding_rate'] * 100)}%"
             f"（{audit_meta['verified_dims']}/{audit_meta['total_dims']} 维度精确命中原文），"
-            f"确定性加权校准分 {calibrated.overall_score:.1f}/10（内部精度 {calibrated.overall_score_100}/100，风险扣分 -{audit_meta['risk_penalty']}），"
-            f"反偏见护栏={'通过' if audit_meta['bias_guardrail_passed'] else '告警'}"
+            f"确定性加权校准分 {calibrated.overall_score:.1f}/10（内部精度 {calibrated.overall_score_100}/100，风险校准 -{audit_meta['risk_penalty']}），"
+            f"反偏见护栏={'通过' if audit_meta['bias_guardrail_passed'] else '告警'}{weight_note}"
         ),
         timestamp=_now_iso(),
     )
 
-    traces = list(state.get("traces", [])) + [llm_trace.model_dump(), cal_trace.model_dump()]
+    extra_traces: list[dict[str, Any]] = []
+    if flywheel_meta.get("active"):
+        extra_traces.append(
+            HarnessStepTrace(
+                node="flywheel_calibration_memory",
+                status="success",
+                latency_ms=2,
+                retries=0,
+                detail=(
+                    f"已注入{flywheel_meta.get('scope', '当前岗位')} HR 校准飞轮记忆"
+                    f"（{flywheel_meta.get('calibration_count', 0)} 条评分校准 · "
+                    f"{flywheel_meta.get('question_feedback_count', 0)} 条题库偏好"
+                    + (" · 含自定义五维权重" if flywheel_meta.get("has_custom_weights") else "")
+                    + "）"
+                ),
+                timestamp=_now_iso(),
+            ).model_dump()
+        )
+
+    traces = list(state.get("traces", [])) + extra_traces + [llm_trace.model_dump(), cal_trace.model_dump()]
     return {
         "evaluation": calibrated.model_dump(),
         "traces": traces,
@@ -202,11 +230,13 @@ def _node_generate_questions(state: ScreeningState) -> ScreeningState:
     critique = state.get("critique") or {}
     reflection_round = int(state.get("reflection_round", 0))
     feedback_text = critique.get("improvement_instructions", "") if reflection_round > 0 else ""
+    calibration_memory = state.get("calibration_memory") or ""
 
     user_prompt = (
         f"<job_description_structured>\n{json.dumps(jd.model_dump(), ensure_ascii=False)}\n</job_description_structured>\n\n"
         f"<resume_structured>\n{json.dumps(resume.model_dump(), ensure_ascii=False)}\n</resume_structured>\n\n"
         f"<matching_evaluation>\n{json.dumps(evaluation.model_dump(), ensure_ascii=False)}\n</matching_evaluation>\n"
+        + (f"\n{calibration_memory}\n" if calibration_memory else "")
     )
     if feedback_text:
         user_prompt += (
@@ -236,6 +266,10 @@ def _node_generate_questions(state: ScreeningState) -> ScreeningState:
 def _node_critic_reflect(state: ScreeningState) -> ScreeningState:
     resume = ParsedResume.model_validate(state["parsed_resume"])
     q_output = QuestionSetOutput(questions=state["questions"])
+    # The Critic needs the calibrated screening result so it can anchor questions
+    # to real missing skills and red flags.  Passing the reflection counter here
+    # used to crash every demo screening with ``int has no attribute red_flags``.
+    evaluation = CalibratedMatchingEvaluation.model_validate(state["evaluation"])
     reflection_round = int(state.get("reflection_round", 0))
 
     user_prompt = (
@@ -248,7 +282,7 @@ def _node_critic_reflect(state: ScreeningState) -> ScreeningState:
         schema_cls=QuestionCritiqueResult,
         system_prompt=PROMPTS["question_critic"]["system"],
         user_prompt=user_prompt,
-        demo_builder=lambda: demo_critique_questions(q_output, resume, reflection_round),
+        demo_builder=lambda: demo_critique_questions(q_output, resume, evaluation),
         temperature=0.1,
     )
     trace.status = "success" if critique.approved else "reflected"
@@ -263,6 +297,39 @@ def _node_critic_reflect(state: ScreeningState) -> ScreeningState:
         "reflection_round": reflection_round + 1,
         "traces": traces,
     }
+
+
+def _node_skip_questions_roi(state: ScreeningState) -> ScreeningState:
+    """Fast-screen ROI gate: skip expensive 12-question generation when configured for non-advancing candidates."""
+    mode = state.get("generate_questions_mode", "all")
+    evaluation = state.get("evaluation") or {}
+    score = float(evaluation.get("overall_score", 0.0))
+    reason = (
+        "已选择「仅初筛模式」，跳过 12 道面试题生成，可随时在候选人页一键按需生成"
+        if mode == "skip"
+        else f"当前候选人综合分 {score:.1f}/10 未达建议推进阈值，按 ROI 提速策略跳过 12 道定制题生成（支持一键按需补生成）"
+    )
+    trace = HarnessStepTrace(
+        node="question_roi_gate",
+        status="success",
+        latency_ms=1,
+        retries=0,
+        detail=reason,
+        timestamp=_now_iso(),
+    )
+    traces = list(state.get("traces", [])) + [trace.model_dump()]
+    return {"questions": [], "traces": traces}
+
+
+def _route_after_match(state: ScreeningState) -> Literal["generate_questions", "skip_questions_roi"]:
+    mode = (state.get("generate_questions_mode") or "all").strip().lower()
+    if mode == "skip":
+        return "skip_questions_roi"
+    if mode == "recommended_only":
+        evaluation = state.get("evaluation") or {}
+        if not bool(evaluation.get("should_advance", False)):
+            return "skip_questions_roi"
+    return "generate_questions"
 
 
 def _route_after_critic(state: ScreeningState) -> Literal["generate_questions", "__end__"]:
@@ -282,11 +349,20 @@ def _build_screening_graph():
     graph.add_node("match_and_score", _node_match_and_score)
     graph.add_node("generate_questions", _node_generate_questions)
     graph.add_node("critic_reflect", _node_critic_reflect)
+    graph.add_node("skip_questions_roi", _node_skip_questions_roi)
 
     graph.set_entry_point("parse_resume")
     graph.add_edge("parse_resume", "structured_index_recall")
     graph.add_edge("structured_index_recall", "match_and_score")
-    graph.add_edge("match_and_score", "generate_questions")
+    graph.add_conditional_edges(
+        "match_and_score",
+        _route_after_match,
+        {
+            "generate_questions": "generate_questions",
+            "skip_questions_roi": "skip_questions_roi",
+        },
+    )
+    graph.add_edge("skip_questions_roi", END)
     graph.add_edge("generate_questions", "critic_reflect")
     graph.add_conditional_edges(
         "critic_reflect",
@@ -302,6 +378,36 @@ def _build_screening_graph():
 screening_workflow = _build_screening_graph()
 
 
+def _build_question_only_graph():
+    graph = StateGraph(ScreeningState)
+    graph.add_node("generate_questions", _node_generate_questions)
+    graph.add_node("critic_reflect", _node_critic_reflect)
+    graph.set_entry_point("generate_questions")
+    graph.add_edge("generate_questions", "critic_reflect")
+    graph.add_conditional_edges(
+        "critic_reflect",
+        _route_after_critic,
+        {
+            "generate_questions": "generate_questions",
+            END: END,
+        },
+    )
+    return graph.compile()
+
+
+question_only_workflow = _build_question_only_graph()
+
+
+NODE_STAGE_LABELS: dict[str, str] = {
+    "parse_resume": "简历结构化信息抽取",
+    "structured_index_recall": "人才档案建档与证据召回",
+    "match_and_score": "五维证据链打分与核验校准",
+    "generate_questions": "定制面试题库生成（≥10道）",
+    "critic_reflect": "题库质量自反思审校",
+    "skip_questions_roi": "ROI 提速策略（按需再出题）",
+}
+
+
 def run_screening_pipeline(
     *,
     candidate_id: str,
@@ -310,8 +416,13 @@ def run_screening_pipeline(
     raw_jd_text: str,
     parsed_jd: dict[str, Any],
     raw_resume_text: str,
+    calibration_memory: str = "",
+    custom_weights: dict[str, float] | None = None,
+    flywheel_meta: dict[str, Any] | None = None,
+    generate_questions_mode: str = "all",
+    on_node_complete: Any = None,
 ) -> dict[str, Any]:
-    """Execute full LangGraph Scenario-1 pipeline for one candidate resume."""
+    """Execute full LangGraph Scenario-1 pipeline for one candidate resume (with optional live step callback)."""
     initial_state: ScreeningState = {
         "candidate_id": candidate_id,
         "jd_id": jd_id,
@@ -319,8 +430,52 @@ def run_screening_pipeline(
         "raw_jd_text": raw_jd_text,
         "parsed_jd": parsed_jd,
         "raw_resume_text": raw_resume_text,
+        "calibration_memory": calibration_memory,
+        "custom_weights": custom_weights,
+        "flywheel_meta": flywheel_meta or {},
+        "generate_questions_mode": generate_questions_mode,
         "reflection_round": 0,
         "traces": [],
     }
-    final_state = screening_workflow.invoke(initial_state)
-    return dict(final_state)
+    if on_node_complete is None:
+        final_state = screening_workflow.invoke(initial_state)
+        return dict(final_state)
+
+    merged_state: dict[str, Any] = dict(initial_state)
+    for event in screening_workflow.stream(initial_state):
+        for node_name, node_output in event.items():
+            if isinstance(node_output, dict):
+                merged_state.update(node_output)
+            try:
+                on_node_complete(
+                    node_name,
+                    NODE_STAGE_LABELS.get(node_name, node_name),
+                    merged_state,
+                )
+            except Exception:
+                pass
+    return merged_state
+
+
+def generate_questions_for_candidate(
+    *,
+    parsed_jd: dict[str, Any],
+    parsed_resume: dict[str, Any],
+    evaluation: dict[str, Any],
+    calibration_memory: str = "",
+) -> dict[str, Any]:
+    """Run on-demand Generator + Critic self-reflection loop for an already-screened candidate."""
+    initial_state: ScreeningState = {
+        "parsed_jd": parsed_jd,
+        "parsed_resume": parsed_resume,
+        "evaluation": evaluation,
+        "calibration_memory": calibration_memory,
+        "reflection_round": 0,
+        "traces": [],
+    }
+    final_state = question_only_workflow.invoke(initial_state)
+    return {
+        "questions": final_state.get("questions", []),
+        "traces": final_state.get("traces", []),
+        "critique": final_state.get("critique", {}),
+    }

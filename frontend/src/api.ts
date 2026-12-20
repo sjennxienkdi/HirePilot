@@ -1,10 +1,15 @@
 import type {
   CandidateItem,
   DashboardData,
+  FeishuChatItem,
   FeishuEventLogItem,
+  FeishuWsStatus,
+  FlywheelInsights,
+  InterviewQuestion,
   InterviewSessionItem,
   InterviewerPersona,
   JobDescriptionItem,
+  ScreeningStreamEvent,
   TalentSearchResponse,
 } from './types';
 
@@ -30,6 +35,22 @@ export function setStoredApiToken(token: string): void {
   }
 }
 
+function localizeHttpError(status: number, rawDetail?: string): string {
+  const cleaned = (rawDetail || '').trim();
+  const lower = cleaned.toLowerCase();
+  if (lower === 'method not allowed' || status === 405) {
+    return '接口方法不匹配（若刚更新过代码，请重启后端 python run.py 服务）';
+  }
+  if (lower === 'not found' || lower === 'api endpoint not found') {
+    return '请求的接口不存在（请确认后端已更新并重启到最新版本）';
+  }
+  if (status === 401) return cleaned || '未授权访问，请在设置页填写正确的 API 访问令牌';
+  if (status === 403) return cleaned || '操作被服务端安全策略拦截（无写权限）';
+  if (status === 409) return cleaned || '检测到时间或数据冲突，请刷新后重试';
+  if (status >= 500) return cleaned || `服务端处理异常 (${status})，请稍后重试`;
+  return cleaned || `请求失败 (${status})`;
+}
+
 async function request<T>(url: string, options?: RequestInit): Promise<T> {
   const token = getStoredApiToken();
   const headers = new Headers(options?.headers || {});
@@ -38,15 +59,15 @@ async function request<T>(url: string, options?: RequestInit): Promise<T> {
   }
   const res = await fetch(url, { ...options, headers });
   if (!res.ok) {
-    let detail = `请求失败 (${res.status})`;
+    let rawDetail = '';
     try {
       const data = await res.json();
-      if (data?.error_message) detail = data.error_message;
-      else if (data?.detail) detail = typeof data.detail === 'string' ? data.detail : JSON.stringify(data.detail);
+      if (data?.error_message) rawDetail = String(data.error_message);
+      else if (data?.detail) rawDetail = typeof data.detail === 'string' ? data.detail : JSON.stringify(data.detail);
     } catch {
       // ignore
     }
-    throw new Error(detail);
+    throw new Error(localizeHttpError(res.status, rawDetail));
   }
   return res.json() as Promise<T>;
 }
@@ -103,18 +124,36 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  uploadJDFile: (file: File, department = 'AI 效能工程部') => {
+  uploadJDFile: (file: File, department = '') => {
     const fd = new FormData();
     fd.append('file', file);
     fd.append('department', department);
     return request<{ jd: JobDescriptionItem }>('/api/jds/upload', { method: 'POST', body: fd });
   },
 
+  updateJD: (jdId: string, payload: { title?: string; department?: string; raw_text: string }) =>
+    request<{ ok: boolean; jd: JobDescriptionItem }>(`/api/jds/${jdId}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
+  deleteJD: (jdId: string) =>
+    request<{ ok: boolean; deleted_id: string; removed_candidates: number }>(`/api/jds/${jdId}`, {
+      method: 'DELETE',
+    }),
+
   // Scenario 1: Screening
-  uploadResumes: (jdId: string, files: File[], autoPushFeishu = false) => {
+  uploadResumes: (
+    jdId: string,
+    files: File[],
+    autoPushFeishu = false,
+    generateQuestionsMode: 'all' | 'recommended_only' | 'skip' = 'all',
+  ) => {
     const fd = new FormData();
     fd.append('jd_id', jdId);
     fd.append('auto_push_feishu', String(autoPushFeishu));
+    fd.append('generate_questions_mode', generateQuestionsMode);
     files.forEach((f) => fd.append('files', f));
     return request<{
       jd_id: string;
@@ -124,6 +163,229 @@ export const api = {
       errors: { filename: string; error: string }[];
     }>('/api/screening/upload', { method: 'POST', body: fd });
   },
+
+  uploadResumesStream: async (
+    jdId: string,
+    files: File[],
+    autoPushFeishu = false,
+    onEvent?: (ev: ScreeningStreamEvent) => void,
+    generateQuestionsMode: 'all' | 'recommended_only' | 'skip' = 'all',
+  ): Promise<{
+    jd_id: string;
+    processed_count: number;
+    error_count: number;
+    candidates: CandidateItem[];
+    errors: { filename: string; error: string }[];
+  }> => {
+    const fd = new FormData();
+    fd.append('jd_id', jdId);
+    fd.append('auto_push_feishu', String(autoPushFeishu));
+    fd.append('generate_questions_mode', generateQuestionsMode);
+    files.forEach((f) => fd.append('files', f));
+
+    const token = getStoredApiToken();
+    const headers = new Headers();
+    if (token) headers.set('X-API-Key', token);
+
+    const res = await fetch('/api/screening/upload-stream', { method: 'POST', body: fd, headers });
+    if (res.status === 404 || res.status === 405) {
+      // Graceful fallback to non-streaming upload if an older backend process is running
+      onEvent?.({
+        type: 'stage',
+        index: 1,
+        total: files.length,
+        filename: files[0]?.name,
+        node: 'parse_resume',
+        label: '正在使用标准通道批量处理简历...',
+      });
+      return api.uploadResumes(jdId, files, autoPushFeishu, generateQuestionsMode);
+    }
+    if (!res.ok) {
+      let rawDetail = '';
+      try {
+        const errData = await res.json();
+        if (errData?.detail) rawDetail = String(errData.detail);
+      } catch {
+        // ignore
+      }
+      throw new Error(localizeHttpError(res.status, rawDetail));
+    }
+
+    const reader = res.body?.getReader();
+    if (!reader) {
+      throw new Error('浏览器不支持流式响应读取');
+    }
+    const decoder = new TextDecoder('utf-8');
+    let buffer = '';
+    let finalPayload: any = null;
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const parts = buffer.split('\n\n');
+      buffer = parts.pop() || '';
+      for (const block of parts) {
+        const line = block
+          .split('\n')
+          .find((l) => l.startsWith('data:'));
+        if (!line) continue;
+        const jsonStr = line.replace(/^data:\s*/, '').trim();
+        if (!jsonStr) continue;
+        try {
+          const ev = JSON.parse(jsonStr) as ScreeningStreamEvent;
+          onEvent?.(ev);
+          if (ev.type === 'complete') {
+            finalPayload = ev;
+          }
+        } catch {
+          // ignore malformed heartbeat chunk
+        }
+      }
+    }
+
+    if (!finalPayload) {
+      throw new Error('筛选流意外中断，请刷新查看已处理候选人');
+    }
+    return {
+      jd_id: finalPayload.jd_id || jdId,
+      processed_count: finalPayload.processed_count || 0,
+      error_count: finalPayload.error_count || 0,
+      candidates: finalPayload.candidates || [],
+      errors: finalPayload.errors || [],
+    };
+  },
+
+  exportQuestionsMarkdown: async (candidateId: string, candidateName: string): Promise<void> => {
+    const token = getStoredApiToken();
+    const headers = new Headers();
+    if (token) headers.set('X-API-Key', token);
+    const res = await fetch(`/api/candidates/${encodeURIComponent(candidateId)}/questions/export`, { headers });
+    if (!res.ok) {
+      throw new Error(localizeHttpError(res.status, '导出题本失败'));
+    }
+    const blob = await res.blob();
+    const safeName = `${(candidateName || '候选人').replace(/[\\/:*?"<>|]/g, '_')}_定制面试题库.md`;
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = safeName;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1500);
+  },
+
+  exportDecisionPacket: async (candidateId: string, candidateName: string): Promise<void> => {
+    const token = getStoredApiToken();
+    const headers = new Headers();
+    if (token) headers.set('X-API-Key', token);
+    const res = await fetch(`/api/candidates/${encodeURIComponent(candidateId)}/decision-packet`, { headers });
+    if (!res.ok) {
+      throw new Error(localizeHttpError(res.status, '导出综合评审单失败'));
+    }
+    const blob = await res.blob();
+    const safeName = `${(candidateName || '候选人').replace(/[\\/:*?"<>|]/g, '_')}_综合录用评审单.md`;
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = safeName;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1500);
+  },
+
+  fetchOriginalResumeBlobUrl: async (candidateId: string): Promise<{ url: string; contentType: string }> => {
+    const token = getStoredApiToken();
+    const headers = new Headers();
+    if (token) headers.set('X-API-Key', token);
+    const res = await fetch(`/api/candidates/${encodeURIComponent(candidateId)}/resume-file`, { headers });
+    if (!res.ok) {
+      let rawDetail = '';
+      try {
+        const d = await res.json();
+        rawDetail = d?.detail || '';
+      } catch {
+        // ignore
+      }
+      throw new Error(localizeHttpError(res.status, rawDetail));
+    }
+    const blob = await res.blob();
+    return {
+      url: URL.createObjectURL(blob),
+      contentType: res.headers.get('content-type') || blob.type || '',
+    };
+  },
+
+  generateCandidateQuestions: (candidateId: string) =>
+    request<{ ok: boolean; candidate: CandidateItem; question_count: number }>(
+      `/api/candidates/${candidateId}/questions/generate`,
+      { method: 'POST' },
+    ),
+
+  batchUpdateCandidateStatus: (candidate_ids: string[], pipeline_status: string) =>
+    request<{ ok: boolean; updated_count: number; pipeline_status: string; pipeline_status_label: string }>(
+      '/api/candidates/batch-status',
+      {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ candidate_ids, pipeline_status }),
+      },
+    ),
+
+  // Human-in-the-Loop Calibration Flywheel
+  getFlywheelInsights: (jdId?: string) =>
+    request<FlywheelInsights>(
+      jdId ? `/api/flywheel/insights?jd_id=${encodeURIComponent(jdId)}` : '/api/flywheel/insights',
+    ),
+
+  submitCandidateFeedback: (
+    candidateId: string,
+    payload: { hr_score: number; hr_decision: string; note: string; sync_pipeline_status?: boolean },
+  ) =>
+    request<{ ok: boolean; feedback_id: string; candidate: CandidateItem; flywheel: FlywheelInsights }>(
+      `/api/candidates/${candidateId}/feedback`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  submitQuestionFeedback: (candidateId: string, questionId: number, rating: 'up' | 'down', note = '') =>
+    request<{ ok: boolean; feedback_id: string; questions: InterviewQuestion[]; flywheel: FlywheelInsights }>(
+      `/api/candidates/${candidateId}/questions/${questionId}/feedback`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ rating, note }),
+      },
+    ),
+
+  updateJdWeights: (jdId: string, weights: Record<string, number>, recalculate_existing = true) =>
+    request<{ ok: boolean; jd: JobDescriptionItem; flywheel: FlywheelInsights; recalculated_count?: number }>(
+      `/api/jds/${jdId}/weights`,
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ weights, recalculate_existing }),
+      },
+    ),
+
+  resetJdWeights: (jdId: string) =>
+    request<{ ok: boolean; jd: JobDescriptionItem; flywheel: FlywheelInsights; recalculated_count?: number }>(
+      `/api/jds/${jdId}/weights`,
+      {
+        method: 'DELETE',
+      },
+    ),
+
+  rescreenCandidate: (candidateId: string) =>
+    request<{ ok: boolean; candidate: CandidateItem; flywheel_meta: any }>(
+      `/api/candidates/${candidateId}/rescreen`,
+      { method: 'POST' },
+    ),
 
   listCandidates: (jdId?: string) =>
     request<{ items: CandidateItem[] }>(jdId ? `/api/candidates?jd_id=${encodeURIComponent(jdId)}` : '/api/candidates'),
@@ -187,7 +449,12 @@ export const api = {
       method: 'POST',
     }),
 
-  synthesizeTTS: async (text: string, persona_id: string): Promise<Blob | null> => {
+  resumeInterview: (sessionId: string) =>
+    request<{ ok: boolean; session: InterviewSessionItem }>(`/api/interview/sessions/${sessionId}/resume`, {
+      method: 'POST',
+    }),
+
+  synthesizeTTS: async (text: string, persona_id: string, signal?: AbortSignal): Promise<Blob | null> => {
     try {
       const token = getStoredApiToken();
       const headers: Record<string, string> = { 'Content-Type': 'application/json' };
@@ -196,6 +463,7 @@ export const api = {
         method: 'POST',
         headers,
         body: JSON.stringify({ text, persona_id }),
+        signal,
       });
       if (res.status === 200) {
         return await res.blob();
@@ -206,28 +474,122 @@ export const api = {
     }
   },
 
-  // Feishu Bonus
+  // Feishu Mainline (App Bot + WebSocket Long Connection + Card 2.0 + Docx + Bitable + ChatOps)
   getFeishuStatus: () =>
     request<{
+      app_configured: boolean;
+      app_bot_live: boolean;
+      default_chat_id: string;
+      ws_status: FeishuWsStatus;
+      active_jd_id: string;
+      active_jd_title: string;
+      auto_doc_on_advance: boolean;
+      auto_sync_bitable: boolean;
+      bitable_url: string;
       webhook_live: boolean;
       bitable_live: boolean;
+      verification_configured?: boolean;
+      allow_live_cli_writes?: boolean;
       mode: string;
       bitable_rows: any[];
       logs: FeishuEventLogItem[];
     }>('/api/feishu/status'),
 
-  pushScreeningCard: (candidate_id: string, sync_bitable = true) =>
+  listFeishuChats: () =>
+    request<{ ok: boolean; mode: string; items: FeishuChatItem[]; message: string }>('/api/feishu/chats'),
+
+  testFeishuConnection: () =>
+    request<{
+      ok: boolean;
+      bot_name: string;
+      bot_open_id: string;
+      chats: FeishuChatItem[];
+      latency_ms?: number;
+      ws_status?: FeishuWsStatus;
+      message: string;
+    }>('/api/feishu/test-connection', { method: 'POST' }),
+
+  restartFeishuWs: () =>
+    request<{ ok: boolean; ws_status: FeishuWsStatus }>('/api/feishu/ws/restart', { method: 'POST' }),
+
+  bootstrapFeishuBitable: (payload: { app_token?: string; table_id?: string; name?: string; folder_token?: string } = {}) =>
+    request<{
+      ok: boolean;
+      mode: string;
+      created_new_app?: boolean;
+      app_token?: string;
+      table_id?: string;
+      bitable_url?: string;
+      created_fields?: string[];
+      existing_fields?: string[];
+      message: string;
+    }>('/api/feishu/bitable/bootstrap', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
+  createFeishuDocOpenAPI: (
+    candidate_id: string,
+    sync_bitable = true,
+    notify_chat = false,
+    chat_id = '',
+    folder_token = '',
+  ) =>
+    request<{
+      ok: boolean;
+      mode: string;
+      executed_live: boolean;
+      title: string;
+      doc_url: string | null;
+      doc_token: string | null;
+      written_blocks?: number;
+      permission_status?: string;
+      markdown_preview: string;
+      message: string;
+    }>('/api/feishu/docs/create', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ candidate_id, sync_bitable, notify_chat, chat_id, folder_token }),
+    }),
+
+  setFeishuActiveJD: (jd_id: string) =>
+    request<{ ok: boolean; active_jd_id: string; active_jd_title: string }>('/api/feishu/active-jd', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jd_id }),
+    }),
+
+  simulateFeishuResumeDrop: (payload: { jd_id?: string; sample_filename?: string; operator?: string } = {}) =>
+    request<{
+      ok: boolean;
+      candidate_id?: string;
+      candidate_name?: string;
+      jd_id?: string;
+      jd_title?: string;
+      overall_score?: number;
+      recommendation?: string;
+      question_count?: number;
+      card_log_id?: string;
+      error?: string;
+    }>('/api/feishu/sandbox/receive-resume', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
+  pushScreeningCard: (candidate_id: string, sync_bitable = true, chat_id = '') =>
     request<{ ok: boolean; mode: string; card_log: FeishuEventLogItem }>('/api/feishu/push-screening', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ candidate_id, sync_bitable }),
+      body: JSON.stringify({ candidate_id, sync_bitable, chat_id }),
     }),
 
-  pushInterviewCard: (candidate_id: string, session_id: string, sync_bitable = true) =>
+  pushInterviewCard: (candidate_id: string, session_id: string, sync_bitable = true, chat_id = '') =>
     request<{ ok: boolean; mode: string; card_log: FeishuEventLogItem }>('/api/feishu/push-interview', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ candidate_id, session_id, sync_bitable }),
+      body: JSON.stringify({ candidate_id, session_id, sync_bitable, chat_id }),
     }),
 
   syncBitable: (candidate_id: string) =>
@@ -237,15 +599,39 @@ export const api = {
       body: JSON.stringify({ candidate_id, sync_bitable: true }),
     }),
 
-  triggerFeishuCardCallback: (action: string, candidate_id: string, operator = '技术负责人(飞书卡片沙盒点击)') =>
-    request<{ ok: boolean; toast: { type: string; content: string }; new_status: string; status_label: string }>(
-      '/api/feishu/sandbox/card-action',
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action, candidate_id, operator }),
-      },
-    ),
+  syncBitableAll: () =>
+    request<{
+      ok: boolean;
+      mode: string;
+      synced_count: number;
+      created_count?: number;
+      updated_count?: number;
+      cleaned_blank_count?: number;
+      deduped_count?: number;
+      removed_default_fields?: string[];
+      bitable_url?: string;
+      message: string;
+    }>('/api/feishu/sync-bitable-all', { method: 'POST' }),
+
+  triggerFeishuCardCallback: (
+    action: string,
+    candidate_id: string,
+    session_id = '',
+    decision_stage: 'screening' | 'interview' = 'screening',
+    operator = '技术负责人(飞书卡片沙盒点击)',
+  ) =>
+    request<{
+      ok: boolean;
+      toast: { type: string; content: string };
+      new_status: string;
+      status_label: string;
+      card?: { type: string; data: any };
+      doc_result?: any;
+    }>('/api/feishu/sandbox/card-action', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action, candidate_id, session_id, decision_stage, operator }),
+    }),
 
   simulateChatOps: (text: string, operator = 'HRBP 负责人') =>
     request<{ ok: boolean; command: string; reply: string }>('/api/feishu/chatops/simulate', {
@@ -350,6 +736,7 @@ export const api = {
     candidate_id: string;
     chat_id?: string;
     doc_url?: string;
+    doc_draft_ready?: boolean;
     dry_run?: boolean;
   }) =>
     request<{

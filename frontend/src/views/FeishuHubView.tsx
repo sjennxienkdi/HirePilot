@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Send,
   Table2,
@@ -19,24 +19,41 @@ import {
   Clock,
   Lock,
   AlertTriangle,
+  Wifi,
+  WifiOff,
+  Upload,
+  Zap,
+  Database,
+  KeyRound,
 } from 'lucide-react';
 import { api } from '../api';
-import type { FeishuEventLogItem } from '../types';
+import type { FeishuChatItem, FeishuEventLogItem, FeishuWsStatus, JobDescriptionItem } from '../types';
 import { PipelineStatusPill } from '../components/ScoreBadge';
 
 interface Props {
+  jds?: JobDescriptionItem[];
   onRefreshGlobal: () => Promise<void>;
   onToast: (msg: string, type?: 'success' | 'error' | 'info') => void;
 }
 
-export function FeishuHubView({ onRefreshGlobal, onToast }: Props) {
+export function FeishuHubView({ jds = [], onRefreshGlobal, onToast }: Props) {
   const [statusData, setStatusData] = useState<{
+    app_configured: boolean;
+    app_bot_live: boolean;
+    default_chat_id: string;
+    ws_status: FeishuWsStatus;
+    active_jd_id: string;
+    active_jd_title: string;
+    auto_doc_on_advance: boolean;
+    auto_sync_bitable: boolean;
+    bitable_url: string;
     webhook_live: boolean;
     bitable_live: boolean;
     mode: string;
     bitable_rows: any[];
     logs: FeishuEventLogItem[];
   } | null>(null);
+
   const [cliStatus, setCliStatus] = useState<{
     installed: boolean;
     authenticated: boolean;
@@ -48,11 +65,26 @@ export function FeishuHubView({ onRefreshGlobal, onToast }: Props) {
     install_guide: { step: string; cmd: string }[];
   } | null>(null);
 
+  const [chats, setChats] = useState<FeishuChatItem[]>([]);
+  const [selectedChatId, setSelectedChatId] = useState<string>('');
+  const [showHotConfig, setShowHotConfig] = useState<boolean>(false);
+  const [hotAppId, setHotAppId] = useState<string>('');
+  const [hotAppSecret, setHotAppSecret] = useState<string>('');
+  const [savingHotCreds, setSavingHotCreds] = useState<boolean>(false);
   const [loading, setLoading] = useState(true);
   const [selectedCardLogId, setSelectedCardLogId] = useState<string>('');
+  const [inlineUpdatedCard, setInlineUpdatedCard] = useState<any>(null);
   const [showRawJson, setShowRawJson] = useState(false);
   const [clickingAction, setClickingAction] = useState<string>('');
   const [syncingAll, setSyncingAll] = useState(false);
+  const [updatingRowId, setUpdatingRowId] = useState<string>('');
+  const [bootstrappingBitable, setBootstrappingBitable] = useState(false);
+  const [testingConn, setTestingConn] = useState(false);
+  const [restartingWs, setRestartingWs] = useState(false);
+  const [droppingResume, setDroppingResume] = useState(false);
+  const [creatingOpenApiDoc, setCreatingOpenApiDoc] = useState(false);
+  const [openApiDocResult, setOpenApiDocResult] = useState<any>(null);
+  const [showOpenApiMarkdown, setShowOpenApiMarkdown] = useState(false);
 
   // lark-cli Suite Panel states
   const [cliCandidateId, setCliCandidateId] = useState<string>('');
@@ -78,7 +110,7 @@ export function FeishuHubView({ onRefreshGlobal, onToast }: Props) {
   >([
     {
       sender: 'bot',
-      text: '🤖 你好！我是 **HirePilot 飞书招聘助手机器人**。你可以直接点击下方快捷指令或输入 `@HirePilot /统计`、`@HirePilot /高分候选人`、`@HirePilot /推进 黄骥峥` 实时操控招聘流程！',
+      text: '🤖 你好！我是 **HirePilot 飞书招聘助手机器人**（支持真实 WebSocket 长连接双向回复）。你可以直接点击下方快捷指令，或输入 `@HirePilot /搜人 8分以上 确定性校验`、`@HirePilot /岗位列表`、`@HirePilot /题本 黄骥峥` 体验全链路闭环！',
       time: '刚刚',
     },
   ]);
@@ -89,6 +121,21 @@ export function FeishuHubView({ onRefreshGlobal, onToast }: Props) {
       const [res, cli] = await Promise.all([api.getFeishuStatus(), api.getLarkCliStatus()]);
       setStatusData(res);
       setCliStatus(cli);
+      if (!res.app_configured) {
+        setShowHotConfig(true);
+      }
+      if (res.default_chat_id) {
+        setSelectedChatId((prev) => prev || res.default_chat_id);
+        setChatIdInput((prev) => (prev === 'oc_recruitment_demo_group' ? res.default_chat_id : prev));
+      }
+      if (res.app_configured) {
+        api
+          .listFeishuChats()
+          .then((cRes) => {
+            if (cRes.items?.length) setChats(cRes.items);
+          })
+          .catch(() => {});
+      }
       const cardLogs = res.logs.filter(
         (l) => l.event_type === 'screening_card' || l.event_type === 'interview_card',
       );
@@ -111,14 +158,217 @@ export function FeishuHubView({ onRefreshGlobal, onToast }: Props) {
     (l) => l.event_type === 'screening_card' || l.event_type === 'interview_card',
   );
   const activeCardLog = cardLogs.find((l) => l.id === selectedCardLogId) || cardLogs[0] || null;
-  const activeCard = activeCardLog?.payload?.card || null;
+  const activeCard = inlineUpdatedCard || activeCardLog?.payload?.card || null;
+  const activeCardCandidate = statusData?.bitable_rows.find(
+    (row) => row.candidate_id === activeCardLog?.candidate_id,
+  );
+  const selectedCandidateRow = statusData?.bitable_rows.find(
+    (row) => row.candidate_id === cliCandidateId,
+  );
 
-  const handleCardButtonClick = async (value: { action: string; candidate_id: string }) => {
+  const activeCardSubtitle = useMemo(() => {
+    const original = String(activeCard?.header?.subtitle?.content || '');
+    const currentLabel = activeCardCandidate?.pipeline_status_label;
+    if (!currentLabel) return original;
+    if (original.includes('当前状态：')) {
+      return original.replace(/当前状态：[^|]+/, '当前状态：' + currentLabel);
+    }
+    return original ? original + ' | 当前状态：' + currentLabel : '当前状态：' + currentLabel;
+  }, [activeCard, activeCardCandidate]);
+
+  const handleSelectCardLog = (logId: string) => {
+    setSelectedCardLogId(logId);
+    setInlineUpdatedCard(null);
+  };
+
+  const handleSaveHotCredentials = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!hotAppId.trim() || !hotAppSecret.trim()) {
+      onToast('请同时输入飞书 App ID 和 App Secret', 'error');
+      return;
+    }
+    setSavingHotCreds(true);
+    try {
+      await api.updateSettings({
+        feishu_app_id: hotAppId.trim(),
+        feishu_app_secret: hotAppSecret.trim(),
+        feishu_enable_ws: true,
+        feishu_auto_doc_on_advance: true,
+        feishu_auto_sync_bitable: true,
+      });
+      const testRes = await api.testFeishuConnection();
+      if (testRes.chats?.length) {
+        setChats(testRes.chats);
+        if (!selectedChatId && testRes.chats[0]?.chat_id) {
+          await api.updateSettings({ feishu_default_chat_id: testRes.chats[0].chat_id });
+          setSelectedChatId(testRes.chats[0].chat_id);
+        }
+      }
+      setHotAppId('');
+      setHotAppSecret('');
+      if (testRes.ok) {
+        setShowHotConfig(false);
+      }
+      await Promise.all([loadFeishu(), onRefreshGlobal()]);
+      setTimeout(() => {
+        loadFeishu().catch(() => {});
+      }, 1500);
+      onToast(
+        testRes.ok
+          ? `凭证已热写入本地 .env 并连上飞书！${testRes.message}`
+          : `凭证已热写入 .env，但连通性校验未通过：${testRes.message}`,
+        testRes.ok ? 'success' : 'error',
+      );
+    } catch (err: any) {
+      onToast(err.message || '保存飞书凭证失败', 'error');
+    } finally {
+      setSavingHotCreds(false);
+    }
+  };
+
+  const handleTestConnection = async () => {
+    setTestingConn(true);
+    try {
+      const res = await api.testFeishuConnection();
+      if (res.chats?.length) {
+        setChats(res.chats);
+      }
+      onToast(res.message, res.ok ? 'success' : 'error');
+      await loadFeishu();
+    } catch (err: any) {
+      onToast(err.message || '连接探测失败', 'error');
+    } finally {
+      setTestingConn(false);
+    }
+  };
+
+  const handleRestartWs = async () => {
+    setRestartingWs(true);
+    try {
+      const res = await api.restartFeishuWs();
+      onToast(
+        res.ws_status.state === 'connected' || res.ws_status.state === 'starting'
+          ? '已触发飞书 WebSocket 长连接重连，正在建立通道...'
+          : `长连接状态：${res.ws_status.state}${res.ws_status.last_error ? `（${res.ws_status.last_error}）` : ''}`,
+        res.ws_status.state === 'error' ? 'error' : 'info',
+      );
+      setTimeout(() => {
+        loadFeishu().catch(() => {});
+      }, 1200);
+    } catch (err: any) {
+      onToast(err.message || '重连失败', 'error');
+    } finally {
+      setRestartingWs(false);
+    }
+  };
+
+  const handleSaveDefaultChat = async (newChatId: string) => {
+    setSelectedChatId(newChatId);
+    if (newChatId) setChatIdInput(newChatId);
+    try {
+      await api.updateSettings({ feishu_default_chat_id: newChatId });
+      await loadFeishu();
+      onToast(
+        newChatId ? `已将目标招聘群绑定为 ${newChatId}，推送审批卡片将直达该群并支持点击回调！` : '已清除默认招聘群',
+        'success',
+      );
+    } catch (err: any) {
+      onToast(err.message || '保存招聘群失败', 'error');
+    }
+  };
+
+  const handleChangeActiveJd = async (jdId: string) => {
+    try {
+      const res = await api.setFeishuActiveJD(jdId);
+      await loadFeishu();
+      onToast(`已将飞书群默认初筛岗位切换为「${res.active_jd_title}」`, 'success');
+    } catch (err: any) {
+      onToast(err.message || '切换岗位失败', 'error');
+    }
+  };
+
+  const handleBootstrapBitable = async () => {
+    setBootstrappingBitable(true);
+    try {
+      const res = await api.bootstrapFeishuBitable();
+      await loadFeishu();
+      onToast(res.message, res.ok ? 'success' : 'error');
+    } catch (err: any) {
+      onToast(err.message || '初始化多维表格失败', 'error');
+    } finally {
+      setBootstrappingBitable(false);
+    }
+  };
+
+  const handleCreateDocOpenAPI = async (candIdOverride?: string, notifyChat = false) => {
+    const targetId = candIdOverride || cliCandidateId;
+    if (!targetId) {
+      onToast('请先选择一位候选人', 'error');
+      return;
+    }
+    setCreatingOpenApiDoc(true);
+    try {
+      const res = await api.createFeishuDocOpenAPI(targetId, true, notifyChat, selectedChatId);
+      setOpenApiDocResult(res);
+      await Promise.all([loadFeishu(), onRefreshGlobal()]);
+      onToast(res.message, res.ok ? 'success' : 'error');
+    } catch (err: any) {
+      onToast(err.message || '创建飞书云文档失败', 'error');
+    } finally {
+      setCreatingOpenApiDoc(false);
+    }
+  };
+
+  const handleSimulateResumeDrop = async () => {
+    setDroppingResume(true);
+    try {
+      const res = await api.simulateFeishuResumeDrop({
+        jd_id: statusData?.active_jd_id || '',
+      });
+      await Promise.all([loadFeishu(), onRefreshGlobal()]);
+      if (res.card_log_id) {
+        setSelectedCardLogId(res.card_log_id);
+        setInlineUpdatedCard(null);
+      }
+      if (res.candidate_id) {
+        setCliCandidateId(res.candidate_id);
+      }
+      onToast(
+        res.ok
+          ? `群内丢简历演练完成！「${res.candidate_name}」匹配「${res.jd_title}」得分 ${Number(res.overall_score).toFixed(1)}/10，已生成 Card 2.0 审批卡片与 ${res.question_count} 道题`
+          : res.error || '演练失败',
+        res.ok ? 'success' : 'error',
+      );
+    } catch (err: any) {
+      onToast(err.message || '演练失败', 'error');
+    } finally {
+      setDroppingResume(false);
+    }
+  };
+
+  const handleCardButtonClick = async (value: {
+    action: string;
+    candidate_id: string;
+    session_id?: string;
+    decision_stage?: 'screening' | 'interview';
+  }) => {
     if (!value?.action || !value?.candidate_id) return;
     setClickingAction(value.action);
     try {
-      const res = await api.triggerFeishuCardCallback(value.action, value.candidate_id);
-      onToast(res.toast?.content || '飞书回调审批成功！', 'success');
+      const res = await api.triggerFeishuCardCallback(
+        value.action,
+        value.candidate_id,
+        value.session_id || '',
+        value.decision_stage || 'screening',
+      );
+      if (res.card?.data) {
+        setInlineUpdatedCard(res.card.data);
+      }
+      if (res.doc_result) {
+        setOpenApiDocResult(res.doc_result);
+      }
+      const toastType = res.toast?.type === 'warning' || res.toast?.type === 'error' ? 'info' : 'success';
+      onToast(res.toast?.content || '飞书回调审批成功！', toastType);
       await Promise.all([loadFeishu(), onRefreshGlobal()]);
     } catch (err: any) {
       onToast(err.message || '回调失败', 'error');
@@ -131,15 +381,36 @@ export function FeishuHubView({ onRefreshGlobal, onToast }: Props) {
     if (!statusData?.bitable_rows.length) return;
     setSyncingAll(true);
     try {
-      for (const row of statusData.bitable_rows) {
-        await api.syncBitable(row.candidate_id);
-      }
+      const res = await api.syncBitableAll();
       await Promise.all([loadFeishu(), onRefreshGlobal()]);
-      onToast(`已将全部 ${statusData.bitable_rows.length} 条候选人记录同步至飞书多维表格！`, 'success');
+      onToast(res.message, res.ok ? (res.mode === 'live' ? 'success' : 'info') : 'error');
     } catch (err: any) {
       onToast(err.message, 'error');
     } finally {
       setSyncingAll(false);
+    }
+  };
+
+  const handleInlineRowStatusChange = async (candidateId: string, candidateName: string, newStatus: string) => {
+    setUpdatingRowId(candidateId);
+    try {
+      const res = await api.updateCandidateStatus(candidateId, newStatus);
+      await Promise.all([loadFeishu(), onRefreshGlobal()]);
+      if (statusData?.bitable_live && statusData?.auto_sync_bitable) {
+        onToast(
+          `已将「${candidateName}」更新为「${res.candidate.pipeline_status_label}」，正在原地回写飞书多维表格对应行！`,
+          'success',
+        );
+        setTimeout(() => {
+          loadFeishu().catch(() => {});
+        }, 1500);
+      } else {
+        onToast(`已将「${candidateName}」状态更新为「${res.candidate.pipeline_status_label}」`, 'success');
+      }
+    } catch (err: any) {
+      onToast(err.message || '更新状态失败', 'error');
+    } finally {
+      setUpdatingRowId('');
     }
   };
 
@@ -216,7 +487,7 @@ export function FeishuHubView({ onRefreshGlobal, onToast }: Props) {
         slot_start: slot.start,
         slot_end: slot.end,
         interviewer_name: '陈锋（技术面试官）',
-        doc_url: docResult?.doc_url || '',
+        doc_url: selectedCandidateRow?.feishu_doc_url || openApiDocResult?.doc_url || docResult?.doc_url || '',
         dry_run: dryRun,
         buffer_minutes: agendaResult?.buffer_minutes ?? 15,
         idempotency_key: idempotencyKey,
@@ -252,7 +523,8 @@ export function FeishuHubView({ onRefreshGlobal, onToast }: Props) {
       const res = await api.larkCliSendIM({
         candidate_id: cliCandidateId,
         chat_id: chatIdInput,
-        doc_url: docResult?.doc_url || '',
+        doc_url: selectedCandidateRow?.feishu_doc_url || openApiDocResult?.doc_url || docResult?.doc_url || '',
+        doc_draft_ready: Boolean(docResult || openApiDocResult),
         dry_run: dryRun,
       });
       setLastCliConsole({
@@ -303,67 +575,776 @@ export function FeishuHubView({ onRefreshGlobal, onToast }: Props) {
     red: 'from-rose-600 to-red-600',
   };
 
+  const renderMarkdownText = (raw: string) => {
+    const clean = String(raw || '')
+      .replace(/<font[^>]*>(.*?)<\/font>/gi, '$1')
+      .replace(/\*\*/g, '');
+    return clean;
+  };
+
+  const renderCardButton = (btn: any, key: string | number) => {
+    const behaviors: any[] = Array.isArray(btn.behaviors) ? btn.behaviors : [];
+    const openUrlBeh = behaviors.find((b) => b?.type === 'open_url' && b?.default_url);
+    const cbBeh = behaviors.find((b) => b?.type === 'callback');
+    const cbValue = cbBeh?.value || btn.value;
+
+    const style =
+      btn.type === 'primary'
+        ? 'bg-brand-500 text-white hover:bg-brand-600'
+        : btn.type === 'danger'
+        ? 'border border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100'
+        : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-50';
+
+    if (openUrlBeh) {
+      return (
+        <a
+          key={key}
+          href={openUrlBeh.default_url}
+          target="_blank"
+          rel="noreferrer"
+          className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-semibold transition ${style}`}
+        >
+          <ExternalLink className="h-3.5 w-3.5" />
+          {btn.text?.content}
+        </a>
+      );
+    }
+
+    const isBusy = clickingAction && clickingAction === cbValue?.action;
+    const isDisabled = Boolean(btn.disabled) || Boolean(clickingAction);
+    return (
+      <button
+        key={key}
+        disabled={isDisabled}
+        onClick={() => handleCardButtonClick(cbValue)}
+        className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-semibold transition disabled:cursor-not-allowed disabled:opacity-55 ${style}`}
+      >
+        {isBusy && <Loader2 className="h-3 w-3 animate-spin" />}
+        {btn.text?.content}
+      </button>
+    );
+  };
+
+  const renderCardElements = (elements: any[]) =>
+    (elements || []).map((el: any, idx: number) => {
+      if (el.tag === 'hr') return <hr key={idx} className="border-slate-100" />;
+
+      // Card JSON 2.0 column_set (metrics or button row)
+      if (el.tag === 'column_set' && Array.isArray(el.columns)) {
+        const hasButtons = el.columns.some((col: any) =>
+          (col.elements || []).some((ce: any) => ce.tag === 'button'),
+        );
+        if (hasButtons) {
+          return (
+            <div key={idx} className="flex flex-wrap items-center gap-2 pt-1">
+              {el.columns.map((col: any, ci: number) =>
+                (col.elements || []).map((ce: any, cei: number) =>
+                  ce.tag === 'button' ? renderCardButton(ce, `${idx}-${ci}-${cei}`) : null,
+                ),
+              )}
+            </div>
+          );
+        }
+        return (
+          <div
+            key={idx}
+            className={`grid grid-cols-1 gap-3 rounded-xl p-3 sm:grid-cols-2 ${
+              el.background_style === 'grey' ? 'bg-slate-50' : 'bg-white'
+            }`}
+          >
+            {el.columns.map((col: any, ci: number) => (
+              <div key={ci} className="space-y-1.5">
+                {(col.elements || []).map((ce: any, cei: number) => (
+                  <div key={cei} className="whitespace-pre-wrap text-xs leading-relaxed text-slate-700">
+                    {renderMarkdownText(ce.content || ce.text?.content || '')}
+                  </div>
+                ))}
+              </div>
+            ))}
+          </div>
+        );
+      }
+
+      // Card JSON 2.0 markdown block
+      if (el.tag === 'markdown') {
+        const isGreyNote = String(el.content || '').includes("color='grey'");
+        return (
+          <div
+            key={idx}
+            className={
+              isGreyNote
+                ? 'text-[11px] text-slate-400'
+                : 'whitespace-pre-wrap leading-relaxed text-slate-700'
+            }
+          >
+            {renderMarkdownText(el.content || '')}
+          </div>
+        );
+      }
+
+      // Card JSON 2.0 standalone button
+      if (el.tag === 'button') {
+        return <div key={idx}>{renderCardButton(el, idx)}</div>;
+      }
+
+      // Legacy Card JSON 1.0 compatibility
+      if (el.tag === 'div' && el.fields) {
+        return (
+          <div key={idx} className="grid grid-cols-2 gap-3 rounded-xl bg-slate-50 p-3">
+            {el.fields.map((f: any, fi: number) => {
+              const [k, ...rest] = String(f.text?.content || '').split('\n');
+              return (
+                <div key={fi}>
+                  <p className="text-[11px] text-slate-500">{k.replace(/\*\*/g, '')}</p>
+                  <p className="mt-0.5 font-bold text-slate-900">{rest.join(' ').replace(/\*\*/g, '')}</p>
+                </div>
+              );
+            })}
+          </div>
+        );
+      }
+      if (el.tag === 'div' && el.text) {
+        return (
+          <div key={idx} className="whitespace-pre-wrap leading-relaxed text-slate-700">
+            {renderMarkdownText(el.text.content || '')}
+          </div>
+        );
+      }
+      if (el.tag === 'action' && el.actions) {
+        return (
+          <div key={idx} className="flex flex-wrap items-center gap-2 pt-1">
+            {el.actions.map((btn: any, bi: number) => renderCardButton(btn, `${idx}-${bi}`))}
+          </div>
+        );
+      }
+      if (el.tag === 'note') {
+        return (
+          <p key={idx} className="text-[11px] text-slate-400">
+            {el.elements?.[0]?.content}
+          </p>
+        );
+      }
+      return null;
+    });
+
+  const wsStatus = statusData?.ws_status;
+  const activeCardElements = activeCard?.body?.elements || activeCard?.elements || [];
+
   return (
     <div className="space-y-6">
-      {/* Status Banner */}
-      <div className="rounded-2xl border border-indigo-200/70 bg-gradient-to-r from-indigo-50/80 via-white to-brand-50/70 p-5 shadow-soft">
+      {/* Mainline Hero Banner */}
+      <div className="rounded-2xl border border-indigo-200/80 bg-gradient-to-r from-indigo-50/90 via-white to-brand-50/70 p-5 shadow-soft">
         <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
           <div>
             <div className="flex flex-wrap items-center gap-2">
               <span className="inline-flex items-center gap-1.5 rounded-full bg-indigo-600 px-2.5 py-0.5 text-xs font-semibold text-white">
                 <Sparkles className="h-3 w-3" />
-                加分项 · 飞书（Lark）企业招聘深度融合
-              </span>
-              <span
-                className={`rounded-full px-2.5 py-0.5 text-xs font-semibold ${
-                  cliStatus?.authenticated
-                    ? 'bg-emerald-100 text-emerald-800'
-                    : 'bg-violet-100 text-violet-800'
-                }`}
-              >
-                {cliStatus?.authenticated
-                  ? `lark-cli Live 已授权 (${cliStatus.version})`
-                  : 'lark-cli 全真预演沙盒（安装并 auth login 后秒切真实套件）'}
+                核心主线 · 飞书企业自建应用双向招聘中枢
               </span>
               <span
                 className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-xs font-semibold ${
-                  cliStatus?.allow_live_cli_writes
+                  wsStatus?.connected
                     ? 'bg-emerald-100 text-emerald-800'
+                    : wsStatus?.state === 'starting' || wsStatus?.state === 'reconnecting'
+                    ? 'bg-sky-100 text-sky-800'
+                    : wsStatus?.state === 'error'
+                    ? 'bg-rose-100 text-rose-700'
                     : 'bg-slate-200 text-slate-700'
                 }`}
               >
-                <Lock className="h-3 w-3" />
-                {cliStatus?.allow_live_cli_writes ? '服务端 Live 写入：已允许' : '服务端 Live 写入：已锁定关闭'}
+                {wsStatus?.connected ? <Wifi className="h-3 w-3" /> : <WifiOff className="h-3 w-3" />}
+                {wsStatus?.connected
+                  ? `WS 长连接在线 · 已收 ${wsStatus.events_received} 事件`
+                  : wsStatus?.state === 'starting'
+                  ? 'WS 长连接握手中...'
+                  : wsStatus?.state === 'error'
+                  ? `WS 异常: ${wsStatus.last_error?.slice(0, 32)}`
+                  : 'WS 长连接未启用（配 App 凭证自动上线）'}
               </span>
               <span
                 className={`rounded-full px-2.5 py-0.5 text-xs font-semibold ${
-                  statusData?.webhook_live
+                  statusData?.app_bot_live
                     ? 'bg-emerald-100 text-emerald-800'
-                    : 'bg-amber-100 text-amber-800'
+                    : statusData?.webhook_live
+                    ? 'bg-amber-100 text-amber-800'
+                    : 'bg-violet-100 text-violet-800'
                 }`}
               >
-                {statusData?.webhook_live ? 'Webhook 实时推送' : '交互式审批卡片沙盒'}
+                {statusData?.app_bot_live
+                  ? 'Card 2.0 应用机器人（真实双向回调）'
+                  : statusData?.webhook_live
+                  ? 'Webhook 单向推送'
+                  : 'Card 2.0 交互式沙盒'}
               </span>
+              {statusData?.bitable_url && (
+                <a
+                  href={statusData.bitable_url}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2.5 py-0.5 text-xs font-semibold text-emerald-700 ring-1 ring-emerald-200 hover:bg-emerald-100"
+                >
+                  <ExternalLink className="h-3 w-3" />
+                  打开真实飞书多维表格
+                </a>
+              )}
             </div>
             <h2 className="mt-2 text-lg font-bold text-slate-900">
-              lark-cli 官方套件联动（云文档 · 日历约面 · 群速报）+ 审批卡片 + 多维表格 + ChatOps
+              群内丢简历自动初筛 → Card 2.0 审批回写 → 自动建云文档题本 & 多维表格同步 → 群聊 @ChatOps
             </h2>
             <p className="mt-1 text-xs text-slate-600">
-              基于飞书官方 <code className="rounded bg-white px-1.5 py-0.5 text-[11px] text-indigo-700">@larksuite/cli</code> 三层命令架构（快捷命令 <code className="rounded bg-white px-1 text-[11px]">+create/+agenda</code>、双身份隔离 <code className="rounded bg-white px-1 text-[11px]">--as user|bot</code>、安全闸门 <code className="rounded bg-white px-1 text-[11px]">--dry-run</code>）打通企业招聘端到端闭环。
+              基于飞书官方 <code className="rounded bg-white px-1.5 py-0.5 text-[11px] text-indigo-700">lark-oapi</code>{' '}
+              WebSocket 长连接（零公网 IP / 零内网穿透）+ Open API（IM / Docx / Bitable / Drive 权限）+{' '}
+              <code className="rounded bg-white px-1.5 py-0.5 text-[11px] text-indigo-700">lark-cli</code> 双轨融合。
             </p>
           </div>
-          <button
-            onClick={loadFeishu}
-            disabled={loading}
-            className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 shadow-sm hover:bg-slate-50"
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
-            探测 CLI 与同步状态
-          </button>
+          <div className="flex shrink-0 flex-wrap items-center gap-2">
+            <button
+              onClick={() => setShowHotConfig((v) => !v)}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-200 bg-white px-3 py-2 text-xs font-semibold text-indigo-700 hover:bg-indigo-50"
+            >
+              <KeyRound className="h-3.5 w-3.5" />
+              {statusData?.app_configured ? '修改飞书凭证' : '热填入飞书凭证'}
+            </button>
+            <button
+              onClick={handleTestConnection}
+              disabled={testingConn}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3.5 py-2 text-xs font-semibold text-white shadow-sm hover:bg-indigo-700 disabled:opacity-50"
+            >
+              {testingConn ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Zap className="h-3.5 w-3.5" />}
+              测试应用 & 拉群
+            </button>
+            <button
+              onClick={handleRestartWs}
+              disabled={restartingWs}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-200 bg-white px-3 py-2 text-xs font-semibold text-indigo-700 hover:bg-indigo-50 disabled:opacity-50"
+            >
+              <Wifi className={`h-3.5 w-3.5 ${restartingWs ? 'animate-pulse' : ''}`} />
+              重连长连接
+            </button>
+            <button
+              onClick={loadFeishu}
+              disabled={loading}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-700 shadow-sm hover:bg-slate-50"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+              刷新
+            </button>
+          </div>
         </div>
       </div>
 
-      {/* NEW: Official lark-cli Enterprise Suite Orchestrator */}
+      {/* One-Click Hot-Write Feishu Credentials Card (Zero Manual .env Editing for HR) */}
+      {showHotConfig && (
+        <form
+          onSubmit={handleSaveHotCredentials}
+          className="rounded-2xl border border-indigo-200 bg-indigo-50/40 p-5 shadow-soft"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-indigo-600 text-white">
+                <KeyRound className="h-4 w-4" />
+              </div>
+              <div>
+                <h3 className="text-sm font-bold text-slate-900">
+                  飞书企业应用一键热接入（HR 免改文件 · 保存即自动持久化至本地 <code className="font-mono">.env</code> 并拉起长连接）
+                </h3>
+                <p className="text-xs text-slate-600">
+                  从飞书开放平台「凭证与基础信息」复制 App ID 与 App Secret 粘贴到下方即可热生效；密钥仅保存在本地被 <code className="font-mono">.gitignore</code> 忽略的 <code className="font-mono">.env</code> 中，绝不硬编码入源码。
+                </p>
+              </div>
+            </div>
+            {statusData?.app_configured && (
+              <button
+                type="button"
+                onClick={() => setShowHotConfig(false)}
+                className="text-xs font-medium text-slate-500 hover:text-slate-800"
+              >
+                收起
+              </button>
+            )}
+          </div>
+
+          <div className="mt-3.5 grid grid-cols-1 gap-3 md:grid-cols-12">
+            <div className="md:col-span-4">
+              <label className="mb-1 block text-[11px] font-semibold text-slate-700">飞书 App ID</label>
+              <input
+                value={hotAppId}
+                onChange={(e) => setHotAppId(e.target.value)}
+                placeholder="cli_xxxxxxxxxxxx"
+                className="w-full rounded-xl border border-indigo-200 bg-white px-3 py-2 font-mono text-xs text-slate-800 outline-none focus:border-indigo-500"
+              />
+            </div>
+            <div className="md:col-span-5">
+              <label className="mb-1 block text-[11px] font-semibold text-slate-700">飞书 App Secret</label>
+              <input
+                type="password"
+                value={hotAppSecret}
+                onChange={(e) => setHotAppSecret(e.target.value)}
+                placeholder="粘贴 App Secret（保存后自动脱敏展示）"
+                className="w-full rounded-xl border border-indigo-200 bg-white px-3 py-2 font-mono text-xs text-slate-800 outline-none focus:border-indigo-500"
+              />
+            </div>
+            <div className="flex items-end md:col-span-3">
+              <button
+                type="submit"
+                disabled={savingHotCreds}
+                className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white shadow-sm transition hover:bg-indigo-700 disabled:opacity-50"
+              >
+                {savingHotCreds ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Zap className="h-3.5 w-3.5" />}
+                保存并立即连接飞书
+              </button>
+            </div>
+          </div>
+        </form>
+      )}
+
+      {/* Mainline Control Deck: Enterprise App Bot + Group Drop + Open API Doc + Bitable Bootstrap */}
+      <div className="rounded-2xl border border-indigo-200/70 bg-white p-5 shadow-soft">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-3.5">
+          <div>
+            <h3 className="text-sm font-bold text-slate-900">飞书企业自建应用主线控制台（Open API + WebSocket 长连接）</h3>
+            <p className="mt-0.5 text-xs text-slate-500">
+              在飞书群里直接发 PDF/Word 简历文件或 @HirePilot 指令，无需离开飞书即可完成初筛审批、生成云文档题本与入库多维表格
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              onClick={handleSimulateResumeDrop}
+              disabled={droppingResume}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-brand-500 px-3.5 py-2 text-xs font-semibold text-white shadow-sm hover:bg-brand-600 disabled:opacity-50"
+            >
+              {droppingResume ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Upload className="h-3.5 w-3.5" />}
+              演练：飞书群丢简历自动初筛
+            </button>
+            <button
+              onClick={() => handleCreateDocOpenAPI(cliCandidateId, Boolean(statusData?.app_bot_live))}
+              disabled={creatingOpenApiDoc || !cliCandidateId}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white shadow-sm hover:bg-emerald-700 disabled:opacity-50"
+            >
+              {creatingOpenApiDoc ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <FileText className="h-3.5 w-3.5" />}
+              Open API 创建云文档题本
+            </button>
+            <button
+              onClick={handleBootstrapBitable}
+              disabled={bootstrappingBitable}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs font-semibold text-emerald-800 hover:bg-emerald-100 disabled:opacity-50"
+            >
+              {bootstrappingBitable ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Database className="h-3.5 w-3.5" />}
+              一键新建/校验多维表格
+            </button>
+          </div>
+        </div>
+
+        <div className="mt-4 grid grid-cols-1 gap-3 lg:grid-cols-3">
+          {/* Active JD for Feishu Group Resume Drops */}
+          <div className="rounded-xl border border-slate-200/80 bg-slate-50/70 p-3">
+            <label className="block text-[11px] font-semibold text-slate-600">
+              飞书群丢简历默认匹配岗位（也支持群内发 <code className="font-mono">/切换岗位</code>）
+            </label>
+            <select
+              value={statusData?.active_jd_id || ''}
+              onChange={(e) => handleChangeActiveJd(e.target.value)}
+              className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-800 outline-none focus:border-indigo-400"
+            >
+              {jds.length === 0 && (
+                <option value="">{statusData?.active_jd_title || '请先创建或加载岗位 JD'}</option>
+              )}
+              {jds.map((j) => (
+                <option key={j.id} value={j.id}>
+                  {j.title}（{j.department} · {j.candidate_count}人）
+                </option>
+              ))}
+            </select>
+          </div>
+
+          {/* Target Feishu Group Chat selector */}
+          <div className="rounded-xl border border-slate-200/80 bg-slate-50/70 p-3">
+            <label className="block text-[11px] font-semibold text-slate-600">
+              目标招聘群（应用机器人推送 Card 2.0 接收群）
+            </label>
+            {chats.length > 0 ? (
+              <select
+                value={selectedChatId}
+                onChange={(e) => handleSaveDefaultChat(e.target.value)}
+                className="mt-1.5 w-full rounded-lg border border-indigo-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-800 outline-none focus:border-indigo-400"
+              >
+                <option value="">-- 选择机器人所在真实飞书群 --</option>
+                {chats.map((c) => (
+                  <option key={c.chat_id} value={c.chat_id}>
+                    {c.name} ({c.chat_id})
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <div className="mt-1.5 flex gap-1.5">
+                <input
+                  value={selectedChatId}
+                  onChange={(e) => setSelectedChatId(e.target.value)}
+                  placeholder="oc_xxx（配置 App 凭证后点「测试应用 & 拉群」自动选择）"
+                  className="min-w-0 flex-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-[11px] text-slate-700 outline-none focus:border-indigo-400"
+                />
+                <button
+                  type="button"
+                  onClick={() => handleSaveDefaultChat(selectedChatId)}
+                  className="shrink-0 rounded-lg bg-slate-900 px-2.5 py-1.5 text-[11px] font-semibold text-white hover:bg-slate-800"
+                >
+                  绑定
+                </button>
+              </div>
+            )}
+          </div>
+
+          {/* Target Candidate Selector */}
+          <div className="rounded-xl border border-slate-200/80 bg-slate-50/70 p-3">
+            <label className="block text-[11px] font-semibold text-slate-600">
+              当前操作候选人（用于云文档题本 / 日历约面 / 群速报）
+            </label>
+            <select
+              value={cliCandidateId}
+              onChange={(e) => {
+                setCliCandidateId(e.target.value);
+                setDocResult(null);
+                setOpenApiDocResult(null);
+              }}
+              className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-800 outline-none focus:border-brand-400"
+            >
+              {(!statusData || statusData.bitable_rows.length === 0) && (
+                <option value="">暂无候选人（可点右上角演练或总览加载演示包）</option>
+              )}
+              {(statusData?.bitable_rows || []).map((r) => (
+                <option key={r.candidate_id} value={r.candidate_id}>
+                  {r.name} — {r.job_title}（{Number(r.overall_score).toFixed(1)}/10 · {r.pipeline_status_label}）
+                </option>
+              ))}
+            </select>
+          </div>
+        </div>
+
+        {/* Open API Doc Result Banner */}
+        {openApiDocResult && (
+          <div className="mt-3 rounded-xl border border-emerald-200 bg-emerald-50/60 p-3.5 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <FileText className="h-4 w-4 text-emerald-700" />
+                <span className="font-bold text-emerald-900">{openApiDocResult.title}</span>
+                <span className="rounded-full bg-white px-2 py-0.5 text-[10px] font-semibold text-emerald-700 ring-1 ring-emerald-200">
+                  {openApiDocResult.executed_live ? `真实云文档 · 权限 ${openApiDocResult.permission_status}` : '沙盒预览'}
+                </span>
+              </div>
+              <div className="flex items-center gap-2">
+                {openApiDocResult.doc_url && (
+                  <a
+                    href={openApiDocResult.doc_url}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-emerald-700"
+                  >
+                    <ExternalLink className="h-3 w-3" />
+                    在飞书中打开题本
+                  </a>
+                )}
+                <button
+                  onClick={() => setShowOpenApiMarkdown(!showOpenApiMarkdown)}
+                  className="rounded-lg bg-white px-2.5 py-1 text-[11px] font-semibold text-emerald-800 ring-1 ring-emerald-200 hover:bg-emerald-50"
+                >
+                  {showOpenApiMarkdown ? '收起 Markdown' : '预览题本全文'}
+                </button>
+              </div>
+            </div>
+            {showOpenApiMarkdown && openApiDocResult.markdown_preview && (
+              <pre className="mt-2.5 max-h-64 overflow-y-auto whitespace-pre-wrap rounded-lg bg-white p-3 text-[11px] leading-relaxed text-slate-700 ring-1 ring-emerald-100">
+                {openApiDocResult.markdown_preview}
+              </pre>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Main 2-Column Interactive Workspace: Card JSON 2.0 Preview + ChatOps */}
+      <div className="grid grid-cols-1 gap-6 xl:grid-cols-12">
+        {/* Left: Interactive Feishu Card JSON 2.0 Simulator */}
+        <div className="rounded-2xl border border-slate-200/80 bg-white p-5 shadow-soft xl:col-span-7">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
+            <div className="flex items-center gap-2">
+              <Send className="h-4 w-4 text-brand-600" />
+              <h3 className="text-sm font-bold text-slate-900">
+                飞书交互式审批卡片（Card JSON {activeCard?.schema === '2.0' ? '2.0' : '1.0'} · 点击实时回写刷新）
+              </h3>
+            </div>
+            <div className="flex items-center gap-2">
+              {cardLogs.length > 0 && (
+                <select
+                  value={activeCardLog?.id || ''}
+                  onChange={(e) => handleSelectCardLog(e.target.value)}
+                  className="max-w-[200px] truncate rounded-lg border border-slate-200 bg-slate-50 py-1 pl-2.5 pr-6 text-xs text-slate-700"
+                >
+                  {cardLogs.map((l) => (
+                    <option key={l.id} value={l.id}>
+                      {l.title}
+                    </option>
+                  ))}
+                </select>
+              )}
+              <button
+                onClick={() => setShowRawJson(!showRawJson)}
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-600 hover:bg-slate-50"
+              >
+                <Code2 className="h-3.5 w-3.5" />
+                {showRawJson ? '卡片视图' : '查看 Card JSON'}
+              </button>
+            </div>
+          </div>
+
+          {!activeCard ? (
+            <div className="my-8 rounded-xl border border-dashed border-slate-200 p-8 text-center text-xs text-slate-400">
+              尚未推送过飞书审批卡片。点击上方「演练：飞书群丢简历自动初筛」，或在「场景一 / 场景二」点击「推送飞书审批卡片」。
+            </div>
+          ) : showRawJson ? (
+            <pre className="mt-4 max-h-[440px] overflow-auto rounded-xl bg-slate-900 p-4 text-[11px] leading-relaxed text-emerald-300">
+              {JSON.stringify(inlineUpdatedCard ? { msg_type: 'interactive', card: inlineUpdatedCard } : activeCardLog?.payload, null, 2)}
+            </pre>
+          ) : (
+            <div className="mt-4 overflow-hidden rounded-2xl border border-slate-200 shadow-card">
+              <div
+                className={`bg-gradient-to-r px-5 py-3.5 text-white ${
+                  headerBgMap[activeCard.header?.template] || headerBgMap.blue
+                }`}
+              >
+                <p className="text-sm font-bold">{activeCard.header?.title?.content}</p>
+                {activeCardSubtitle && <p className="mt-0.5 text-xs text-white/85">{activeCardSubtitle}</p>}
+              </div>
+
+              <div className="space-y-3.5 bg-white p-5 text-xs">{renderCardElements(activeCardElements)}</div>
+            </div>
+          )}
+        </div>
+
+        {/* Right: Feishu Group ChatOps Bot Simulator */}
+        <div className="flex flex-col rounded-2xl border border-slate-200/80 bg-white p-5 shadow-soft xl:col-span-5">
+          <div className="flex items-center justify-between gap-2 border-b border-slate-100 pb-3">
+            <div className="flex min-w-0 items-center gap-2">
+              <Bot className="h-4 w-4 shrink-0 text-indigo-600" />
+              <h3 className="truncate text-sm font-bold text-slate-900">飞书群 ChatOps 机器人</h3>
+            </div>
+            <span className="shrink-0 rounded bg-indigo-50 px-2 py-0.5 font-mono text-[10px] text-indigo-700">
+              WS + /webhook/event
+            </span>
+          </div>
+
+          <div className="mt-3 flex flex-wrap gap-1.5">
+            {[
+              '@HirePilot /统计',
+              '@HirePilot /高分候选人',
+              '@HirePilot /岗位列表',
+              '@HirePilot /搜人 8分以上 确定性校验',
+              '@HirePilot /题本 黄骥峥',
+              '@HirePilot /帮助',
+            ].map((preset) => (
+              <button
+                key={preset}
+                onClick={() => handleChatOps(preset)}
+                className="rounded-full bg-slate-100 px-2.5 py-1 text-[11px] font-medium text-slate-700 transition hover:bg-indigo-50 hover:text-indigo-700"
+              >
+                {preset}
+              </button>
+            ))}
+          </div>
+
+          <div
+            className="mt-3 flex-1 space-y-3 overflow-y-auto rounded-xl bg-slate-50/80 p-3.5"
+            style={{ minHeight: 250, maxHeight: 340 }}
+          >
+            {chatHistory.map((m, i) => (
+              <div key={i} className={`flex flex-col ${m.sender === 'user' ? 'items-end' : 'items-start'}`}>
+                <div
+                  className={`max-w-[92%] whitespace-pre-wrap rounded-xl px-3.5 py-2.5 text-xs leading-relaxed ${
+                    m.sender === 'user'
+                      ? 'bg-brand-500 text-white'
+                      : 'border border-slate-200/80 bg-white text-slate-700'
+                  }`}
+                >
+                  {m.text.replace(/\*\*/g, '')}
+                </div>
+                <span className="mt-0.5 text-[10px] text-slate-400">{m.time}</span>
+              </div>
+            ))}
+          </div>
+
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              handleChatOps();
+            }}
+            className="mt-3 flex gap-2"
+          >
+            <input
+              value={chatInput}
+              onChange={(e) => setChatInput(e.target.value)}
+              placeholder="输入指令，如 @HirePilot /切换岗位 核聚变 或 /搜人 LangGraph"
+              className="flex-1 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs outline-none focus:border-brand-400 focus:bg-white"
+            />
+            <button
+              type="submit"
+              className="inline-flex items-center gap-1 rounded-xl bg-slate-900 px-3.5 py-2 text-xs font-semibold text-white hover:bg-slate-800"
+            >
+              <Terminal className="h-3.5 w-3.5" />
+              发送
+            </button>
+          </form>
+        </div>
+      </div>
+
+      {/* Feishu Bitable Live ATS Maintenance View */}
+      <div className="rounded-2xl border border-slate-200/80 bg-white p-5 shadow-soft">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <Table2 className="h-4 w-4 text-emerald-600" />
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="text-sm font-bold text-slate-900">
+                  飞书多维表格（Bitable）实时状态维护中枢（19 列 ATS 标准 Schema）
+                </h3>
+                {statusData?.bitable_live && statusData?.auto_sync_bitable && (
+                  <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 ring-1 ring-emerald-200">
+                    <Zap className="h-2.5 w-2.5" />
+                    自动原地维护已开启
+                  </span>
+                )}
+              </div>
+              <p className="text-xs text-slate-500">
+                以「候选人ID」为主键维护单行记录：每次初筛入库、流程推进/淘汰、模拟面试出分、HR 校准、云文档生成或删除都会自动原地回写飞书对应行，不重复插行
+              </p>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {statusData?.bitable_url && (
+              <a
+                href={statusData.bitable_url}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-300 bg-emerald-50 px-3 py-2 text-xs font-semibold text-emerald-800 hover:bg-emerald-100"
+              >
+                <ExternalLink className="h-3.5 w-3.5" />
+                打开真实飞书多维表格
+              </a>
+            )}
+            <button
+              onClick={handleBootstrapBitable}
+              disabled={bootstrappingBitable}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-200 bg-white px-3 py-2 text-xs font-semibold text-emerald-800 hover:bg-emerald-50 disabled:opacity-50"
+            >
+              {bootstrappingBitable ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Database className="h-3.5 w-3.5" />}
+              {statusData?.bitable_live ? '校验/升级 19 列字段' : '一键新建飞书多维表格'}
+            </button>
+            <button
+              onClick={handleSyncAllBitable}
+              disabled={syncingAll || !statusData?.bitable_rows.length}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white shadow-sm hover:bg-emerald-700 disabled:opacity-50"
+            >
+              {syncingAll ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <CheckCircle2 className="h-3.5 w-3.5" />}
+              清理空行并原地校准同步
+            </button>
+          </div>
+        </div>
+
+        <div className="mt-4 overflow-x-auto">
+          <table className="w-full min-w-[760px] border-collapse text-left text-xs">
+            <thead>
+              <tr className="border-y border-slate-200 bg-slate-50/80 text-slate-500">
+                <th className="whitespace-nowrap px-2.5 py-2.5 font-semibold">候选人</th>
+                <th className="whitespace-nowrap px-2.5 py-2.5 font-semibold">应聘岗位</th>
+                <th className="whitespace-nowrap px-2.5 py-2.5 font-semibold">匹配分</th>
+                <th className="whitespace-nowrap px-2.5 py-2.5 font-semibold">证据核验</th>
+                <th className="whitespace-nowrap px-2.5 py-2.5 font-semibold">AI 初筛建议</th>
+                <th className="whitespace-nowrap px-2.5 py-2.5 font-semibold">流程状态</th>
+                <th className="whitespace-nowrap px-2.5 py-2.5 font-semibold">飞书云文档题本</th>
+                <th className="whitespace-nowrap px-2.5 py-2.5 font-semibold">Bitable 记录 ID</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {(statusData?.bitable_rows || []).map((row) => (
+                <tr key={row.candidate_id} className="hover:bg-slate-50/70">
+                  <td className="whitespace-nowrap px-2.5 py-3">
+                    <p className="font-semibold text-slate-900">{row.name}</p>
+                    {row.source_filename && (
+                      <p className="max-w-[140px] truncate text-[10px] text-slate-400" title={row.source_filename}>
+                        {row.source_filename}
+                      </p>
+                    )}
+                  </td>
+                  <td className="max-w-[190px] truncate px-2.5 py-3 text-slate-600" title={row.job_title}>
+                    {row.job_title}
+                  </td>
+                  <td className="whitespace-nowrap px-2.5 py-3 font-bold tabular-nums text-brand-600">
+                    {Number(row.overall_score).toFixed(1)} / 10
+                  </td>
+                  <td className="whitespace-nowrap px-2.5 py-3 text-emerald-700">{row.grounding_rate}%</td>
+                  <td className="whitespace-nowrap px-2.5 py-3 text-slate-700">{row.recommendation}</td>
+                  <td className="whitespace-nowrap px-2.5 py-3">
+                    <div className="flex items-center gap-1.5">
+                      <PipelineStatusPill status={row.pipeline_status} label={row.pipeline_status_label} />
+                      <select
+                        value={row.pipeline_status}
+                        disabled={updatingRowId === row.candidate_id}
+                        onChange={(e) => handleInlineRowStatusChange(row.candidate_id, row.name, e.target.value)}
+                        title="直接变更流程状态并自动原地回写飞书多维表格"
+                        className="rounded-md border border-slate-200 bg-white px-1.5 py-0.5 text-[10px] font-medium text-slate-600 outline-none hover:border-emerald-400 focus:border-emerald-500 disabled:opacity-50"
+                      >
+                        <option value="screened">待评审</option>
+                        <option value="advance_interview">推进正式面试</option>
+                        <option value="interviewing">面试中</option>
+                        <option value="talent_pool">放入人才库</option>
+                        <option value="offer">建议录用</option>
+                        <option value="rejected">淘汰归档</option>
+                      </select>
+                    </div>
+                  </td>
+                  <td className="whitespace-nowrap px-2.5 py-3">
+                    {row.feishu_doc_url ? (
+                      <a
+                        href={row.feishu_doc_url}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-1 rounded bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-700 hover:bg-emerald-100"
+                      >
+                        <ExternalLink className="h-3 w-3" />
+                        打开题本
+                      </a>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => handleCreateDocOpenAPI(row.candidate_id, false)}
+                        className="text-[11px] font-medium text-indigo-600 hover:underline"
+                      >
+                        + 生成云文档
+                      </button>
+                    )}
+                  </td>
+                  <td className="whitespace-nowrap px-2.5 py-3 font-mono text-[11px] text-slate-500">
+                    {row.synced ? (
+                      <span className="inline-flex items-center gap-1 rounded bg-emerald-50 px-2 py-0.5 text-emerald-700">
+                        <ExternalLink className="h-3 w-3 shrink-0" />
+                        {row.record_id}
+                      </span>
+                    ) : (
+                      <span className="text-slate-400">未同步</span>
+                    )}
+                  </td>
+                </tr>
+              ))}
+              {(!statusData || statusData.bitable_rows.length === 0) && (
+                <tr>
+                  <td colSpan={8} className="py-8 text-center text-slate-400">
+                    暂无候选人数据
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      {/* Secondary Track: Official lark-cli Enterprise Suite Orchestrator (Calendar Busy/Free & CLI Audit) */}
       <div className="rounded-2xl border border-slate-200/80 bg-white p-5 shadow-soft">
         <div className="flex flex-col gap-3 border-b border-slate-100 pb-4 lg:flex-row lg:items-center lg:justify-between">
           <div className="flex items-center gap-2.5">
@@ -371,15 +1352,26 @@ export function FeishuHubView({ onRefreshGlobal, onToast }: Props) {
               <Terminal className="h-4 w-4" />
             </div>
             <div>
-              <h3 className="text-sm font-bold text-slate-900">
-                飞书官方 <code className="font-mono text-indigo-600">lark-cli</code> 企业套件联动（云文档题本 · 日历约面 · 群速报）
-              </h3>
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="text-sm font-bold text-slate-900">
+                  飞书官方 <code className="font-mono text-indigo-600">lark-cli</code> 个人身份套件联动（日历忙闲约面 · 云文档 · 群速报）
+                </h3>
+                <span
+                  className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                    cliStatus?.allow_live_cli_writes
+                      ? 'bg-emerald-100 text-emerald-800'
+                      : 'bg-slate-200 text-slate-700'
+                  }`}
+                >
+                  <Lock className="h-2.5 w-2.5" />
+                  {cliStatus?.allow_live_cli_writes ? '服务端 Live 写入：已允许' : '服务端 Live 写入：已锁定关闭'}
+                </span>
+              </div>
               <p className="text-xs text-slate-500">{cliStatus?.auth_summary || '正在探测本机 lark-cli 运行时...'}</p>
             </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-3">
-            {/* Dry-Run Harness Safety Gate */}
             <label className="inline-flex cursor-pointer items-center gap-2 rounded-xl border border-amber-200 bg-amber-50/80 px-3 py-1.5 text-xs font-semibold text-amber-800">
               <input
                 type="checkbox"
@@ -394,13 +1386,12 @@ export function FeishuHubView({ onRefreshGlobal, onToast }: Props) {
               onClick={() => setShowInstallGuide(!showInstallGuide)}
               className="inline-flex items-center gap-1 rounded-xl border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-50"
             >
-              3步真实飞书接入指引
+              lark-cli 接入指引
               {showInstallGuide ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
             </button>
           </div>
         </div>
 
-        {/* Collapsible 3-step official lark-cli setup guide */}
         {showInstallGuide && cliStatus?.install_guide && (
           <div className="mt-4 grid grid-cols-1 gap-2.5 rounded-xl border border-indigo-100 bg-indigo-50/40 p-4 sm:grid-cols-2 lg:grid-cols-4">
             {cliStatus.install_guide.map((item) => (
@@ -421,60 +1412,31 @@ export function FeishuHubView({ onRefreshGlobal, onToast }: Props) {
           </div>
         )}
 
-        {/* Server-side Live Write Gate Notice */}
         {!dryRun && cliStatus && !cliStatus.allow_live_cli_writes && (
           <div className="mt-3 flex items-center gap-2 rounded-xl border border-amber-200 bg-amber-50/80 px-3.5 py-2 text-xs text-amber-800">
             <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600" />
             <span>
               当前服务端已关闭真实 CLI 写入开关（<code className="font-mono">ENABLE_LIVE_FEISHU_CLI_WRITES=false</code>
-              ）。取消勾选 <code className="font-mono">--dry-run</code> 提交真实写操作将被服务端安全闸门（HTTP 403）拦截；请在服务器{' '}
-              <code className="font-mono">.env</code> 显式开启并完成 <code className="font-mono">lark-cli auth login</code> 后执行。
+              ），提交真实 CLI 写操作将被服务端安全闸门拦截（HTTP 403）。
             </span>
           </div>
         )}
 
-        {/* Candidate selector bar */}
-        <div className="mt-4 flex flex-wrap items-center gap-3 rounded-xl bg-slate-50 p-3">
-          <span className="text-xs font-semibold text-slate-700">目标候选人：</span>
-          <select
-            value={cliCandidateId}
-            onChange={(e) => {
-              setCliCandidateId(e.target.value);
-              setDocResult(null);
-            }}
-            className="min-w-[240px] flex-1 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 outline-none focus:border-brand-400"
-          >
-            {(!statusData || statusData.bitable_rows.length === 0) && (
-              <option value="">暂无候选人（请先在总览加载演示包）</option>
-            )}
-            {(statusData?.bitable_rows || []).map((r) => (
-              <option key={r.candidate_id} value={r.candidate_id}>
-                {r.name} — {r.job_title}（{Number(r.overall_score).toFixed(1)} / 10 · {r.pipeline_status_label}）
-              </option>
-            ))}
-          </select>
-          <span className="text-[11px] text-slate-500">
-            身份隔离：云文档/日历走 <code className="rounded bg-white px-1 font-mono text-brand-700">--as user</code>，群速报走{' '}
-            <code className="rounded bg-white px-1 font-mono text-violet-700">--as bot</code>
-          </span>
-        </div>
-
-        {/* 3 Enterprise Workflow Action Cards */}
         <div className="mt-4 grid grid-cols-1 gap-4 lg:grid-cols-3">
-          {/* Card 1: Feishu Docs Interview Workbook */}
+          {/* Card 1: Feishu Docs via CLI */}
           <div className="flex flex-col justify-between rounded-xl border border-slate-200/80 bg-slate-50/40 p-4">
             <div>
               <div className="flex items-center justify-between">
                 <span className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-900">
                   <FileText className="h-4 w-4 text-emerald-600" />
-                  1. 生成飞书云文档面试题本
+                  1. CLI 个人身份建云文档题本
                 </span>
                 <span className="rounded bg-emerald-50 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-emerald-700">
                   docs +create
                 </span>
               </div>
               <p className="mt-1.5 text-[11px] leading-relaxed text-slate-500">
-                把 5 维证据评估、RedFlag 风险清单与 12 道定制题及评分标准转为 Markdown，一键写入飞书云文档供面试官边面边记。
+                以面试官个人身份（<code className="font-mono">--as user</code>）写入个人云空间（或使用上方 Open API 一键建组织共享云文档）。
               </p>
               {docResult && (
                 <div className="mt-3 rounded-lg border border-emerald-200 bg-white p-2.5 text-[11px]">
@@ -514,7 +1476,7 @@ export function FeishuHubView({ onRefreshGlobal, onToast }: Props) {
                 </span>
               </div>
               <p className="mt-1.5 text-[11px] leading-relaxed text-slate-500">
-                查询面试官未来 3 个工作日飞书日程避让冲突，一键预约带飞书视频会议与云文档题本链接的正式面试日程。
+                查询面试官飞书日程避让 ±15 分钟缓冲冲突，自动附带已生成的飞书云文档题本链接并预约飞书视频面试。
               </p>
 
               {agendaResult && (
@@ -531,23 +1493,9 @@ export function FeishuHubView({ onRefreshGlobal, onToast }: Props) {
                         (agendaResult.data_source === 'real_calendar' ? '真实飞书日历' : '演示样例日程')}
                     </span>
                     <span className="font-mono text-[10px] text-slate-400">
-                      {agendaResult.timezone || 'Asia/Shanghai'} · ±{agendaResult.buffer_minutes ?? 15}m 缓冲
+                      ±{agendaResult.buffer_minutes ?? 15}m 缓冲
                     </span>
                   </div>
-                  {Array.isArray(agendaResult.busy_events) && agendaResult.busy_events.length > 0 && (
-                    <div className="rounded-lg border border-slate-200/80 bg-white p-2 text-[10px] text-slate-500">
-                      <p className="font-semibold text-slate-600">
-                        已识别占忙会议（{agendaResult.busy_events.length} 场）：
-                      </p>
-                      <ul className="mt-1 space-y-0.5">
-                        {agendaResult.busy_events.slice(0, 3).map((ev: any, i: number) => (
-                          <li key={i} className="truncate">
-                            · {ev.start?.slice(5, 16)} ~ {ev.end?.slice(11, 16)} {ev.title}
-                          </li>
-                        ))}
-                      </ul>
-                    </div>
-                  )}
                   <p className="text-[10px] font-semibold text-slate-500">推荐无冲突 60 分钟空档：</p>
                   {agendaResult.recommended_slots.map((slot: any, idx: number) => (
                     <button
@@ -601,7 +1549,7 @@ export function FeishuHubView({ onRefreshGlobal, onToast }: Props) {
                 </span>
               </div>
               <p className="mt-1.5 text-[11px] leading-relaxed text-slate-500">
-                以机器人身份（<code className="font-mono">--as bot</code>）将候选人校准分、证据核验率与刚生成的云文档题本直链推送至指定招聘群。
+                以机器人身份（<code className="font-mono">--as bot</code>）将候选人校准分、证据核验率与云文档直链推送至指定群。
               </p>
               <div className="mt-3">
                 <label className="mb-1 block text-[10px] font-semibold text-slate-500">目标飞书群 Chat ID</label>
@@ -623,7 +1571,6 @@ export function FeishuHubView({ onRefreshGlobal, onToast }: Props) {
           </div>
         </div>
 
-        {/* Live CLI Command & Output Audit Console */}
         {lastCliConsole && (
           <div className="mt-4 overflow-hidden rounded-xl border border-slate-800 bg-slate-950 text-xs">
             <div className="flex items-center justify-between border-b border-slate-800 bg-slate-900 px-3.5 py-2">
@@ -649,7 +1596,6 @@ export function FeishuHubView({ onRefreshGlobal, onToast }: Props) {
           </div>
         )}
 
-        {/* Expandable Markdown Preview of Generated Feishu Doc */}
         {showDocMarkdown && docResult?.markdown_preview && (
           <div className="mt-4 rounded-xl border border-emerald-200 bg-emerald-50/30 p-4">
             <div className="mb-2 flex items-center justify-between">
@@ -669,276 +1615,13 @@ export function FeishuHubView({ onRefreshGlobal, onToast }: Props) {
         )}
       </div>
 
-      {/* Main 2-Column Interactive Workspace: Card Preview + ChatOps */}
-      <div className="grid grid-cols-1 gap-6 xl:grid-cols-12">
-        {/* Left: Interactive Feishu Card Simulator */}
-        <div className="rounded-2xl border border-slate-200/80 bg-white p-5 shadow-soft xl:col-span-7">
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
-            <div className="flex items-center gap-2">
-              <Send className="h-4 w-4 text-brand-600" />
-              <h3 className="text-sm font-bold text-slate-900">飞书交互式审批卡片（可点击实测回调）</h3>
-            </div>
-            <div className="flex items-center gap-2">
-              {cardLogs.length > 0 && (
-                <select
-                  value={activeCardLog?.id || ''}
-                  onChange={(e) => setSelectedCardLogId(e.target.value)}
-                  className="max-w-[200px] truncate rounded-lg border border-slate-200 bg-slate-50 py-1 pl-2.5 pr-6 text-xs text-slate-700"
-                >
-                  {cardLogs.map((l) => (
-                    <option key={l.id} value={l.id}>
-                      {l.title}
-                    </option>
-                  ))}
-                </select>
-              )}
-              <button
-                onClick={() => setShowRawJson(!showRawJson)}
-                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-600 hover:bg-slate-50"
-              >
-                <Code2 className="h-3.5 w-3.5" />
-                {showRawJson ? '卡片视图' : '查看 Card JSON'}
-              </button>
-            </div>
-          </div>
-
-          {!activeCard ? (
-            <div className="my-8 rounded-xl border border-dashed border-slate-200 p-8 text-center text-xs text-slate-400">
-              尚未推送过飞书审批卡片。请先在「总览」一键加载演示包，或在「场景一 / 场景二」点击「推送飞书审批卡片」。
-            </div>
-          ) : showRawJson ? (
-            <pre className="mt-4 max-h-[420px] overflow-auto rounded-xl bg-slate-900 p-4 text-[11px] leading-relaxed text-emerald-300">
-              {JSON.stringify(activeCardLog?.payload, null, 2)}
-            </pre>
-          ) : (
-            <div className="mt-4 overflow-hidden rounded-2xl border border-slate-200 shadow-card">
-              <div
-                className={`bg-gradient-to-r px-5 py-3.5 text-white ${
-                  headerBgMap[activeCard.header?.template] || headerBgMap.blue
-                }`}
-              >
-                <p className="text-sm font-bold">{activeCard.header?.title?.content}</p>
-                {activeCard.header?.subtitle?.content && (
-                  <p className="mt-0.5 text-xs text-white/85">{activeCard.header.subtitle.content}</p>
-                )}
-              </div>
-
-              <div className="space-y-3.5 bg-white p-5 text-xs">
-                {(activeCard.elements || []).map((el: any, idx: number) => {
-                  if (el.tag === 'hr') return <hr key={idx} className="border-slate-100" />;
-                  if (el.tag === 'div' && el.fields) {
-                    return (
-                      <div key={idx} className="grid grid-cols-2 gap-3 rounded-xl bg-slate-50 p-3">
-                        {el.fields.map((f: any, fi: number) => {
-                          const [k, ...rest] = String(f.text?.content || '').split('\n');
-                          return (
-                            <div key={fi}>
-                              <p className="text-[11px] text-slate-500">{k.replace(/\*\*/g, '')}</p>
-                              <p className="mt-0.5 font-bold text-slate-900">
-                                {rest.join(' ').replace(/\*\*/g, '')}
-                              </p>
-                            </div>
-                          );
-                        })}
-                      </div>
-                    );
-                  }
-                  if (el.tag === 'div' && el.text) {
-                    return (
-                      <div key={idx} className="whitespace-pre-wrap leading-relaxed text-slate-700">
-                        {String(el.text.content || '').replace(/\*\*/g, '')}
-                      </div>
-                    );
-                  }
-                  if (el.tag === 'action' && el.actions) {
-                    return (
-                      <div key={idx} className="flex flex-wrap items-center gap-2 pt-1">
-                        {el.actions.map((btn: any, bi: number) => {
-                          const style =
-                            btn.type === 'primary'
-                              ? 'bg-brand-500 text-white hover:bg-brand-600'
-                              : btn.type === 'danger'
-                              ? 'border border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100'
-                              : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-50';
-                          const isBusy = clickingAction === btn.value?.action;
-                          return (
-                            <button
-                              key={bi}
-                              disabled={Boolean(clickingAction)}
-                              onClick={() => handleCardButtonClick(btn.value)}
-                              className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-semibold transition disabled:opacity-50 ${style}`}
-                            >
-                              {isBusy && <Loader2 className="h-3 w-3 animate-spin" />}
-                              {btn.text?.content}
-                            </button>
-                          );
-                        })}
-                      </div>
-                    );
-                  }
-                  if (el.tag === 'note') {
-                    return (
-                      <p key={idx} className="text-[11px] text-slate-400">
-                        {el.elements?.[0]?.content}
-                      </p>
-                    );
-                  }
-                  return null;
-                })}
-              </div>
-            </div>
-          )}
-        </div>
-
-        {/* Right: Feishu Group ChatOps Bot Simulator */}
-        <div className="flex flex-col rounded-2xl border border-slate-200/80 bg-white p-5 shadow-soft xl:col-span-5">
-          <div className="flex items-center justify-between gap-2 border-b border-slate-100 pb-3">
-            <div className="flex min-w-0 items-center gap-2">
-              <Bot className="h-4 w-4 shrink-0 text-indigo-600" />
-              <h3 className="truncate text-sm font-bold text-slate-900">飞书群 ChatOps 机器人</h3>
-            </div>
-            <span className="shrink-0 rounded bg-indigo-50 px-2 py-0.5 font-mono text-[10px] text-indigo-700">
-              /webhook/event
-            </span>
-          </div>
-
-          <div className="mt-3 flex flex-wrap gap-1.5">
-            {['@HirePilot /统计', '@HirePilot /高分候选人', '@HirePilot /推进 黄骥峥', '@HirePilot /帮助'].map(
-              (preset) => (
-                <button
-                  key={preset}
-                  onClick={() => handleChatOps(preset)}
-                  className="rounded-full bg-slate-100 px-2.5 py-1 text-[11px] font-medium text-slate-700 transition hover:bg-indigo-50 hover:text-indigo-700"
-                >
-                  {preset}
-                </button>
-              ),
-            )}
-          </div>
-
-          <div
-            className="mt-3 flex-1 space-y-3 overflow-y-auto rounded-xl bg-slate-50/80 p-3.5"
-            style={{ minHeight: 250, maxHeight: 340 }}
-          >
-            {chatHistory.map((m, i) => (
-              <div key={i} className={`flex flex-col ${m.sender === 'user' ? 'items-end' : 'items-start'}`}>
-                <div
-                  className={`max-w-[90%] whitespace-pre-wrap rounded-xl px-3.5 py-2.5 text-xs leading-relaxed ${
-                    m.sender === 'user'
-                      ? 'bg-brand-500 text-white'
-                      : 'border border-slate-200/80 bg-white text-slate-700'
-                  }`}
-                >
-                  {m.text.replace(/\*\*/g, '')}
-                </div>
-                <span className="mt-0.5 text-[10px] text-slate-400">{m.time}</span>
-              </div>
-            ))}
-          </div>
-
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              handleChatOps();
-            }}
-            className="mt-3 flex gap-2"
-          >
-            <input
-              value={chatInput}
-              onChange={(e) => setChatInput(e.target.value)}
-              placeholder="输入群聊指令，如 @HirePilot /推进 陈工"
-              className="flex-1 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs outline-none focus:border-brand-400 focus:bg-white"
-            />
-            <button
-              type="submit"
-              className="inline-flex items-center gap-1 rounded-xl bg-slate-900 px-3.5 py-2 text-xs font-semibold text-white hover:bg-slate-800"
-            >
-              <Terminal className="h-3.5 w-3.5" />
-              发送
-            </button>
-          </form>
-        </div>
-      </div>
-
-      {/* Feishu Bitable Live Sync View */}
-      <div className="rounded-2xl border border-slate-200/80 bg-white p-5 shadow-soft">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2">
-            <Table2 className="h-4 w-4 text-emerald-600" />
-            <div>
-              <h3 className="text-sm font-bold text-slate-900">飞书多维表格（Bitable）候选人数据中枢</h3>
-              <p className="text-xs text-slate-500">
-                实时映射飞书多维表格字段：候选人、匹配分、证据核验率、AI初筛结论、流程状态与 Bitable Record ID
-              </p>
-            </div>
-          </div>
-          <button
-            onClick={handleSyncAllBitable}
-            disabled={syncingAll || !statusData?.bitable_rows.length}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white shadow-sm hover:bg-emerald-700 disabled:opacity-50"
-          >
-            {syncingAll ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <CheckCircle2 className="h-3.5 w-3.5" />}
-            一键全量同步至飞书多维表格
-          </button>
-        </div>
-
-        <div className="mt-4 overflow-x-auto">
-          <table className="w-full min-w-[720px] border-collapse text-left text-xs">
-            <thead>
-              <tr className="border-y border-slate-200 bg-slate-50/80 text-slate-500">
-                <th className="px-3 py-2.5 font-semibold">候选人</th>
-                <th className="px-3 py-2.5 font-semibold">应聘岗位</th>
-                <th className="px-3 py-2.5 font-semibold">匹配分 (0-10)</th>
-                <th className="px-3 py-2.5 font-semibold">证据核验</th>
-                <th className="px-3 py-2.5 font-semibold">AI 初筛建议</th>
-                <th className="px-3 py-2.5 font-semibold">流程状态</th>
-                <th className="px-3 py-2.5 font-semibold">Bitable Record ID</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100">
-              {(statusData?.bitable_rows || []).map((row) => (
-                <tr key={row.candidate_id} className="hover:bg-slate-50/70">
-                  <td className="px-3 py-3 font-semibold text-slate-900">{row.name}</td>
-                  <td className="px-3 py-3 text-slate-600">{row.job_title}</td>
-                  <td className="px-3 py-3 font-bold tabular-nums text-brand-600">
-                    {Number(row.overall_score).toFixed(1)} / 10
-                  </td>
-                  <td className="px-3 py-3 text-emerald-700">{row.grounding_rate}%</td>
-                  <td className="px-3 py-3 text-slate-700">{row.recommendation}</td>
-                  <td className="px-3 py-3">
-                    <PipelineStatusPill status={row.pipeline_status} label={row.pipeline_status_label} />
-                  </td>
-                  <td className="px-3 py-3 font-mono text-[11px] text-slate-500">
-                    {row.synced ? (
-                      <span className="inline-flex items-center gap-1 rounded bg-emerald-50 px-2 py-0.5 text-emerald-700">
-                        <ExternalLink className="h-3 w-3" />
-                        {row.record_id}
-                      </span>
-                    ) : (
-                      <span className="text-slate-400">未同步</span>
-                    )}
-                  </td>
-                </tr>
-              ))}
-              {(!statusData || statusData.bitable_rows.length === 0) && (
-                <tr>
-                  <td colSpan={7} className="py-8 text-center text-slate-400">
-                    暂无候选人数据
-                  </td>
-                </tr>
-              )}
-            </tbody>
-          </table>
-        </div>
-      </div>
-
       {/* Audit Event Log */}
       <div className="rounded-2xl border border-slate-200/80 bg-white p-5 shadow-soft">
         <h3 className="text-sm font-bold text-slate-900">
           飞书双向集成与 CLI 审计日志（最近 {statusData?.logs.length || 0} 条）
         </h3>
         <div className="mt-3 space-y-2">
-          {(statusData?.logs || []).slice(0, 12).map((log) => (
+          {(statusData?.logs || []).slice(0, 14).map((log) => (
             <div
               key={log.id}
               className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-100 bg-slate-50/60 px-3.5 py-2.5 text-xs"
@@ -981,7 +1664,17 @@ export function FeishuHubView({ onRefreshGlobal, onToast }: Props) {
                 )}
               </div>
               <span className="font-mono text-[11px] text-slate-400">
-                {log.created_at ? new Date(log.created_at).toLocaleString('zh-CN') : ''}
+                {log.created_at
+                  ? new Date(log.created_at).toLocaleString('zh-CN', {
+                      year: 'numeric',
+                      month: '2-digit',
+                      day: '2-digit',
+                      hour: '2-digit',
+                      minute: '2-digit',
+                      second: '2-digit',
+                      hour12: false,
+                    })
+                  : ''}
               </span>
             </div>
           ))}

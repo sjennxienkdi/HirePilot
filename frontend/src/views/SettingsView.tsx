@@ -35,8 +35,14 @@ export function SettingsView({ onRefreshGlobal, onToast }: Props) {
   const [feishuSecret, setFeishuSecret] = useState('');
   const [feishuAppId, setFeishuAppId] = useState('');
   const [feishuAppSecret, setFeishuAppSecret] = useState('');
+  const [feishuDefaultChatId, setFeishuDefaultChatId] = useState('');
+  const [feishuEnableWs, setFeishuEnableWs] = useState(true);
+  const [feishuAutoDoc, setFeishuAutoDoc] = useState(true);
+  const [feishuAutoBitable, setFeishuAutoBitable] = useState(true);
   const [feishuBitableApp, setFeishuBitableApp] = useState('');
   const [feishuBitableTable, setFeishuBitableTable] = useState('');
+  const [feishuChats, setFeishuChats] = useState<{ chat_id: string; name: string }[]>([]);
+  const [testingFeishu, setTestingFeishu] = useState(false);
   const [clientApiToken, setClientApiToken] = useState(() => getStoredApiToken());
 
   const handleSaveClientToken = () => {
@@ -59,6 +65,10 @@ export function SettingsView({ onRefreshGlobal, onToast }: Props) {
     setBaseUrl(s.llm_base_url);
     setModel(s.llm_model);
     setEnableTts(s.enable_edge_tts);
+    setFeishuDefaultChatId(s.feishu_default_chat_id || '');
+    setFeishuEnableWs(s.feishu_enable_ws ?? true);
+    setFeishuAutoDoc(s.feishu_auto_doc_on_advance ?? true);
+    setFeishuAutoBitable(s.feishu_auto_sync_bitable ?? true);
   };
 
   useEffect(() => {
@@ -84,6 +94,10 @@ export function SettingsView({ onRefreshGlobal, onToast }: Props) {
         llm_base_url: baseUrl,
         llm_model: model,
         enable_edge_tts: enableTts,
+        feishu_default_chat_id: feishuDefaultChatId.trim(),
+        feishu_enable_ws: feishuEnableWs,
+        feishu_auto_doc_on_advance: feishuAutoDoc,
+        feishu_auto_sync_bitable: feishuAutoBitable,
       };
       if (apiKey.trim()) patch.llm_api_key = apiKey.trim();
       if (feishuWebhook.trim()) patch.feishu_webhook_url = feishuWebhook.trim();
@@ -96,7 +110,9 @@ export function SettingsView({ onRefreshGlobal, onToast }: Props) {
       await api.updateSettings(patch);
       await Promise.all([loadAll(), onRefreshGlobal()]);
       setApiKey('');
-      onToast('运行期配置已更新（敏感密钥仅存内存/请通过 .env 持久化，严禁写入源码）', 'success');
+      setFeishuAppSecret('');
+      setFeishuSecret('');
+      onToast('配置已热生效并自动持久化至本地 .env（重启依然保留，密钥绝不写入源码）', 'success');
     } catch (err: any) {
       onToast(err.message || '保存配置失败', 'error');
     } finally {
@@ -111,6 +127,25 @@ export function SettingsView({ onRefreshGlobal, onToast }: Props) {
       onToast(res.message, res.ok ? 'success' : 'error');
     } finally {
       setTesting(false);
+    }
+  };
+
+  const handleTestFeishu = async () => {
+    setTestingFeishu(true);
+    try {
+      const res = await api.testFeishuConnection();
+      if (res.chats?.length) {
+        setFeishuChats(res.chats);
+        if (!feishuDefaultChatId && res.chats[0]?.chat_id) {
+          setFeishuDefaultChatId(res.chats[0].chat_id);
+        }
+      }
+      onToast(res.message, res.ok ? 'success' : 'error');
+      await loadAll();
+    } catch (err: any) {
+      onToast(err.message || '测试飞书应用连接失败', 'error');
+    } finally {
+      setTestingFeishu(false);
     }
   };
 
@@ -176,7 +211,7 @@ export function SettingsView({ onRefreshGlobal, onToast }: Props) {
               <span>API Key（当前状态：{cfg?.llm_api_key_configured ? `已配置 ${cfg.llm_api_key_masked}` : '未配置'}）</span>
               <span className="inline-flex items-center gap-1 text-[11px] text-emerald-700">
                 <Shield className="h-3 w-3" />
-                仅运行期内存生效 · 推荐在 .env 管理
+                热生效并自动持久化至本地 .env（不入 Git）
               </span>
             </label>
             <div className="relative">
@@ -224,41 +259,42 @@ export function SettingsView({ onRefreshGlobal, onToast }: Props) {
         </div>
 
         {/* Feishu Enterprise Credentials Card */}
-        <div className="space-y-3 rounded-2xl border border-slate-200/80 bg-white p-6 shadow-soft xl:col-span-5">
-          <div className="flex items-center gap-2 border-b border-slate-100 pb-3">
-            <Send className="h-4 w-4 text-indigo-600" />
-            <h2 className="text-sm font-bold text-slate-900">飞书（Lark）生产凭证配置（可选）</h2>
+        <div className="space-y-3 rounded-2xl border border-indigo-200/80 bg-white p-6 shadow-soft xl:col-span-5">
+          <div className="flex items-center justify-between gap-2 border-b border-slate-100 pb-3">
+            <div className="flex items-center gap-2">
+              <Send className="h-4 w-4 text-indigo-600" />
+              <h2 className="text-sm font-bold text-slate-900">飞书企业自建应用配置（主线 · 长连接免公网）</h2>
+            </div>
+            <span
+              className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
+                cfg?.feishu_ws_status?.connected
+                  ? 'bg-emerald-100 text-emerald-800'
+                  : cfg?.feishu_app_configured
+                  ? 'bg-indigo-100 text-indigo-800'
+                  : 'bg-amber-100 text-amber-800'
+              }`}
+            >
+              {cfg?.feishu_ws_status?.connected
+                ? 'WS 长连接在线'
+                : cfg?.feishu_app_configured
+                ? `WS: ${cfg?.feishu_ws_status?.state || '待连接'}`
+                : '交互沙盒'}
+            </span>
           </div>
           <p className="text-xs text-slate-500">
-            未配置时自动运行「全真飞书沙盒模式」；填入真实 Webhook 或企业应用凭证后将自动真实推送到企业飞书群与多维表格。
+            填入飞书企业自建应用 App ID / Secret 并保存后，系统将自动建立 <strong>WebSocket 长连接</strong>，本机无需公网 IP 即可双向接收群内简历、卡片点击审批、自动建云文档与同步多维表格。
           </p>
-          <div>
-            <label className="mb-1 block text-xs font-medium text-slate-600">自定义群机器人 Webhook URL</label>
-            <input
-              value={feishuWebhook}
-              onChange={(e) => setFeishuWebhook(e.target.value)}
-              placeholder={cfg?.feishu_webhook_configured ? cfg.feishu_webhook_url_masked : 'https://open.feishu.cn/open-apis/bot/v2/hook/...'}
-              className="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs outline-none focus:border-brand-400"
-            />
-          </div>
-          <div>
-            <label className="mb-1 block text-xs font-medium text-slate-600">Webhook 签名密钥（可选）</label>
-            <input
-              type="password"
-              value={feishuSecret}
-              onChange={(e) => setFeishuSecret(e.target.value)}
-              placeholder="开启签名校验时填写"
-              className="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs outline-none focus:border-brand-400"
-            />
-          </div>
+
           <div className="grid grid-cols-2 gap-2.5">
             <div>
-              <label className="mb-1 block text-xs font-medium text-slate-600">飞书 App ID</label>
+              <label className="mb-1 block text-xs font-medium text-slate-600">
+                飞书 App ID {cfg?.feishu_app_configured ? `(${cfg.feishu_app_id_masked})` : ''}
+              </label>
               <input
                 value={feishuAppId}
                 onChange={(e) => setFeishuAppId(e.target.value)}
-                placeholder="cli_xxx"
-                className="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs outline-none focus:border-brand-400"
+                placeholder={cfg?.feishu_app_configured ? '已配置（留空保持）' : 'cli_xxx'}
+                className="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs outline-none focus:border-indigo-400"
               />
             </div>
             <div>
@@ -267,29 +303,119 @@ export function SettingsView({ onRefreshGlobal, onToast }: Props) {
                 type="password"
                 value={feishuAppSecret}
                 onChange={(e) => setFeishuAppSecret(e.target.value)}
-                placeholder="••••••••"
-                className="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs outline-none focus:border-brand-400"
-              />
-            </div>
-            <div>
-              <label className="mb-1 block text-xs font-medium text-slate-600">Bitable App Token</label>
-              <input
-                value={feishuBitableApp}
-                onChange={(e) => setFeishuBitableApp(e.target.value)}
-                placeholder="bascnxxx"
-                className="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs outline-none focus:border-brand-400"
-              />
-            </div>
-            <div>
-              <label className="mb-1 block text-xs font-medium text-slate-600">Bitable Table ID</label>
-              <input
-                value={feishuBitableTable}
-                onChange={(e) => setFeishuBitableTable(e.target.value)}
-                placeholder="tblxxx"
-                className="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs outline-none focus:border-brand-400"
+                placeholder={cfg?.feishu_app_configured ? '••••••••（留空保持）' : '输入 App Secret'}
+                className="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs outline-none focus:border-indigo-400"
               />
             </div>
           </div>
+
+          <div>
+            <div className="mb-1 flex items-center justify-between">
+              <label className="text-xs font-medium text-slate-600">目标招聘群 Chat ID（应用机器人推可点击卡片）</label>
+              <button
+                type="button"
+                onClick={handleTestFeishu}
+                disabled={testingFeishu}
+                className="inline-flex items-center gap-1 text-[11px] font-semibold text-indigo-600 hover:underline disabled:opacity-50"
+              >
+                {testingFeishu ? <Loader2 className="h-3 w-3 animate-spin" /> : <Zap className="h-3 w-3" />}
+                测试连接并拉群
+              </button>
+            </div>
+            {feishuChats.length > 0 ? (
+              <select
+                value={feishuDefaultChatId}
+                onChange={(e) => setFeishuDefaultChatId(e.target.value)}
+                className="w-full rounded-xl border border-indigo-200 bg-indigo-50/40 px-3 py-2 text-xs font-medium text-slate-800 outline-none focus:border-indigo-400"
+              >
+                <option value="">-- 请选择机器人已加入的飞书群 --</option>
+                {feishuChats.map((c) => (
+                  <option key={c.chat_id} value={c.chat_id}>
+                    {c.name} ({c.chat_id})
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <input
+                value={feishuDefaultChatId}
+                onChange={(e) => setFeishuDefaultChatId(e.target.value)}
+                placeholder="oc_xxx（保存 App 凭证后点右上角「测试连接并拉群」自动选群）"
+                className="w-full rounded-xl border border-slate-200 px-3 py-2 font-mono text-xs outline-none focus:border-indigo-400"
+              />
+            )}
+          </div>
+
+          <div className="grid grid-cols-2 gap-2.5">
+            <div>
+              <label className="mb-1 block text-xs font-medium text-slate-600">Bitable App Token（可留空自动建表）</label>
+              <input
+                value={feishuBitableApp}
+                onChange={(e) => setFeishuBitableApp(e.target.value)}
+                placeholder={cfg?.feishu_bitable_configured ? '已配置' : 'bascnxxx（留空可在飞书中心一键新建）'}
+                className="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs outline-none focus:border-indigo-400"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-medium text-slate-600">Bitable Table ID（可留空自动建表）</label>
+              <input
+                value={feishuBitableTable}
+                onChange={(e) => setFeishuBitableTable(e.target.value)}
+                placeholder={cfg?.feishu_bitable_configured ? '已配置' : 'tblxxx'}
+                className="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs outline-none focus:border-indigo-400"
+              />
+            </div>
+          </div>
+
+          <div className="space-y-1.5 rounded-xl bg-slate-50 p-3 text-xs text-slate-700">
+            <label className="flex cursor-pointer items-center gap-2">
+              <input
+                type="checkbox"
+                checked={feishuEnableWs}
+                onChange={(e) => setFeishuEnableWs(e.target.checked)}
+                className="rounded border-slate-300 text-indigo-600"
+              />
+              启用官方 WebSocket 长连接（免公网 IP 实时接收卡片回调与群简历）
+            </label>
+            <label className="flex cursor-pointer items-center gap-2">
+              <input
+                type="checkbox"
+                checked={feishuAutoDoc}
+                onChange={(e) => setFeishuAutoDoc(e.target.checked)}
+                className="rounded border-slate-300 text-indigo-600"
+              />
+              审批点击「推进正式面试」后自动创建飞书云文档题本并回写卡片
+            </label>
+            <label className="flex cursor-pointer items-center gap-2">
+              <input
+                type="checkbox"
+                checked={feishuAutoBitable}
+                onChange={(e) => setFeishuAutoBitable(e.target.checked)}
+                className="rounded border-slate-300 text-indigo-600"
+              />
+              审批与 ChatOps 变更候选人状态后自动同步多维表格
+            </label>
+          </div>
+
+          <details className="rounded-xl border border-slate-200/80 bg-slate-50/50 p-2.5 text-xs">
+            <summary className="cursor-pointer font-medium text-slate-600">
+              备选：自定义群机器人 Webhook（仅单向展示，不支持按钮回调）
+            </summary>
+            <div className="mt-2.5 space-y-2">
+              <input
+                value={feishuWebhook}
+                onChange={(e) => setFeishuWebhook(e.target.value)}
+                placeholder={cfg?.feishu_webhook_configured ? cfg.feishu_webhook_url_masked : 'https://open.feishu.cn/open-apis/bot/v2/hook/...'}
+                className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs outline-none focus:border-brand-400"
+              />
+              <input
+                type="password"
+                value={feishuSecret}
+                onChange={(e) => setFeishuSecret(e.target.value)}
+                placeholder="Webhook 签名密钥（可选）"
+                className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs outline-none focus:border-brand-400"
+              />
+            </div>
+          </details>
         </div>
       </form>
 

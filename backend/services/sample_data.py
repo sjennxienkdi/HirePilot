@@ -1,13 +1,14 @@
-"""Real-World Enterprise Sample Pack (4 Real JDs + 6 Anonymized Reference Resumes).
+"""Real-World Enterprise Sample Pack (5 JDs incl. Nuclear Fusion R&D + 7 Anonymized Resumes).
 
-Includes 4 authentic enterprise AI Agent JDs across distinct hiring tracks:
-1. 钉钉·千问办公 — AI Agent Harness 工程师（30-60K·16薪）
-2. 虹影生长 Hologrow — Agent 后端工程师（35-65K·14薪）
-3. 成都风摇千絮落 — AI Agent 算法工程师（游戏资产估值与交易，20-40K）
-4. 群核科技·酷家乐 — AI Agent 产品经理（设计行业方向，23-35K·15薪，跨领域对比测试）
+Includes 5 authentic enterprise AI Agent JDs across distinct hiring tracks:
+1. 可控核聚变装置研发中心 — AI Agent 应用工程师（研发线与职能线效率平台，贴合企业业务背景）
+2. 钉钉·千问办公 — AI Agent Harness 工程师（30-60K·16薪）
+3. 虹影生长 Hologrow — Agent 后端工程师（35-65K·14薪）
+4. 成都风摇千絮落 — AI Agent 算法工程师（游戏资产估值与交易，20-40K）
+5. 群核科技·酷家乐 — AI Agent 产品经理（设计行业方向，23-35K·15薪，跨领域对比测试）
 
-And 6 anonymized real-world AI Agent / RAG / LLM reference resumes (5 PDF + 1 DOCX)
-generated cleanly under `sample_data/` with personal phone/email PII safely masked.
+And 7 anonymized reference resumes (6 PDF + 1 DOCX) generated cleanly under `sample_data/`
+with personal phone/email PII safely masked.
 """
 
 from __future__ import annotations
@@ -31,6 +32,35 @@ SAMPLE_RESUME_DIR = SAMPLE_DIR / "resumes"
 
 
 SAMPLE_JDS: list[dict[str, str]] = [
+    {
+        "filename": "00_聚变能源研发中心_AI_Agent应用工程师_研发与职能线.txt",
+        "title": "可控核聚变研发中心 - AI Agent 应用工程师（研发与职能线）",
+        "department": "可控核聚变装置研发中心 · AI 效能团队",
+        "raw_text": """岗位名称：可控核聚变研发中心 - AI Agent 应用工程师（研发与职能线）
+薪资待遇：30-55K·15薪
+工作城市：上海 / 合肥
+经验与学历：2-5年 | 本科及以上（理工科/计算机优先）
+招聘公司：未来聚变能源科技
+所属部门：可控核聚变装置研发中心 · AI 效能团队
+
+一、岗位职责
+1. 与可控核聚变装置研发线（磁体、真空、诊断控制、实验数据团队）及职能线（HR 招聘、采购招标、项目管理）深度协作，梳理业务痛点、判断需求优先级，快速交付员工日常可用的 AI Agent 应用 MVP 并持续迭代。
+2. 设计并落地多智能体编排（LangGraph / Function Calling / MCP）、结构化信息抽取、复杂科研/工程文档解析（PDF/Word/图纸/实验报告）、混合检索 RAG 与防幻觉 Harness 校验机制。
+3. 深度整合飞书（审批卡片、多维表格 Bitable、日历、云文档、群聊机器人与 lark-cli），将 AI 助手无缝嵌入企业日常研发与职能审批流。
+4. 构建自动化评测（Eval / Benchmark）与人类反馈校准数据飞轮，让系统基于业务专家反馈持续进化、越用越聪明。
+
+二、任职要求
+1. 本科及以上学历，2 年以上 Python 后端或 AI 应用研发经验，熟练掌握 Python、FastAPI、Pydantic 及现代 LLM 应用开发框架（LangGraph / LangChain / LlamaIndex）。
+2. 具备 RAG 混合检索、Prompt 工程、结构化输出治理、防幻觉校验（Harness）及多轮对话记忆设计实战经验。
+3. 具备极强的业务同理心与端到端交付能力，能够独立完成从需求拆解、MVP 搭建、工程规范化到生产可用闭环。
+4. 熟悉关系型数据库（SQLite / PostgreSQL / MySQL）与容器化部署（Docker）。
+
+三、加分项
+1. 有飞书开放平台（Webhook / Bitable / 回调卡片 / lark-cli）或钉钉/企微深度集成经验。
+2. 有科研院所、新能源、硬科技、工业制造或复杂工程文档/图纸（DWG/DXF/扫描件 OCR）智能化处理经验。
+3. 具备多 Agent 自反思（Critic Reflection）、线上 Trace 可观测及反馈数据飞轮建设经验。
+""",
+    },
     {
         "filename": "01_钉钉千问办公_AI_Agent_Harness工程师.txt",
         "title": "千问办公 - AI Agent Harness 工程师",
@@ -373,6 +403,42 @@ SAMPLE_RESUMES: list[dict[str, str]] = [
 - 基于 RAGFlow 搭建多源规章知识库，设计三层问答链路与个性化学习路径推荐，实现新员工培训周期缩短 70%。
 """,
     },
+    {
+        "filename": "07_赵博_核聚变科研AI与飞书效能工程师.pdf",
+        "format": "pdf",
+        "content": """赵博
+基本信息：上海 / 合肥 | 4 年工作经验 | 联系方式：139-xxxx-2048 | zhaobo***@example.com
+求职意向：AI Agent 应用工程师 / 科研效能平台架构师
+教育背景：中国科学技术大学（985/211） | 硕士 | 核科学与技术（等离子体诊断与计算方向）
+
+一、个人优势
+- 硬科技科研 + AI Agent 复合背景：深入理解可控核聚变装置研发线（磁体、真空、诊断控制、实验数据归档）与职能线协作痛点，擅长用 LangGraph + MCP + 确定性 Harness 将科研实验报告、工程图纸与飞书审批流打通。
+- 飞书深度集成与数据飞轮：主导企业级飞书机器人、多维表格 Bitable 审批中枢与云文档自动生成流水线落地，搭建人类专家反馈校准飞轮，持续降低科研问答幻觉率。
+
+二、专业技能
+- Agent 与 Harness：精通 Python、FastAPI、Pydantic、LangGraph、Function Calling、MCP、Multi-Agent、Tool Calling、结构化输出治理、Critic 自反思与多轮对话记忆管理。
+- 科研文档与 RAG：熟练使用 PyMuPDF、PaddleOCR、DWG/DXF 图纸解析、PostgreSQL(pgvector)、SQLite、Milvus、BGE-M3 + BM25 + RRF 混合检索、RAGAS / Eval 回归评测。
+- 企业办公协同与工程：熟悉飞书开放平台（Interactive Card 2.0、Bitable、Webhook 验签、lark-cli）、Docker、GitHub Actions、Prometheus + Trace 可观测。
+
+三、工作经历
+星核先进能源研究院 | 高级 AI 应用工程师 | 2024.03 - 至今
+- 联合可控核聚变装置诊断控制团队、真空工程团队及 HR/采购职能团队梳理 18 项高优先级痛点，主导 3 个生产级 AI Agent 应用从 0 到 1 上线。
+华东工业智能研究所 | 算法与后端工程师 | 2022.07 - 2024.02
+- 负责能源装备实验报告结构化抽取、OCR 与知识库检索系统研发。
+
+四、核心项目经历
+项目一：聚变实验日志与诊断异常智能分析 Agent（FusionPilot） | 项目负责人 | 2024.09 - 至今
+技术栈：Python、FastAPI、LangGraph、MCP、Pydantic、PostgreSQL、PyMuPDF、飞书开放平台、lark-cli、Docker
+- 围绕托卡马克放电实验日志、磁体/真空传感器告警与 PDF 科研周报，构建 LangGraph 多智能体编排与确定性数值校验闸门（所有物理参数与放电炮号由确定性代码回验，禁止模型估算）。
+- 接入飞书交互式审批卡片与多维表格，异常工单自动推送至对应研发小组并同步云文档复盘报告；引入工程师点赞/纠正反馈飞轮，每两周自动回归 Eval 评测集。
+- 量化成果：单次放电实验异常初判与周报汇总从 4 小时缩短至 12 分钟，数值引用准确率达 99.6%，已服务研发线 80+ 名物理与控制工程师，月活跃留存率 88%。
+
+项目二：硬科技职能线智能招聘与采购评审助手 | 核心架构师 | 2024.03 - 2024.08
+技术栈：Python、FastAPI、LangGraph、SQLite、飞书 Bitable、Webhook、Edge TTS
+- 为 HR 与采购团队搭建 PDF/Word 简历与供应商标书结构化解析引擎、证据链打分及飞书群聊审批工作流，并沉淀历史 HR 校准偏好反哺初筛排序。
+- 量化成果：研发岗简历初筛耗时降低 75%，用人经理对 AI 推荐 Top-5 候选人的面试通过率由 46% 提升至 78%。
+""",
+    },
 ]
 
 
@@ -438,32 +504,22 @@ def _write_docx(filepath: Path, text: str) -> None:
 
 
 def ensure_sample_files_generated() -> list[dict[str, Any]]:
-    """Ensure all 4 real JDs and 6 real anonymized PDF/DOCX resumes exist under `sample_data/`."""
+    """Ensure all 5 enterprise JDs and 7 anonymized PDF/DOCX resumes exist under `sample_data/`."""
     SAMPLE_DIR.mkdir(parents=True, exist_ok=True)
     SAMPLE_JD_DIR.mkdir(parents=True, exist_ok=True)
     SAMPLE_RESUME_DIR.mkdir(parents=True, exist_ok=True)
 
-    # Clean up legacy synthetic files in root sample_data/ if present
-    for old_name in (
-        "01_林致远_资深AI_Agent工程师.pdf",
-        "02_苏明月_全栈与大模型应用开发.docx",
-        "03_王小川_Java后端开发.pdf",
-        "JD_高级AI_Agent工程师.txt",
-    ):
-        old_p = SAMPLE_DIR / old_name
-        if old_p.exists():
-            old_p.unlink(missing_ok=True)
-
     for jd in SAMPLE_JDS:
-        (SAMPLE_JD_DIR / jd["filename"]).write_text(jd["raw_text"], encoding="utf-8")
+        path = SAMPLE_JD_DIR / jd["filename"]
+        if not path.exists():
+            path.write_text(jd["raw_text"], encoding="utf-8")
 
     generated: list[dict[str, Any]] = []
     for item in SAMPLE_RESUMES:
         path = SAMPLE_RESUME_DIR / item["filename"]
-        if item["format"] == "pdf":
-            _write_cjk_pdf(path, item["content"])
-        else:
-            _write_docx(path, item["content"])
+        if not path.exists():
+            writer = _write_cjk_pdf if item["format"] == "pdf" else _write_docx
+            writer(path, item["content"])
         generated.append(
             {
                 "filename": item["filename"],

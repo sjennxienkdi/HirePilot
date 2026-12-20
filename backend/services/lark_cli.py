@@ -38,7 +38,7 @@ from sqlalchemy.orm import Session
 
 from backend.core.config import settings
 from backend.models.orm import Candidate, FeishuEventLog, JobDescription
-from backend.services.feishu import PIPELINE_STATUS_LABELS
+from backend.services.feishu import PIPELINE_STATUS_LABELS, schedule_live_bitable_upsert
 
 
 CN_TZ = timezone(timedelta(hours=8))
@@ -579,6 +579,12 @@ def create_interview_guide_doc(
     markdown_content = _build_interview_guide_markdown(candidate, jd)
     idem_key = idempotency_key.strip() or f"doc:{candidate.id}:{hashlib.sha256(title.encode('utf-8')).hexdigest()[:12]}"
 
+    # Guard against Windows cmd.exe 8191-char command-line limit when invoking npm `.cmd` shim
+    cli_content = markdown_content
+    exe_path = shutil.which("lark-cli") or ""
+    if exe_path.lower().endswith((".cmd", ".bat")) and len(cli_content) > 6000:
+        cli_content = cli_content[:5950] + "\n\n> （受 Windows 命令行长度限制已截断，推荐使用飞书 Open API 完整写入）"
+
     argv = [
         "lark-cli",
         "docs",
@@ -588,7 +594,7 @@ def create_interview_guide_doc(
         "--doc-format",
         "markdown",
         "--content",
-        markdown_content,
+        cli_content,
         "--as",
         "user",
     ]
@@ -744,6 +750,8 @@ def create_interview_guide_doc(
         }
 
     final_url = doc_url or f"https://feishu.cn/docx/{doc_token}"
+    candidate.feishu_doc_url = final_url
+    candidate.feishu_doc_token = doc_token or ""
     log = FeishuEventLog(
         event_type="lark_cli_doc",
         direction="outbound",
@@ -758,6 +766,8 @@ def create_interview_guide_doc(
     )
     db.add(log)
     db.commit()
+    db.refresh(candidate)
+    schedule_live_bitable_upsert([candidate.id], reason="CLI生成云文档题本")
     return {
         "ok": True,
         "mode": "live",
@@ -1124,12 +1134,13 @@ def schedule_interview_via_cli(
             "status_code": val_err["status_code"],
         }
 
+    effective_doc_url = (doc_url or "").strip() or (candidate.feishu_doc_url or "").strip()
     summary = f"【正式面试】{candidate.name} - {jd.title}"
     description = (
         f"候选人：{candidate.name}（AI 匹配分 {candidate.overall_score:.1f} / 10 · {candidate.recommendation}）\n"
         f"应聘岗位：{jd.title}（{jd.department}）\n"
         f"面试官：{interviewer_name}\n"
-        f"定制面试题本云文档：{doc_url or '可在 HirePilot 飞书协同中心一键生成'}\n"
+        f"定制面试题本云文档：{effective_doc_url or '可在 HirePilot 飞书协同中心一键生成'}\n"
         f"幂等键：{idem_key}"
     )
 
@@ -1263,6 +1274,7 @@ def schedule_interview_via_cli(
     db.add(log)
     db.commit()
     db.refresh(candidate)
+    schedule_live_bitable_upsert([candidate.id], reason="飞书日历约面推进")
 
     return {
         "ok": True,
@@ -1294,16 +1306,26 @@ def send_im_summary_via_cli(
     jd: JobDescription,
     chat_id: str = "oc_recruitment_demo_group",
     doc_url: str = "",
+    doc_draft_ready: bool = False,
     dry_run: bool = True,
     idempotency_key: str = "",
 ) -> dict[str, Any]:
     """Send structured hiring alert (0–10 score) via `lark-cli im +messages-send --as bot`."""
     target_chat = chat_id.strip() or "oc_recruitment_demo_group"
+    q_count = len(json.loads(candidate.questions_json or "[]"))
+    effective_doc_url = (doc_url or "").strip() or (candidate.feishu_doc_url or "").strip()
+    if effective_doc_url:
+        doc_status = effective_doc_url
+    elif doc_draft_ready:
+        doc_status = "已预演生成 Markdown 题本草案（开启 Live 写入后可附真实云文档直链）"
+    else:
+        doc_status = "待生成"
+    q_label = f"{q_count}道定制面试题本云文档" if q_count > 0 else "面试评估与题本云文档"
     text = (
         f"【HirePilot AI 招聘速报】候选人 {candidate.name} 应聘「{jd.title}」\n"
         f"• AI 匹配度评分：{candidate.overall_score:.1f} / 10（原文核验率 {int(round(candidate.grounding_rate * 100))}%）\n"
         f"• 推进建议：{candidate.recommendation}\n"
-        f"• 12道定制面试题本云文档：{doc_url or '待生成'}"
+        f"• {q_label}：{doc_status}"
     )
     idem_key = idempotency_key.strip() or f"im:{candidate.id}:{target_chat}:{hashlib.sha256(text.encode('utf-8')).hexdigest()[:10]}"
 

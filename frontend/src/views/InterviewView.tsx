@@ -65,14 +65,21 @@ export function InterviewView({
   const [starting, setStarting] = useState(false);
   const [sending, setSending] = useState(false);
   const [ending, setEnding] = useState(false);
+  const [resuming, setResuming] = useState(false);
   const [pushingFeishu, setPushingFeishu] = useState(false);
   const [inputMsg, setInputMsg] = useState('');
+  const hasCompleteInterviewReport =
+    !activeSession?.report?.coverage_status || activeSession.report.coverage_status === 'complete';
+  const interviewReportNeedsEvidence =
+    Boolean(activeSession?.report?.coverage_status) && !hasCompleteInterviewReport;
 
   // Voice & TTS states
   const [ttsEnabled, setTtsEnabled] = useState(true);
   const [isSpeaking, setIsSpeaking] = useState(false);
   const [isListening, setIsListening] = useState(false);
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const ttsAbortRef = useRef<AbortController | null>(null);
+  const speakTimerRef = useRef<number | null>(null);
   const recognitionRef = useRef<any>(null);
   const chatEndRef = useRef<HTMLDivElement>(null);
 
@@ -103,8 +110,17 @@ export function InterviewView({
   }, [activeSession?.transcript.length]);
 
   const stopSpeaking = () => {
+    if (speakTimerRef.current !== null) {
+      window.clearTimeout(speakTimerRef.current);
+      speakTimerRef.current = null;
+    }
+    if (ttsAbortRef.current) {
+      ttsAbortRef.current.abort();
+      ttsAbortRef.current = null;
+    }
     if (audioRef.current) {
       audioRef.current.pause();
+      audioRef.current.src = '';
       audioRef.current = null;
     }
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
@@ -113,29 +129,51 @@ export function InterviewView({
     setIsSpeaking(false);
   };
 
+  useEffect(() => {
+    return () => {
+      stopSpeaking();
+    };
+  }, []);
+
   const speakText = async (text: string, personaId: string) => {
     if (!ttsEnabled || !text.trim()) return;
     stopSpeaking();
     setIsSpeaking(true);
 
+    // Safety watchdog so headless/muted browsers never leave "语音播报中..." stuck forever
+    const estimatedMs = Math.min(35000, Math.max(8000, text.length * 260));
+    speakTimerRef.current = window.setTimeout(() => {
+      setIsSpeaking(false);
+      speakTimerRef.current = null;
+    }, estimatedMs);
+
+    const controller = new AbortController();
+    ttsAbortRef.current = controller;
+
     // 1. Try Edge Neural TTS MP3 from backend
-    const blob = await api.synthesizeTTS(text, personaId);
+    const blob = await api.synthesizeTTS(text, personaId, controller.signal);
+    if (controller.signal.aborted) {
+      return;
+    }
     if (blob) {
       const url = URL.createObjectURL(blob);
       const audio = new Audio(url);
       audioRef.current = audio;
-      audio.onended = () => {
+      const cleanup = () => {
+        if (speakTimerRef.current !== null) {
+          window.clearTimeout(speakTimerRef.current);
+          speakTimerRef.current = null;
+        }
         setIsSpeaking(false);
         URL.revokeObjectURL(url);
       };
-      audio.onerror = () => {
-        setIsSpeaking(false);
-        URL.revokeObjectURL(url);
-      };
+      audio.onended = cleanup;
+      audio.onerror = cleanup;
       try {
         await audio.play();
         return;
       } catch {
+        URL.revokeObjectURL(url);
         // Fallback to browser synthesis if autoplay blocked
       }
     }
@@ -145,11 +183,11 @@ export function InterviewView({
       const utter = new SpeechSynthesisUtterance(text);
       utter.lang = 'zh-CN';
       utter.rate = 1.05;
-      utter.onend = () => setIsSpeaking(false);
-      utter.onerror = () => setIsSpeaking(false);
+      utter.onend = () => stopSpeaking();
+      utter.onerror = () => stopSpeaking();
       window.speechSynthesis.speak(utter);
     } else {
-      setIsSpeaking(false);
+      stopSpeaking();
     }
   };
 
@@ -276,6 +314,21 @@ export function InterviewView({
     }
   };
 
+  const handleResumeIncomplete = async () => {
+    if (!activeSession || resuming) return;
+    setResuming(true);
+    try {
+      const res = await api.resumeInterview(activeSession.id);
+      setActiveSession(res.session);
+      await onRefresh();
+      onToast('已恢复本次模拟面试，可继续补充问答以形成完整评估报告！', 'success');
+    } catch (err: any) {
+      onToast(err.message || '恢复面试失败', 'error');
+    } finally {
+      setResuming(false);
+    }
+  };
+
   const handlePushReportToFeishu = async () => {
     if (!activeSession) return;
     setPushingFeishu(true);
@@ -349,10 +402,30 @@ export function InterviewView({
                             : 'bg-violet-50 text-violet-700'
                         }`}
                       >
-                        {s.status === 'completed' ? `${s.overall_score.toFixed(1)}/10` : `第${s.current_turn}/${s.max_turns}轮`}
+                        {s.status === 'completed'
+                          ? (s.report?.coverage_status === 'complete' || !s.report?.coverage_status
+                              ? `${s.overall_score.toFixed(1)}/10`
+                              : '待补充证据')
+                          : `第${s.current_turn}/${s.max_turns}轮`}
                       </span>
                     </div>
                     <p className="mt-1 truncate text-[11px] text-slate-500">{s.persona_name}</p>
+                    <div className="mt-0.5 flex items-center justify-between gap-2 text-[10px] text-slate-400">
+                      <span className="min-w-0 truncate" title={s.jd_title || jds.find((j) => j.id === s.jd_id)?.title || ''}>
+                        {s.jd_title || jds.find((j) => j.id === s.jd_id)?.title || '未关联岗位'}
+                      </span>
+                      {s.created_at && (
+                        <span className="shrink-0 font-mono">
+                          {new Date(s.created_at).toLocaleString('zh-CN', {
+                            month: '2-digit',
+                            day: '2-digit',
+                            hour: '2-digit',
+                            minute: '2-digit',
+                            hour12: false,
+                          })}
+                        </span>
+                      )}
+                    </div>
                   </button>
                 );
               })}
@@ -464,33 +537,36 @@ export function InterviewView({
                   2. 选择面试官性格人设与音色（Edge Neural TTS）
                 </label>
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                  {personas.map((p) => {
+                  {personas.map((p, idx) => {
                     const active = selectedPersonaId === p.id;
+                    const isFeaturedFullRow = personas.length % 2 === 1 && idx === personas.length - 1;
                     return (
                       <button
                         key={p.id}
                         type="button"
                         onClick={() => setSelectedPersonaId(p.id)}
                         className={`rounded-2xl border p-4 text-left transition ${
+                          isFeaturedFullRow ? 'sm:col-span-2' : ''
+                        } ${
                           active
                             ? 'border-brand-500 bg-brand-50/40 ring-2 ring-brand-100'
                             : 'border-slate-200 bg-white hover:border-slate-300'
                         }`}
                       >
-                        <div className="flex items-center justify-between">
-                          <div className="flex items-center gap-2.5">
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="flex min-w-0 items-center gap-2.5">
                             <span
-                              className="flex h-9 w-9 items-center justify-center rounded-xl text-sm font-bold text-white shadow-sm"
+                              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl text-sm font-bold text-white shadow-sm"
                               style={{ backgroundColor: p.avatar_accent }}
                             >
                               {p.name.slice(0, 1)}
                             </span>
-                            <div>
-                              <p className="text-sm font-bold text-slate-900">{p.name}</p>
-                              <p className="text-[11px] text-slate-500">{p.title}</p>
+                            <div className="min-w-0">
+                              <p className="truncate text-sm font-bold text-slate-900">{p.name}</p>
+                              <p className="truncate text-[11px] text-slate-500">{p.title}</p>
                             </div>
                           </div>
-                          <span className="rounded-full bg-slate-900 px-2 py-0.5 text-[10px] font-semibold text-white">
+                          <span className="shrink-0 whitespace-nowrap rounded-full bg-slate-900 px-2.5 py-0.5 text-[10px] font-semibold text-white">
                             {p.badge}
                           </span>
                         </div>
@@ -566,7 +642,7 @@ export function InterviewView({
                     />
                   </div>
                   <div>
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                       <h2 className="text-sm font-bold text-slate-900">{activeSession.persona_name}</h2>
                       <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-600">
                         面试候选人：{activeSession.candidate_name}
@@ -574,6 +650,11 @@ export function InterviewView({
                       <span className="rounded-full bg-brand-50 px-2 py-0.5 text-[11px] font-semibold text-brand-700">
                         进度 {activeSession.current_turn} / {activeSession.max_turns} 轮
                       </span>
+                      {activeSession.state?.flywheel_active && (
+                        <span className="rounded-full bg-violet-50 px-2 py-0.5 text-[11px] font-semibold text-violet-700 ring-1 ring-violet-200/70">
+                          已融入本岗位团队偏好记忆
+                        </span>
+                      )}
                     </div>
                     <div className="mt-1 flex items-center gap-2 text-xs text-slate-500">
                       {isSpeaking ? (
@@ -593,7 +674,9 @@ export function InterviewView({
                       ) : (
                         <span>
                           {activeSession.status === 'completed'
-                            ? '面试已结束 · 下方已生成完整实时评估报告'
+                            ? (hasCompleteInterviewReport
+                                ? '面试已结束 · 下方已生成完整评估报告'
+                                : '面试已结束 · 当前为待补充证据的初步记录')
                             : '就绪 · 支持文字或点击麦克风语音回答'}
                         </span>
                       )}
@@ -619,11 +702,11 @@ export function InterviewView({
                   {activeSession.status === 'active' && (
                     <button
                       onClick={handleEndEarly}
-                      disabled={ending}
+                      disabled={ending || activeSession.current_turn === 0}
                       className="inline-flex items-center gap-1.5 rounded-xl bg-slate-900 px-3.5 py-1.5 text-xs font-semibold text-white transition hover:bg-slate-800 disabled:opacity-50"
                     >
                       {ending ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <StopCircle className="h-3.5 w-3.5" />}
-                      结束并生成评估报告
+                      {activeSession.current_turn === 0 ? '先回答 1 轮再结束' : '结束并生成评估报告'}
                     </button>
                   )}
                 </div>
@@ -769,19 +852,25 @@ export function InterviewView({
               <div className="rounded-2xl border border-emerald-200/80 bg-white p-6 shadow-card">
                 <div className="flex flex-col gap-4 border-b border-slate-100 pb-5 md:flex-row md:items-center md:justify-between">
                   <div className="flex items-center gap-4">
-                    <ScoreRing score={activeSession.report.overall_score} size={68} />
+                    {hasCompleteInterviewReport ? (
+                      <ScoreRing score={activeSession.report.overall_score} size={68} />
+                    ) : (
+                      <div className="flex h-[68px] w-[68px] shrink-0 items-center justify-center rounded-full border-2 border-amber-200 bg-amber-50 px-2 text-center text-[10px] font-semibold leading-tight text-amber-800">
+                        证据不足<br />暂不评分
+                      </div>
+                    )}
                     <div>
                       <div className="flex flex-wrap items-center gap-2">
-                        <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2.5 py-0.5 text-xs font-semibold text-emerald-700">
+                        <span className={hasCompleteInterviewReport ? 'inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2.5 py-0.5 text-xs font-semibold text-emerald-700' : 'inline-flex items-center gap-1 rounded-full bg-amber-50 px-2.5 py-0.5 text-xs font-semibold text-amber-800'}>
                           <UserCheck className="h-3.5 w-3.5" />
-                          实时面试评估报告已生成
+                          {hasCompleteInterviewReport ? '完整面试评估报告' : '初步面试记录 · 待补充证据'}
                         </span>
-                        <span className="rounded-full bg-brand-500 px-3 py-0.5 text-xs font-bold text-white">
+                        <span className={hasCompleteInterviewReport ? 'rounded-full bg-brand-500 px-3 py-0.5 text-xs font-bold text-white' : 'rounded-full bg-amber-500 px-3 py-0.5 text-xs font-bold text-amber-950'}>
                           {activeSession.report.hiring_recommendation}
                         </span>
                       </div>
                       <h3 className="mt-1.5 text-base font-bold text-slate-900">
-                        {activeSession.candidate_name} · 面试综合评估（面试官：{activeSession.persona_name}）
+                        {activeSession.candidate_name} · {interviewReportNeedsEvidence ? '面试初步观察' : '面试综合评估'}（面试官：{activeSession.persona_name}）
                       </h3>
                       <p className="mt-1 text-xs leading-relaxed text-slate-600">
                         {activeSession.report.executive_summary}
@@ -790,13 +879,24 @@ export function InterviewView({
                   </div>
 
                   <div className="flex shrink-0 flex-wrap items-center gap-2">
+                    {interviewReportNeedsEvidence && (
+                      <button
+                        type="button"
+                        onClick={handleResumeIncomplete}
+                        disabled={resuming}
+                        className="inline-flex items-center gap-1.5 rounded-xl bg-amber-500 px-4 py-2 text-xs font-semibold text-white shadow-sm transition hover:bg-amber-600 disabled:opacity-50"
+                      >
+                        {resuming ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5" />}
+                        继续补充问答（补足有效轮次）
+                      </button>
+                    )}
                     <button
                       onClick={handlePushReportToFeishu}
                       disabled={pushingFeishu}
                       className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white shadow-sm hover:bg-indigo-700 disabled:opacity-50"
                     >
                       {pushingFeishu ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}
-                      推送评估卡片至飞书
+                      {interviewReportNeedsEvidence ? '推送初步观察卡片至飞书' : '推送评估卡片至飞书'}
                     </button>
                     <button
                       onClick={onGoFeishu}
@@ -808,27 +908,45 @@ export function InterviewView({
                   </div>
                 </div>
 
+                  {interviewReportNeedsEvidence && (
+                    <div className="mt-4 flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50/80 px-3.5 py-3 text-xs text-amber-900">
+                      <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+                      <span>{activeSession.report.evidence_note || '当前对话证据不足，请完成后续追问后再作推进决定。'}</span>
+                    </div>
+                  )}
+
                 {/* Radar & Dimensions */}
                 <div className="mt-5 grid grid-cols-1 gap-6 lg:grid-cols-12">
                   <div className="rounded-xl border border-slate-100 bg-slate-50/50 p-4 lg:col-span-5">
-                    <h4 className="text-xs font-semibold text-slate-700">五维面试表现雷达</h4>
-                    <CompetencyRadar
-                      data={activeSession.report.dimensions.map((d) => ({
-                        dimension: d.dimension,
-                        score: d.score,
-                      }))}
-                      color="#059669"
-                    />
-                    <div className="mt-3 space-y-2 text-xs text-slate-600">
-                      <p>
-                        <strong className="text-slate-800">岗位匹配复核：</strong>
-                        {activeSession.report.job_fit_assessment}
-                      </p>
-                      <p>
-                        <strong className="text-slate-800">沟通能力专评：</strong>
-                        {activeSession.report.communication_assessment}
-                      </p>
-                    </div>
+                    {hasCompleteInterviewReport ? (
+                      <>
+                        <h4 className="text-xs font-semibold text-slate-700">五维面试表现雷达</h4>
+                        <CompetencyRadar
+                          data={activeSession.report.dimensions.map((d) => ({
+                            dimension: d.dimension,
+                            score: d.score,
+                          }))}
+                          color="#059669"
+                        />
+                        <div className="mt-3 space-y-2 text-xs text-slate-600">
+                          <p>
+                            <strong className="text-slate-800">岗位匹配复核：</strong>
+                            {activeSession.report.job_fit_assessment}
+                          </p>
+                          <p>
+                            <strong className="text-slate-800">沟通能力专评：</strong>
+                            {activeSession.report.communication_assessment}
+                          </p>
+                        </div>
+                      </>
+                    ) : (
+                      <div className="flex h-full min-h-48 flex-col justify-center rounded-lg bg-amber-50 px-5 py-6 text-center">
+                        <h4 className="text-sm font-semibold text-amber-900">暂不展示五维分数</h4>
+                        <p className="mt-2 text-xs leading-relaxed text-amber-800">
+                          完成后续技术、行为与业务追问后，再生成可供复核的维度评分。
+                        </p>
+                      </div>
+                    )}
                   </div>
 
                   <div className="space-y-4 lg:col-span-7">
@@ -843,7 +961,11 @@ export function InterviewView({
                                   证据：{d.turn_reference}
                                 </span>
                               )}
-                              <span className="font-bold tabular-nums text-emerald-700">{d.score.toFixed(1)} / 10</span>
+                              {hasCompleteInterviewReport ? (
+                                <span className="font-bold tabular-nums text-emerald-700">{d.score.toFixed(1)} / 10</span>
+                              ) : (
+                                <span className="font-semibold text-amber-700">待补充证据</span>
+                              )}
                             </div>
                           </div>
                           <p className="mt-1 text-slate-600">{d.comment}</p>
@@ -857,11 +979,15 @@ export function InterviewView({
                           <CheckCircle2 className="h-3.5 w-3.5" />
                           面试亮点（对话引用）
                         </h5>
-                        <ul className="mt-2 space-y-1.5 text-slate-700">
-                          {activeSession.report.highlights.map((h, i) => (
-                            <li key={i}>• {h}</li>
-                          ))}
-                        </ul>
+                        {interviewReportNeedsEvidence ? (
+                          <p className="mt-2 text-slate-700">完成后续面试后，再展示由实际回答支持的亮点。</p>
+                        ) : (
+                          <ul className="mt-2 space-y-1.5 text-slate-700">
+                            {activeSession.report.highlights.map((h, i) => (
+                              <li key={i}>• {h}</li>
+                            ))}
+                          </ul>
+                        )}
                       </div>
                       <div className="rounded-xl border border-amber-200/70 bg-amber-50/40 p-3.5 text-xs">
                         <h5 className="flex items-center gap-1.5 font-semibold text-amber-800">

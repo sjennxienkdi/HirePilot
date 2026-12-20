@@ -26,6 +26,7 @@ class JobDescription(Base):
     department: Mapped[str] = mapped_column(String(120), default="技术与产品中心")
     raw_text: Mapped[str] = mapped_column(Text, nullable=False)
     parsed_json: Mapped[str] = mapped_column(Text, default="{}")
+    custom_weights_json: Mapped[str] = mapped_column(Text, default="{}")
     source_filename: Mapped[str] = mapped_column(String(255), default="手动输入")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
@@ -55,12 +56,17 @@ class Candidate(Base):
     harness_trace_json: Mapped[str] = mapped_column(Text, default="[]")
 
     overall_score: Mapped[float] = mapped_column(Float, default=0.0, index=True)
+    hr_calibrated_score: Mapped[float | None] = mapped_column(Float, nullable=True)
+    hr_decision: Mapped[str] = mapped_column(String(64), default="")
+    hr_note: Mapped[str] = mapped_column(Text, default="")
     semantic_similarity: Mapped[float] = mapped_column(Float, default=0.0)
     grounding_rate: Mapped[float] = mapped_column(Float, default=1.0)
     recommendation: Mapped[str] = mapped_column(String(64), default="待评估")
     # Pipeline status: screened | advance_interview | interviewing | talent_pool | rejected | offer
     pipeline_status: Mapped[str] = mapped_column(String(40), default="screened", index=True)
     feishu_record_id: Mapped[str] = mapped_column(String(128), default="")
+    feishu_doc_url: Mapped[str] = mapped_column(String(512), default="")
+    feishu_doc_token: Mapped[str] = mapped_column(String(128), default="")
 
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
@@ -109,4 +115,27 @@ class FeishuEventLog(Base):
     status: Mapped[str] = mapped_column(String(32), default="success")  # success | dry_run | failed
     payload_json: Mapped[str] = mapped_column(Text, default="{}")
     response_json: Mapped[str] = mapped_column(Text, default="{}")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class HiringFeedback(Base):
+    """HR Human-in-the-Loop Calibration & Question Curation Flywheel records."""
+
+    __tablename__ = "hiring_feedbacks"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=lambda: new_id("fb"))
+    jd_id: Mapped[str] = mapped_column(String(32), ForeignKey("job_descriptions.id"), index=True)
+    candidate_id: Mapped[str] = mapped_column(String(32), default="", index=True)
+    candidate_name: Mapped[str] = mapped_column(String(120), default="")
+    # score_calibration | question_rating | hiring_outcome
+    feedback_type: Mapped[str] = mapped_column(String(40), default="score_calibration", index=True)
+    ai_score: Mapped[float] = mapped_column(Float, default=0.0)
+    hr_score: Mapped[float | None] = mapped_column(Float, nullable=True)
+    ai_recommendation: Mapped[str] = mapped_column(String(64), default="")
+    hr_decision: Mapped[str] = mapped_column(String(64), default="")
+    question_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    question_text: Mapped[str] = mapped_column(Text, default="")
+    rating: Mapped[str] = mapped_column(String(16), default="")  # up | down | ""
+    note: Mapped[str] = mapped_column(Text, default="")
+    dimension_snapshot_json: Mapped[str] = mapped_column(Text, default="[]")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)

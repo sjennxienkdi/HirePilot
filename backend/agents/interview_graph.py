@@ -19,6 +19,7 @@ Post-interview:
 from __future__ import annotations
 
 import json
+import re
 import time
 from datetime import datetime, timezone
 from typing import Any, TypedDict
@@ -55,6 +56,8 @@ class InterviewTurnState(TypedDict, total=False):
     max_turns: int
     consecutive_probes: int
     topic_index: int
+    calibration_memory: str
+    flywheel_meta: dict[str, Any]
     analysis: dict[str, Any]
     reply: dict[str, Any]
     traces: list[dict[str, Any]]
@@ -77,13 +80,15 @@ def generate_opening_turn(
     jd: ParsedJD,
     resume: ParsedResume,
     persona_id: str,
+    calibration_memory: str = "",
 ) -> tuple[InterviewTurnResponse, HarnessStepTrace]:
     persona = INTERVIEWER_PERSONAS[persona_id]
     user_prompt = (
         f"<interviewer_persona>\n{persona.name} ({persona.title})\n{persona.system_instruction}\n</interviewer_persona>\n\n"
         f"<job_description>\n{json.dumps(jd.model_dump(), ensure_ascii=False)}\n</job_description>\n\n"
         f"<candidate_resume>\n{json.dumps(resume.model_dump(), ensure_ascii=False)}\n</candidate_resume>\n\n"
-        "请生成自然、贴合人设的面试开场白并直接切入第一个锚定候选人简历代表项目的核心问题。"
+        + (f"{calibration_memory}\n\n" if calibration_memory else "")
+        + "请生成自然、贴合人设的面试开场白并直接切入第一个锚定候选人简历代表项目的核心问题。"
         "strategy_used 固定为 \"opening\"，strategy_label 固定为 \"🎯 定制开场 · 简历锚定\"。"
     )
     return llm_gateway.invoke_structured(
@@ -105,10 +110,12 @@ def _node_analyze_answer(state: InterviewTurnState) -> InterviewTurnState:
     max_turns = int(state.get("max_turns", 6))
     consecutive_probes = int(state.get("consecutive_probes", 0))
 
+    calibration_memory = state.get("calibration_memory") or ""
     user_prompt = (
         f"<job_title>{jd.title}（必备技能：{', '.join(jd.must_have_skills[:8])}）</job_title>\n"
         f"<candidate_summary>{resume.summary}；核心项目：{[p.name for p in resume.projects]}</candidate_summary>\n"
-        f"<conversation_history>\n{_format_transcript(transcript)}\n</conversation_history>\n"
+        + (f"{calibration_memory}\n" if calibration_memory else "")
+        + f"<conversation_history>\n{_format_transcript(transcript)}\n</conversation_history>\n"
         f"<latest_candidate_answer>\n{msg}\n</latest_candidate_answer>\n"
         f"当前第 {turn_index}/{max_turns} 轮，同话题已连续追问 {consecutive_probes} 次。"
     )
@@ -189,11 +196,13 @@ def _node_generate_reply(state: InterviewTurnState) -> InterviewTurnState:
     topic_index = int(state.get("topic_index", 0))
     action = analysis.recommended_action
 
+    calibration_memory = state.get("calibration_memory") or ""
     user_prompt = (
         f"<interviewer_persona>\n{persona.name} ({persona.title})\n{persona.system_instruction}\n</interviewer_persona>\n\n"
         f"<job_description>{jd.title}，必备技能：{', '.join(jd.must_have_skills[:8])}</job_description>\n"
         f"<candidate_resume>{resume.summary}；项目：{[p.name for p in resume.projects]}；风险点：{state.get('screening_red_flags', [])}</candidate_resume>\n\n"
-        f"<conversation_history>\n{_format_transcript(transcript)}\n</conversation_history>\n"
+        + (f"{calibration_memory}\n\n" if calibration_memory else "")
+        + f"<conversation_history>\n{_format_transcript(transcript)}\n</conversation_history>\n"
         f"<latest_candidate_answer>\n{state['candidate_message']}\n</latest_candidate_answer>\n\n"
         f"<strategy_instruction>\n"
         f"本轮必须执行的动作：{action}\n"
@@ -256,6 +265,8 @@ def run_interview_turn(
     max_turns: int,
     consecutive_probes: int,
     topic_index: int,
+    calibration_memory: str = "",
+    flywheel_meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Execute one full stateful LangGraph turn for Scenario 2."""
     state: InterviewTurnState = {
@@ -269,6 +280,8 @@ def run_interview_turn(
         "max_turns": max_turns,
         "consecutive_probes": consecutive_probes,
         "topic_index": topic_index,
+        "calibration_memory": calibration_memory,
+        "flywheel_meta": flywheel_meta or {},
         "traces": [],
     }
     return dict(interview_turn_workflow.invoke(state))
@@ -291,11 +304,101 @@ def generate_final_interview_report(
         f"<full_transcript>\n{_format_transcript(transcript, limit=40)}\n</full_transcript>\n"
         f"<per_turn_analyses>\n{json.dumps(turn_analyses, ensure_ascii=False)}\n</per_turn_analyses>"
     )
-    return llm_gateway.invoke_structured(
+    report, trace = llm_gateway.invoke_structured(
         node_name="interview_report_generator",
         schema_cls=InterviewEvaluationReport,
         system_prompt=PROMPTS["interview_report"]["system"],
         user_prompt=user_prompt,
         demo_builder=lambda: demo_generate_report(jd, resume, persona_id, transcript, turn_analyses),
         temperature=0.2,
+    )
+    return _apply_interview_evidence_guardrail(report, transcript, turn_analyses), trace
+
+
+def _apply_interview_evidence_guardrail(
+    report: InterviewEvaluationReport,
+    transcript: list[dict[str, Any]],
+    turn_analyses: list[dict[str, Any]],
+) -> InterviewEvaluationReport:
+    """Prevent a short or incomplete conversation from producing a hiring decision."""
+    candidate_turns = [
+        item for item in transcript if item.get("role") == "candidate" and str(item.get("content", "")).strip()
+    ]
+    turn_count = len(candidate_turns)
+    substantive_turns = 0
+    for index, item in enumerate(candidate_turns):
+        answer = re.sub(r"[\s，。！？、,.!?；;：:]+", "", str(item.get("content", "")))
+        analysis = turn_analyses[index] if index < len(turn_analyses) else {}
+        try:
+            clarity = float(analysis.get("clarity_score", 0)) if isinstance(analysis, dict) else 0.0
+        except (TypeError, ValueError):
+            clarity = 0.0
+        try:
+            depth = float(analysis.get("depth_score", 0)) if isinstance(analysis, dict) else 0.0
+        except (TypeError, ValueError):
+            depth = 0.0
+        if len(answer) >= 30 and clarity >= 5 and depth >= 5:
+            substantive_turns += 1
+
+    if substantive_turns >= 3:
+        return report.model_copy(
+            update={
+                "coverage_status": "complete",
+                "evidence_note": "至少 3 轮回答具备足够内容，且清晰度与专业深度达到复核门槛。",
+            }
+        )
+
+    coverage_status = "insufficient" if turn_count == 0 else "partial"
+    if turn_count == 0:
+        return report.model_copy(
+            update={
+                "overall_score": 0.0,
+                "hiring_recommendation": "暂不推荐",
+                "coverage_status": coverage_status,
+                "evidence_note": "尚未收到候选人回答，无法生成有效面试结论。",
+                "executive_summary": "尚未收到候选人回答，当前记录不构成面试评估。请先完成有效问答，再由 HR 复核。",
+                "highlights": [],
+                "potential_risks": ["[证据覆盖度] 尚未收到候选人回答，五个评估维度均缺少对话证据。"],
+            }
+        )
+
+    # Answers that fail the content or analysis threshold cannot support a hiring decision.
+    dimensions = []
+    for dimension in report.dimensions:
+        dimensions.append(
+            dimension.model_copy(
+                update={
+                    "score": min(dimension.score, 5.5),
+                    "comment": f"本次仅完成 {turn_count} 轮候选人回答，证据不足以判断此维度表现，需通过专项追问复核。",
+                    "turn_reference": "待补充面试",
+                }
+            )
+        )
+
+    coverage_risk = (
+        f"[证据覆盖度] 本次收到 {turn_count} 轮回答，其中 {substantive_turns} 轮达到实质内容门槛，"
+        "不能据此决定推进或淘汰。"
+    )
+    analyses_note = "已记录回答分析" if turn_analyses else "尚未形成回答分析"
+    return report.model_copy(
+        update={
+            "overall_score": min(report.overall_score, 6.9),
+            "hiring_recommendation": "建议加面复核",
+            "coverage_status": coverage_status,
+            "evidence_note": (
+                f"收到 {turn_count} 轮回答，其中 {substantive_turns} 轮达到实质内容门槛，{analyses_note}。"
+                "该报告只适合作为初步观察，"
+                "需补充面试后再做推进决定。"
+            ),
+            "executive_summary": (
+                f"本次收到 {turn_count} 轮回答，其中仅 {substantive_turns} 轮达到实质内容门槛。"
+                "报告只保留初步信号，证据覆盖不足，"
+                "不能据此作出推进或淘汰决定。请完成后续技术、行为与业务追问后再由 HR 复核。"
+            ),
+            "dimensions": dimensions,
+            "communication_assessment": "回答轮次不足，暂不评价沟通与结构化表达，需补充多轮追问后复核。",
+            "job_fit_assessment": "回答轮次不足，暂不评价岗位匹配度，需补充专项技术与业务问题后复核。",
+            "highlights": [],
+            "potential_risks": [coverage_risk],
+        }
     )
