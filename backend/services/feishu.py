@@ -2165,6 +2165,44 @@ def download_im_file(message_id: str, file_key: str) -> bytes:
         return r.content
 
 
+def _detect_image_mime(raw_bytes: bytes, header_ct: str = "") -> str:
+    if raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if raw_bytes.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if raw_bytes.startswith(b"RIFF") and raw_bytes[8:12] == b"WEBP":
+        return "image/webp"
+    if raw_bytes.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    ct = (header_ct or "").split(";")[0].strip().lower()
+    if ct.startswith("image/"):
+        return ct
+    return "image/jpeg"
+
+
+def download_im_image(message_id: str, image_key: str) -> tuple[bytes, str]:
+    """Download an image dropped into Feishu chat (`type=image`) and return `(raw_bytes, mime_type)`."""
+    headers = {"Authorization": f"Bearer {_get_tenant_access_token()}"}
+    url = f"https://open.feishu.cn/open-apis/im/v1/messages/{message_id.strip()}/resources/{image_key.strip()}"
+    with httpx.Client(timeout=30.0, trust_env=False) as client:
+        r = client.get(url, headers=headers, params={"type": "image"})
+        if r.status_code >= 400:
+            raise RuntimeError(f"下载飞书图片失败 ({r.status_code}): {r.text[:240]}")
+        content_type = r.headers.get("content-type", "")
+        if "application/json" in content_type and len(r.content) < 2048:
+            try:
+                err_json = r.json()
+                if err_json.get("code", 0) != 0:
+                    raise RuntimeError(f"飞书图片下载接口报错: {err_json}")
+            except json.JSONDecodeError:
+                pass
+        if not r.content:
+            raise RuntimeError("下载到的飞书图片内容为空")
+        if len(r.content) > 12 * 1024 * 1024:
+            raise RuntimeError("图片体积超过 12MB，请压缩后重新发送")
+        return r.content, _detect_image_mime(r.content, content_type)
+
+
 def push_interactive_card(
     db: Session,
     *,

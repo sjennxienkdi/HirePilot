@@ -20,6 +20,7 @@ Enables ZERO-public-IP, ZERO-ngrok real-time bidirectional Feishu integration fr
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
 import re
@@ -49,6 +50,7 @@ from backend.services.feishu import (
     ensure_candidate_feishu_resume_url,
     classify_uploaded_document,
     download_im_file,
+    download_im_image,
     handle_card_callback,
     handle_chatops_command,
     is_duplicate_feishu_event,
@@ -656,6 +658,27 @@ def _extract_feishu_message_text(
     return str(parsed_content.get("text") or body.get("text") or "").strip()
 
 
+def _extract_feishu_post_image_keys(parsed_content: dict[str, Any]) -> list[str]:
+    """Collect embedded `image_key`s from a Feishu rich-text (`post`) message (mixed text + screenshots)."""
+    keys: list[str] = []
+
+    def _walk(node: Any) -> None:
+        if isinstance(node, list):
+            for item in node:
+                _walk(item)
+        elif isinstance(node, dict):
+            if str(node.get("tag") or "").lower() == "img" and node.get("image_key"):
+                ik = str(node["image_key"]).strip()
+                if ik and ik not in keys:
+                    keys.append(ik)
+            for k in ("content", "children", "elements", "zh_cn", "en_us", "ja_jp"):
+                if k in node and node[k] is not None:
+                    _walk(node[k])
+
+    _walk(parsed_content)
+    return keys[:4]
+
+
 def dispatch_feishu_im_message_payload(
     body: dict[str, Any],
     *,
@@ -826,16 +849,99 @@ def dispatch_feishu_im_message_payload(
                 event_id=event_id,
             )
 
-        # Case 2: Text OR Rich-Text (`post`) Message (@HirePilot ChatOps / DM)
+        # Case 1b: Image Message (`image`) -> Download image & hand straight to Multimodal Vision Agent!
+        if msg_type == "image":
+            image_key = str(parsed_content.get("image_key") or "").strip()
+            if not image_key or not message_id:
+                return {"ok": False, "error": "缺少 image_key 或 message_id"}
+            if mode == "live" and settings.is_feishu_app_configured:
+                try:
+                    raw_img_bytes, img_mime = download_im_image(message_id, image_key)
+                except Exception as exc:
+                    reply_im_message(message_id, text=f"❌ 下载图片失败：{exc}")
+                    return {"ok": False, "error": str(exc)}
+                ext_map = {
+                    "image/png": ".png",
+                    "image/jpeg": ".jpg",
+                    "image/webp": ".webp",
+                    "image/gif": ".gif",
+                }
+                img_ext = ext_map.get(img_mime, ".jpg")
+                img_filename = f"飞书图片_{image_key[-8:]}{img_ext}"
+                att_id = stage_inbound_attachment(img_filename, "", raw_img_bytes, kind="image")
+                b64 = base64.b64encode(raw_img_bytes).decode("ascii")
+                data_url = f"data:{img_mime};base64,{b64}"
+                try:
+                    reply_im_message(
+                        message_id,
+                        text="🖼️ 已收到图片，交给 HirePilot 多模态 Agent 看图识别并自主处理中...",
+                    )
+                except Exception:
+                    pass
+                img_prompt = (
+                    f"用户发送了一张图片（文件名：{img_filename}，attachment_id={att_id}）。"
+                    "请仔细阅读图片中的全部文字与视觉内容，自主判断这是岗位 JD 截图、候选人简历截图还是其他内容，"
+                    "并调用最合适的工具处理（建岗调 create_job_description 传入图中完整 JD 文字；"
+                    "简历评估调 analyze_resume_text 传入图中完整简历文字并可带 attachment_id 保留原图；其他情况直接看图回答）。"
+                )
+                res = run_feishu_copilot_agent(
+                    db,
+                    img_prompt,
+                    operator=operator,
+                    chat_id=chat_id,
+                    mode=mode,
+                    event_id=event_id,
+                    attachment_id=att_id,
+                    image_data_urls=[data_url],
+                )
+                tools_used = res.get("tools_used") or []
+                if tools_used and res.get("reply"):
+                    chain = " → ".join(t["tool"] for t in tools_used[:6])
+                    res["reply"] = f"{res['reply']}\n\n⚡ Agent 执行链：{chain}"
+                if auto_bound_chat and res.get("reply"):
+                    channel_label = "当前私聊会话" if chat_type == "p2p" else "当前飞书群"
+                    res["reply"] = (
+                        f"{res['reply']}\n\n"
+                        f"🔗 已自动绑定{channel_label}（`{chat_id}`）作为审批卡片推送通道，Web 端点击推送也将直达这里！"
+                    )
+                if res.get("reply"):
+                    reply_res = reply_im_message(message_id, text=res["reply"])
+                    res["im_reply_ok"] = reply_res.get("ok", False)
+                    res["im_reply_message_id"] = reply_res.get("message_id", "")
+                res["attachment_id"] = att_id
+                return res
+            return {"ok": False, "error": "非 Live 模式下无法从飞书服务器拉取 image_key"}
+
+        # Case 2: Text OR Rich-Text (`post`, including mixed text + inline screenshots!) Message
         text = _extract_feishu_message_text(msg_type, parsed_content, body)
-        if not text:
+        post_image_keys = _extract_feishu_post_image_keys(parsed_content) if msg_type == "post" else []
+        post_image_data_urls: list[str] = []
+        post_image_att_id = ""
+        if post_image_keys and mode == "live" and settings.is_feishu_app_configured and message_id:
+            for idx, ik in enumerate(post_image_keys):
+                try:
+                    raw_img_bytes, img_mime = download_im_image(message_id, ik)
+                    if idx == 0:
+                        post_image_att_id = stage_inbound_attachment(
+                            f"飞书图文截图_{ik[-8:]}.png" if img_mime == "image/png" else f"飞书图文截图_{ik[-8:]}.jpg",
+                            text,
+                            raw_img_bytes,
+                            kind="image",
+                        )
+                    post_image_data_urls.append(
+                        f"data:{img_mime};base64,{base64.b64encode(raw_img_bytes).decode('ascii')}"
+                    )
+                except Exception:
+                    continue
+
+        if not text and not post_image_data_urls:
             if chat_type == "p2p" and mode == "live" and settings.is_feishu_app_configured and message_id:
                 try:
                     reply_im_message(
                         message_id,
                         text=(
-                            f"收到一条 `{msg_type}` 类型消息，暂未提取到可识别的文字内容。\n"
-                            "请直接发送文字/富文本岗位 JD，或拖入 PDF / Word / TXT 格式的岗位 JD 或候选人简历文件。"
+                            f"收到一条 `{msg_type}` 类型消息，暂未提取到可识别的内容。\n"
+                            "请直接发送文字、富文本、截图图片，或拖入 PDF / Word / TXT 格式的岗位 JD 或候选人简历文件。"
                         ),
                     )
                 except Exception:
@@ -853,11 +959,11 @@ def dispatch_feishu_im_message_payload(
             if not has_trigger:
                 return {"ok": True, "ignored": "group_non_mention_chatter"}
 
-        # Pure Agent-First dispatch: only explicit `/` slash shortcuts (or empty @mention) hit legacy ChatOps;
-        # ALL natural language (greetings, pasted JDs, resumes, multi-step instructions) goes straight to the LLM Agent!
+        # Pure Agent-First dispatch: only explicit `/` slash shortcuts (or empty @mention without images) hit legacy ChatOps;
+        # ALL natural language (greetings, pasted JDs, resumes, screenshots, multi-step instructions) goes straight to the LLM Agent!
         stripped_text = re.sub(r"<at\b[^>]*>.*?</at>", " ", text, flags=re.IGNORECASE)
         stripped_text = re.sub(r"@_user_\d+", " ", stripped_text).replace("@HirePilot", " ").replace("@招聘助手", " ").strip()
-        is_explicit_slash = stripped_text.startswith("/") or stripped_text == ""
+        is_explicit_slash = stripped_text.startswith("/") or (stripped_text == "" and not post_image_data_urls)
         if is_explicit_slash:
             res = handle_chatops_command(
                 db,
@@ -868,6 +974,14 @@ def dispatch_feishu_im_message_payload(
                 chat_id=chat_id,
             )
         else:
+            if post_image_data_urls and mode == "live" and settings.is_feishu_app_configured and message_id:
+                try:
+                    reply_im_message(
+                        message_id,
+                        text=f"🖼️ 已收到图文消息（含 {len(post_image_data_urls)} 张图片），交给 HirePilot 多模态 Agent 识别处理中...",
+                    )
+                except Exception:
+                    pass
             res = run_feishu_copilot_agent(
                 db,
                 text,
@@ -875,6 +989,8 @@ def dispatch_feishu_im_message_payload(
                 chat_id=chat_id,
                 mode=mode,
                 event_id=event_id,
+                attachment_id=post_image_att_id,
+                image_data_urls=post_image_data_urls or None,
             )
             tools_used = res.get("tools_used") or []
             if tools_used and res.get("reply"):

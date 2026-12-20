@@ -3516,4 +3516,147 @@ def test_agent_first_unified_llm_tool_calling_for_greetings_files_and_ai_invite(
     assert any(t["tool"] == "create_ai_interview_invite" and t["ok"] for t in r_inv["tools_used"])
 
 
+def test_feishu_multimodal_vision_image_and_post_mixed_messages(client: TestClient, monkeypatch):
+    """Verify Feishu `image` messages and `post` mixed text+image messages are downloaded via
+    `type=image`, encoded as multimodal `image_url` data URLs, passed to the Vision LLM Agent with
+    native tool calling, and never bloat rolling chat memory with base64 strings.
+    """
+    from backend.agents import feishu_agent as agent_mod
+    from backend.services import feishu_ws as ws_mod
+
+    monkeypatch.setattr(settings, "demo_mode", False)
+    monkeypatch.setattr(settings, "llm_api_key", "sk-test-vision")
+    monkeypatch.setattr(settings, "feishu_app_id", "cli_test_vision")
+    monkeypatch.setattr(settings, "feishu_app_secret", "sec_test_vision")
+    monkeypatch.setattr(settings, "feishu_default_chat_id", "oc_vision_dm")
+
+    fake_png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 64
+    monkeypatch.setattr(ws_mod, "download_im_image", lambda mid, ik: (fake_png, "image/png"))
+    monkeypatch.setattr(
+        ws_mod,
+        "reply_im_message",
+        lambda mid, text="", card=None: {"ok": True, "message_id": "om_vis_reply"},
+    )
+    monkeypatch.setattr(agent_mod, "push_interactive_card", lambda db, **kw: SimpleNamespace(id="log_vis"))
+
+    seen_multimodal_payloads: list[list[dict]] = []
+
+    class _FakeVisionCompletions:
+        def create(self, *, model, messages, tools=None, tool_choice=None, temperature=0.1, **kwargs):
+            last = messages[-1]
+            if last.get("role") == "tool":
+                return SimpleNamespace(
+                    choices=[
+                        SimpleNamespace(
+                            message=SimpleNamespace(content="已看图并为你建立好「多模态视觉工程师」岗位 JD。", tool_calls=[])
+                        )
+                    ]
+                )
+            content = last.get("content")
+            if isinstance(content, list):
+                seen_multimodal_payloads.append(content)
+                text_parts = " ".join(p.get("text", "") for p in content if p.get("type") == "text")
+                if "帮我看下这张截图" in text_parts:
+                    return SimpleNamespace(
+                        choices=[
+                            SimpleNamespace(
+                                message=SimpleNamespace(content="看图确认：这是一份招聘岗位截图。", tool_calls=[])
+                            )
+                        ]
+                    )
+                return SimpleNamespace(
+                    choices=[
+                        SimpleNamespace(
+                            message=SimpleNamespace(
+                                content="",
+                                tool_calls=[
+                                    SimpleNamespace(
+                                        id="call_vis_jd_1",
+                                        function=SimpleNamespace(
+                                            name="create_job_description",
+                                            arguments=json.dumps(
+                                                {
+                                                    "title": "多模态视觉工程师",
+                                                    "department": "AI 平台部",
+                                                    "raw_text": "多模态视觉工程师\n你将负责多模态 Agent 视觉理解与工具调用链路研发，熟悉 Python、PyTorch、LangGraph 与 FastAPI。",
+                                                },
+                                                ensure_ascii=False,
+                                            ),
+                                        ),
+                                    )
+                                ],
+                            )
+                        )
+                    ]
+                )
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content="ok", tool_calls=[]))]
+            )
+
+    monkeypatch.setattr(
+        agent_mod.llm_gateway,
+        "_build_client",
+        lambda: SimpleNamespace(chat=SimpleNamespace(completions=_FakeVisionCompletions())),
+    )
+
+    # 1. Pure `image` message -> downloads image -> multimodal tool calling -> creates JD!
+    before_jds = len(client.get("/api/jds").json()["items"])
+    r_img = ws_mod.dispatch_feishu_im_message_payload(
+        {
+            "header": {"event_id": f"evt_vis_img_{uuid4().hex[:6]}"},
+            "event": {
+                "sender": {"sender_type": "user", "sender_id": {"open_id": "ou_vis_1"}},
+                "message": {
+                    "message_id": "om_vis_img_1",
+                    "chat_id": "oc_vision_dm",
+                    "chat_type": "p2p",
+                    "message_type": "image",
+                    "content": json.dumps({"image_key": "img_v3_test_001"}),
+                },
+            },
+        },
+        mode="live",
+    )
+    assert r_img["ok"] is True
+    assert r_img["engine"].startswith("llm_react_vision:")
+    assert any(t["tool"] == "create_job_description" and t["ok"] for t in r_img["tools_used"])
+    assert len(client.get("/api/jds").json()["items"]) == before_jds + 1
+    assert any(p.get("type") == "image_url" and p["image_url"]["url"].startswith("data:image/png;base64,") for p in seen_multimodal_payloads[0])
+
+    # 2. Mixed `post` message (text + inline img) -> sends BOTH caption and image to Vision Agent!
+    post_mixed = {
+        "title": "",
+        "content": [
+            [{"tag": "text", "text": "帮我看下这张截图里写了什么"}],
+            [{"tag": "img", "image_key": "img_v3_test_002"}],
+        ],
+    }
+    r_post = ws_mod.dispatch_feishu_im_message_payload(
+        {
+            "header": {"event_id": f"evt_vis_post_{uuid4().hex[:6]}"},
+            "event": {
+                "sender": {"sender_type": "user", "sender_id": {"open_id": "ou_vis_1"}},
+                "message": {
+                    "message_id": "om_vis_post_1",
+                    "chat_id": "oc_vision_dm",
+                    "chat_type": "p2p",
+                    "message_type": "post",
+                    "content": json.dumps(post_mixed, ensure_ascii=False),
+                },
+            },
+        },
+        mode="live",
+    )
+    assert r_post["ok"] is True
+    assert r_post["engine"].startswith("llm_react_vision:")
+    assert "看图确认" in r_post["reply"]
+    assert len(seen_multimodal_payloads) == 2
+
+    # 3. Verify rolling chat memory NEVER stores raw base64 image blobs
+    bucket = agent_mod._get_memory_bucket("oc_vision_dm")
+    mem_dump = json.dumps(bucket["messages"], ensure_ascii=False)
+    assert "data:image/" not in mem_dump
+
+
+
 

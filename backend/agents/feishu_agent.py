@@ -952,14 +952,19 @@ def _execute_tool(
         att_obj = get_inbound_attachment(explicit_att) if explicit_att else None
         if att_obj is None and current_attachment_id and (not provided_text or len(provided_text) < 40):
             att_obj = get_inbound_attachment(current_attachment_id)
+        if att_obj is None and current_attachment_id:
+            # Even when the Vision LLM transcribed `provided_text` from an image, keep the original image bytes!
+            candidate_att = get_inbound_attachment(current_attachment_id)
+            if candidate_att and candidate_att.get("kind") == "image":
+                att_obj = candidate_att
         if att_obj is not None:
             att_text = str(att_obj.get("raw_text") or "").strip()
-            if len(att_text) >= len(provided_text):
-                return (
-                    att_text,
-                    str(att_obj.get("filename") or default_filename),
-                    bytes(att_obj.get("raw_bytes") or b""),
-                )
+            final_text = att_text if len(att_text) >= len(provided_text) else provided_text
+            return (
+                final_text,
+                str(att_obj.get("filename") or default_filename),
+                bytes(att_obj.get("raw_bytes") or b""),
+            )
         return provided_text, default_filename, b""
 
     if tool_name == "get_recruiting_overview":
@@ -2822,7 +2827,8 @@ def _build_agent_system_prompt(db: Session, chat_key: str, operator_open_id: str
         "4. **简历评估与多岗反问**：判断用户发来的是候选人简历时，调用 `analyze_resume_text`（若用户明确只要先看各岗匹配度则调 `match_resume_to_jds`）；系统在未锁岗且多岗在招时会自动弹选岗反问卡片；用户回复“选第1个/用XX岗”时调用 `confirm_pending_resume_jd`。\n"
         "5. **AI 初面与飞书复试闭环**：用户要给候选人发 AI 初面/AI 面试链接时调用 `create_ai_interview_invite`；要约真人飞书视频会议时先查 `check_calendar_freebusy` 或直接调 `schedule_interview`。\n"
         "6. **岗位与人才库活跃语义**：问「现在人才库有哪些人 / 看看人才库」时，指全库活跃候选人，调 `search_candidates` 不要传 `pipeline_status='talent_pool'`（仅当明确问“储备池/待定池”时才过滤）；某人状态更新为 `offer` 且岗位招满时主动提示是否关闭岗位。\n"
-        "7. **自然对话与简洁回复**：用户打招呼（如“你好”）或闲聊时像一位专业干练的招聘搭档自然回应，不要背诵冗长命令表；回复简洁清晰、关键链接完整贴出、统一 0–10 分制。"
+        "7. **多模态视觉看图**：用户发来图片截图（可能是 Boss直聘/网页岗位 JD 截图、候选人简历截图、聊天/报错截图）时，直接完整阅读图片中的全部文字并自主判断意图：若是岗位 JD 截图，请把图中完整岗位要求整理后传入 `raw_text` 调用 `create_job_description`；若是候选人简历截图，请把图中完整简历内容传入 `resume_text` 调用 `analyze_resume_text`（或 `match_resume_to_jds`）；若是其他截图，直接看图回答用户问题。\n"
+        "8. **自然对话与简洁回复**：用户打招呼（如“你好”）或闲聊时像一位专业干练的招聘搭档自然回应，不要背诵冗长命令表；回复简洁清晰、关键链接完整贴出、统一 0–10 分制。"
     )
 
 
@@ -2835,30 +2841,40 @@ def run_feishu_copilot_agent(
     mode: str = "simulated",
     event_id: str = "",
     attachment_id: str = "",
+    image_data_urls: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Run the natural-language Feishu Hiring Copilot Agent with native LLM Tool Calling + offline fallback."""
+    """Run the natural-language & multimodal Feishu Hiring Copilot Agent with native LLM Tool Calling."""
     clean_text = re.sub(r"<at\b[^>]*>.*?</at>", " ", text or "", flags=re.IGNORECASE)
     clean_text = re.sub(r"@_user_\d+", " ", clean_text).replace("@HirePilot", " ").replace("@招聘助手", " ")
     # Preserve newlines so multi-line pasted JDs & resumes parse titles/sections cleanly!
     clean_text = "\n".join(re.sub(r"[ \t]+", " ", ln).strip() for ln in clean_text.splitlines()).strip()
+    valid_images = [u for u in (image_data_urls or []) if isinstance(u, str) and u.startswith("data:image/")][:4]
     if not clean_text:
-        clean_text = "你好"
+        clean_text = "用户发送了图片，请查看图片内容并自主判断如何处理。" if valid_images else "你好"
 
     # Auto-stage long pasted messages into the lossless attachment store so the LLM can pass `attachment_id`
     # instead of re-emitting 2,000+ chars of JD or resume text into tool-call JSON!
     effective_att_id = (attachment_id or "").strip()
     auto_staged_pasted = False
-    if not effective_att_id and len(clean_text) >= 120:
+    if not effective_att_id and not valid_images and len(clean_text) >= 120:
         effective_att_id = stage_inbound_attachment("飞书粘贴文本.txt", clean_text, b"", kind="pasted_text")
         auto_staged_pasted = True
 
-    llm_user_content = clean_text
+    llm_user_text = clean_text
     if auto_staged_pasted and effective_att_id:
-        llm_user_content = (
+        llm_user_text = (
             f"{clean_text}\n\n"
             f"[系统附件槽提示：以上完整文本已无损暂存，attachment_id={effective_att_id}。"
             f"若判断为岗位 JD 或简历，调用工具时直接传 attachment_id=\"{effective_att_id}\" 即可，无需抄写全文。]"
         )
+
+    if valid_images:
+        llm_user_content: Any = [
+            {"type": "text", "text": llm_user_text},
+            *[{"type": "image_url", "image_url": {"url": img_url}} for img_url in valid_images],
+        ]
+    else:
+        llm_user_content = llm_user_text
 
     chat_key = (chat_id or f"op:{operator}").strip()
     operator_open_id = operator.strip() if (operator or "").strip().startswith("ou_") else ""
@@ -2867,6 +2883,7 @@ def run_feishu_copilot_agent(
     tools_trace: list[dict[str, Any]] = []
     engine_used = "deterministic_fallback"
     reply_text = ""
+    vision_error_msg = ""
 
     if settings.is_llm_configured:
         try:
@@ -2895,7 +2912,7 @@ def run_feishu_copilot_agent(
                     raw_reply = re.sub(r"<think>[\s\S]*?</think>", "", raw_reply, flags=re.IGNORECASE).strip()
                     if raw_reply:
                         reply_text = raw_reply
-                        engine_used = f"llm_react:{settings.llm_model}"
+                        engine_used = f"llm_react_vision:{settings.llm_model}" if valid_images else f"llm_react:{settings.llm_model}"
                     break
 
                 # Record assistant tool_calls turn
@@ -2947,8 +2964,16 @@ def run_feishu_copilot_agent(
         except Exception as exc:
             logger.warning("Feishu ReAct LLM tool-calling failed, falling back to deterministic router: %s", exc)
             reply_text = ""
+            if valid_images:
+                vision_error_msg = f"当前模型（`{settings.llm_model}`）处理多模态图片时调用异常：{str(exc)[:180]}"
 
-    if not reply_text:
+    if not reply_text and valid_images:
+        reply_text = vision_error_msg or (
+            "已收到你发送的图片，但当前处于离线演示模式（未配置支持视觉的大模型 API Key），"
+            "请启用视觉大模型，或直接发送文字/PDF/Word 文件。"
+        )
+        engine_used = "vision_unavailable"
+    elif not reply_text:
         reply_text, fb_tools = _run_deterministic_agent_fallback(
             db,
             clean_text,
@@ -2959,11 +2984,12 @@ def run_feishu_copilot_agent(
         )
         tools_trace.extend(fb_tools)
 
-    # Save rolling multi-turn memory for follow-up questions
+    # Save rolling multi-turn memory for follow-up questions (never store base64 blobs in memory!)
     with _MEMORY_LOCK:
         b = _CHAT_MEMORY.get(chat_key)
         if b is not None:
-            b["messages"].append({"role": "user", "content": clean_text[:800]})
+            mem_user = f"[发送了 {len(valid_images)} 张图片] {clean_text}" if valid_images else clean_text
+            b["messages"].append({"role": "user", "content": mem_user[:800]})
             b["messages"].append({"role": "assistant", "content": reply_text[:1200]})
             b["messages"] = b["messages"][-_MAX_HISTORY_MESSAGES:]
             b["updated_at"] = time.time()
