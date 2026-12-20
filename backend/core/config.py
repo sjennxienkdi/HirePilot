@@ -46,6 +46,7 @@ FIELD_TO_ENV_KEY: dict[str, str] = {
     "feishu_active_jd_id": "FEISHU_ACTIVE_JD_ID",
     "feishu_bitable_app_token": "FEISHU_BITABLE_APP_TOKEN",
     "feishu_bitable_table_id": "FEISHU_BITABLE_TABLE_ID",
+    "feishu_calendar_id": "FEISHU_CALENDAR_ID",
     "enable_edge_tts": "ENABLE_EDGE_TTS",
 }
 ALLOWED_PERSIST_ENV_KEYS: frozenset[str] = frozenset(FIELD_TO_ENV_KEY.values())
@@ -99,6 +100,7 @@ class Settings(BaseSettings):
     feishu_verification_token: str = Field(default="", alias="FEISHU_VERIFICATION_TOKEN")
     feishu_bitable_app_token: str = Field(default="", alias="FEISHU_BITABLE_APP_TOKEN")
     feishu_bitable_table_id: str = Field(default="", alias="FEISHU_BITABLE_TABLE_ID")
+    feishu_calendar_id: str = Field(default="", alias="FEISHU_CALENDAR_ID")
 
     # TTS
     enable_edge_tts: bool = Field(default=True, alias="ENABLE_EDGE_TTS")
@@ -179,6 +181,7 @@ class RuntimeConfigUpdate(BaseModel):
     feishu_active_jd_id: Optional[str] = None
     feishu_bitable_app_token: Optional[str] = None
     feishu_bitable_table_id: Optional[str] = None
+    feishu_calendar_id: Optional[str] = None
     enable_edge_tts: Optional[bool] = None
 
 

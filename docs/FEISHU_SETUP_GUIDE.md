@@ -34,7 +34,8 @@ HirePilot AI 已采用飞书官方 **`lark-oapi` WebSocket 长连接 + Open API 
       "im:chat:readonly",
       "docx:document",
       "drive:drive",
-      "bitable:app"
+      "bitable:app",
+      "calendar:calendar"
     ],
     "user": []
   }
@@ -90,7 +91,12 @@ HirePilot AI 已采用飞书官方 **`lark-oapi` WebSocket 长连接 + Open API 
    - 更新/写入飞书多维表格记录；
    - 创建带完整 5 维证据报告 + 12 道定制题与评分标准的**飞书云文档面试题本**；
    - 将可点击的 **`📄 打开飞书云文档题本`** 按钮回写到群卡片并推送链接！
-3. **群聊 `@HirePilot` ChatOps 指令**：
+3. **私聊自然语言 Agent（免记命令，支持多轮上下文 + 17 工具自主编排）**：
+   - **简历分析**：直接拖 PDF/Word 简历，或粘贴一段简历正文说「按核聚变岗位分析一下」
+   - **生成报告云文档**：「给赵博出一份综合录用评审单云文档」「生成可控核聚变岗位的招聘进展汇总报告」
+   - **实时维护多维表格**：「把赵博推进到正式面试，HR校准打 9.2 分，备注工程扎实」「把 7 分以下的批量放入人才库」「清理空行并全量校准表格」
+   - **约面与管理日程（需开通 `calendar:calendar`）**：「看看我明天下午什么时候有空」「帮赵博约明天下午 3 点 60 分钟一面，附带题本」「查一下这周的面试日程」「把赵博的面试改到后天上午 10 点」「取消明天和张三的面试」
+4. **群聊 `@HirePilot` 快捷 ChatOps 指令**（向下 100% 兼容）：
    - `@HirePilot /岗位列表` / `@HirePilot /切换岗位 核聚变`
    - `@HirePilot /统计` / `@HirePilot /高分候选人`
    - `@HirePilot /搜人 8分以上 确定性校验`（直接在飞书群里调用 NL2Filter 精准搜人！）

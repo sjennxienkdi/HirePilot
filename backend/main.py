@@ -28,6 +28,7 @@ from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Res
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy.orm import Session
 
+from backend.agents.feishu_agent import clear_chat_memory, run_feishu_copilot_agent
 from backend.agents.interview_graph import (
     generate_final_interview_report,
     generate_opening_turn,
@@ -63,6 +64,7 @@ from backend.models.schemas import (
     CandidateCalibrationRequest,
     CandidateStatusUpdate,
     FeishuActiveJDRequest,
+    FeishuAgentChatRequest,
     FeishuBitableBootstrapRequest,
     FeishuChatOpsRequest,
     FeishuDocCreateRequest,
@@ -96,7 +98,9 @@ from backend.services.feishu import (
     handle_card_callback,
     handle_chatops_command,
     list_bot_chats,
+    list_feishu_calendar_events,
     push_interactive_card,
+    query_feishu_freebusy,
     resolve_feishu_active_jd,
     schedule_live_bitable_delete,
     schedule_live_bitable_upsert,
@@ -1809,6 +1813,7 @@ def feishu_status(db: Session = Depends(get_db)):
         "auto_doc_on_advance": settings.feishu_auto_doc_on_advance,
         "auto_sync_bitable": settings.feishu_auto_sync_bitable,
         "bitable_url": bitable_url,
+        "calendar_id": settings.feishu_calendar_id.strip(),
         "webhook_live": settings.is_feishu_webhook_configured,
         "bitable_live": settings.is_feishu_bitable_configured,
         "verification_configured": settings.is_feishu_verification_configured,
@@ -2073,7 +2078,45 @@ async def feishu_event_webhook(request: Request, db: Session = Depends(get_db)):
 
 @app.post("/api/feishu/chatops/simulate", dependencies=[Depends(require_api_auth)])
 def feishu_chatops_simulate(req: FeishuChatOpsRequest, db: Session = Depends(get_db)):
-    return handle_chatops_command(db, req.text, operator=req.operator, chat_id=req.chat_id)
+    """Execute either legacy slash ChatOps commands or the natural-language Feishu Hiring Copilot Agent."""
+    if req.reset_memory:
+        clear_chat_memory(req.chat_id or f"op:{req.operator}")
+    cleaned = re.sub(r"<at\b[^>]*>.*?</at>", " ", req.text or "", flags=re.IGNORECASE)
+    cleaned = re.sub(r"@_user_\d+", " ", cleaned).replace("@HirePilot", " ").replace("@招聘助手", " ").strip()
+    legacy_prefixes = ("/", "统计", "漏斗", "概况", "高分", "推荐", "岗位列表", "切换岗位", "搜人", "题本", "推进", "淘汰")
+    if (
+        cleaned.startswith(legacy_prefixes)
+        or cleaned.lower() in ("", "帮助", "help", "你好", "您好", "hi", "hello", "在吗", "开始", "菜单")
+    ):
+        return handle_chatops_command(db, req.text, operator=req.operator, chat_id=req.chat_id)
+    return run_feishu_copilot_agent(
+        db,
+        req.text,
+        operator=req.operator,
+        chat_id=req.chat_id or settings.feishu_default_chat_id.strip(),
+        mode="live" if settings.is_feishu_app_configured else "simulated",
+    )
+
+
+@app.post("/api/feishu/agent/chat", dependencies=[Depends(require_api_auth)])
+def feishu_agent_chat(req: FeishuAgentChatRequest, db: Session = Depends(get_db)):
+    """Direct entrypoint for the multi-turn natural-language Feishu Hiring Copilot Agent."""
+    chat_key = req.chat_id or settings.feishu_default_chat_id.strip() or f"op:{req.operator}"
+    if req.reset_memory:
+        clear_chat_memory(chat_key)
+    return run_feishu_copilot_agent(
+        db,
+        req.text,
+        operator=req.operator,
+        chat_id=req.chat_id or settings.feishu_default_chat_id.strip(),
+        mode="live" if settings.is_feishu_app_configured else "simulated",
+    )
+
+
+@app.get("/api/feishu/calendar/events", dependencies=[Depends(require_api_auth)])
+def feishu_calendar_events(days_ahead: int = 7, db: Session = Depends(get_db)):
+    """List upcoming HirePilot interview events via Feishu Calendar v4 Open API."""
+    return list_feishu_calendar_events(db, days_ahead=days_ahead)
 
 
 @app.get("/api/feishu/logs", dependencies=[Depends(require_api_auth)])

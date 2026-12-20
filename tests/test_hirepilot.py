@@ -73,6 +73,7 @@ def client(tmp_path_factory):
     prev_feishu_wh = settings.feishu_webhook_url
     prev_feishu_bt_app = settings.feishu_bitable_app_token
     prev_feishu_bt_tbl = settings.feishu_bitable_table_id
+    prev_feishu_cal = settings.feishu_calendar_id
     prev_db_url = settings.database_url
     prev_env_path = config_module.ENV_FILE_PATH
     prev_engine = db_module.engine
@@ -95,6 +96,7 @@ def client(tmp_path_factory):
     settings.feishu_webhook_url = ""
     settings.feishu_bitable_app_token = ""
     settings.feishu_bitable_table_id = ""
+    settings.feishu_calendar_id = ""
     settings.database_url = test_db_url
     db_module.engine = test_engine
     db_module.SessionLocal = test_session_local
@@ -129,6 +131,7 @@ def client(tmp_path_factory):
         settings.feishu_webhook_url = prev_feishu_wh
         settings.feishu_bitable_app_token = prev_feishu_bt_app
         settings.feishu_bitable_table_id = prev_feishu_bt_tbl
+        settings.feishu_calendar_id = prev_feishu_cal
 
 
 def test_document_parser_pdf_docx_watermarks_and_guardrails():
@@ -2127,3 +2130,284 @@ def test_feishu_bitable_live_maintained_inplace_upsert_cleanup_and_lifecycle_hoo
     r_del = client.delete(f"/api/candidates/{cand_b['id']}")
     assert r_del.status_code == 200
     assert any(rec_b_id in rids for rids, _ in delete_calls)
+
+
+def test_feishu_natural_language_agent_reports_bitable_calendar_and_react_loop(
+    client: TestClient, monkeypatch
+):
+    """End-to-end verification of the Feishu DM Natural-Language Hiring Copilot Agent:
+    1. Multi-step natural-language status + HR calibration + Decision Packet report + Bitable sync.
+    2. Real Feishu Calendar v4 Open API lifecycle: free/busy -> book VC interview + invite attendee -> list -> reschedule -> cancel.
+    3. Graceful honest reporting when `calendar:calendar` scope is missing (never fakes success).
+    4. Native LLM Function-Calling ReAct multi-tool orchestration loop + Feishu DM `im.message.receive_v1` routing.
+    """
+    from backend.agents import feishu_agent as agent_mod
+
+    agent_mod.clear_chat_memory()
+    ensure_sample_files_generated()
+    cands = client.get("/api/candidates").json()["items"]
+    if not cands:
+        client.post("/api/demo/load-samples")
+        cands = client.get("/api/candidates").json()["items"]
+    target = cands[0]
+    target_name = target["name"]
+    jds_map = {j["id"]: j["title"] for j in client.get("/api/jds").json()["items"]}
+    target_jd_title = jds_map.get(target["jd_id"], "")
+
+    # Configure mock live Feishu App + Bitable + Calendar Open APIs
+    monkeypatch.setattr(settings, "feishu_app_id", "cli_agent_test_001")
+    monkeypatch.setattr(settings, "feishu_app_secret", "sec_agent_test_001")
+    monkeypatch.setattr(settings, "feishu_default_chat_id", "oc_dm_test_001")
+    monkeypatch.setattr(settings, "feishu_bitable_app_token", "bascnAgentBT01")
+    monkeypatch.setattr(settings, "feishu_bitable_table_id", "tblAgentBT01")
+    monkeypatch.setattr(settings, "feishu_calendar_id", "")
+    monkeypatch.setattr(settings, "feishu_auto_sync_bitable", True)
+    feishu_service._VERIFIED_BITABLES.clear()
+
+    cal_events_store: dict[str, dict] = {}
+    invited_attendees: list[dict] = []
+    bitable_store: dict[str, dict] = {}
+    im_replies: list[dict] = []
+    docs_created: list[str] = []
+    perm_denied_calendar = {"flag": False}
+
+    class _FakeResp:
+        def __init__(self, payload: dict, status_code: int = 200):
+            self._payload = payload
+            self.status_code = status_code
+            self.headers = {"content-type": "application/json"}
+            self.text = json.dumps(payload, ensure_ascii=False)
+
+        def json(self):
+            return self._payload
+
+    class _FakeAgentFeishuClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def get(self, url: str, headers=None, params=None):
+            if url.endswith("/calendar/v4/calendars"):
+                if perm_denied_calendar["flag"]:
+                    return _FakeResp({"code": 99991672, "msg": "No permission: calendar:calendar"}, status_code=403)
+                return _FakeResp({"code": 0, "data": {"calendar_list": []}})
+            if "/calendar/v4/calendars/" in url and url.endswith("/events"):
+                if perm_denied_calendar["flag"]:
+                    return _FakeResp({"code": 99991672, "msg": "No permission: calendar:calendar"}, status_code=403)
+                return _FakeResp({"code": 0, "data": {"items": list(cal_events_store.values())}})
+            if "/bitable/v1/apps/" in url and url.endswith("/fields"):
+                return _FakeResp({"code": 0, "data": {"items": [{"field_name": name} for name, _ in feishu_service.STANDARD_BITABLE_FIELDS]}})
+            if "/bitable/v1/apps/" in url and url.endswith("/records"):
+                return _FakeResp({"code": 0, "data": {"has_more": False, "items": list(bitable_store.values())}})
+            return _FakeResp({"code": 0, "data": {}})
+
+        def post(self, url: str, headers=None, json=None, params=None):
+            if "tenant_access_token" in url:
+                return _FakeResp({"code": 0, "tenant_access_token": "t-agent-live", "expire": 7200})
+            if "/im/v1/messages/" in url and url.endswith("/reply"):
+                im_replies.append({"url": url, "json": json})
+                return _FakeResp({"code": 0, "data": {"message_id": f"om_rep_{len(im_replies)}"}})
+            if "/im/v1/messages" in url:
+                return _FakeResp({"code": 0, "data": {"message_id": "om_card_1"}})
+            if url.endswith("/docx/v1/documents"):
+                doc_id = f"doxcnAgentDoc{len(docs_created) + 1}"
+                docs_created.append((json or {}).get("title", ""))
+                return _FakeResp({"code": 0, "data": {"document": {"document_id": doc_id}}})
+            if url.endswith("/blocks/convert"):
+                return _FakeResp({"code": 0, "data": {"first_level_block_ids": ["b1"], "blocks": [{"block_id": "b1", "block_type": 2}]}})
+            if "/descendant" in url or "/children" in url:
+                return _FakeResp({"code": 0, "data": {}})
+            if "/calendar/v4/freebusy/list" in url:
+                if perm_denied_calendar["flag"]:
+                    return _FakeResp({"code": 99991672, "msg": "No permission: calendar:calendar"}, status_code=403)
+                return _FakeResp({"code": 0, "data": {"freebusy_list": []}})
+            if url.endswith("/calendar/v4/calendars"):
+                return _FakeResp({"code": 0, "data": {"calendar": {"calendar_id": "feishu.cn_hirepilot_cal_001"}}})
+            if "/calendar/v4/calendars/" in url and url.endswith("/events"):
+                ev_id = f"evt_cal_{len(cal_events_store) + 1}"
+                ev_obj = {
+                    "event_id": ev_id,
+                    "summary": (json or {}).get("summary", ""),
+                    "description": (json or {}).get("description", ""),
+                    "start_time": (json or {}).get("start_time", {}),
+                    "end_time": (json or {}).get("end_time", {}),
+                    "vchat": {"meeting_url": f"https://vc.feishu.cn/j/{ev_id}"},
+                    "status": "confirmed",
+                }
+                cal_events_store[ev_id] = ev_obj
+                return _FakeResp({"code": 0, "data": {"event": ev_obj}})
+            if "/attendees" in url:
+                invited_attendees.append(json or {})
+                return _FakeResp({"code": 0, "data": {"attendees": (json or {}).get("attendees", [])}})
+            if "/bitable/v1/apps/" in url and url.endswith("/records"):
+                rid = f"recAgent{len(bitable_store) + 1}"
+                bitable_store[rid] = {"record_id": rid, "fields": dict((json or {}).get("fields") or {})}
+                return _FakeResp({"code": 0, "data": {"record": bitable_store[rid]}})
+            return _FakeResp({"code": 0, "data": {}})
+
+        def put(self, url: str, headers=None, json=None, params=None):
+            rid = url.rsplit("/", 1)[-1]
+            bitable_store[rid] = {"record_id": rid, "fields": dict((json or {}).get("fields") or {})}
+            return _FakeResp({"code": 0, "data": {"record": bitable_store[rid]}})
+
+        def patch(self, url: str, headers=None, json=None, params=None):
+            if "/calendar/v4/calendars/" in url and "/events/" in url:
+                ev_id = url.rsplit("/", 1)[-1]
+                if ev_id in cal_events_store:
+                    for k in ("summary", "start_time", "end_time", "description"):
+                        if (json or {}).get(k):
+                            cal_events_store[ev_id][k] = json[k]
+                return _FakeResp({"code": 0, "data": {"event": cal_events_store.get(ev_id, {})}})
+            return _FakeResp({"code": 0, "data": {}})
+
+        def delete(self, url: str, headers=None, params=None):
+            if "/calendar/v4/calendars/" in url and "/events/" in url:
+                ev_id = url.rsplit("/", 1)[-1]
+                cal_events_store.pop(ev_id, None)
+                return _FakeResp({"code": 0, "data": {}})
+            return _FakeResp({"code": 0, "data": {}})
+
+    monkeypatch.setattr(feishu_service.httpx, "Client", _FakeAgentFeishuClient)
+
+    # 1. Natural-language update (status + HR calibration + note + Bitable) AND Decision Packet Cloud Doc in one turn!
+    r1 = client.post(
+        "/api/feishu/agent/chat",
+        json={
+            "text": f"把{target_jd_title}岗位的{target_name}推进正式面试，HR校准打9.4分，备注核心工程能力很强，并出一份综合录用评审单云文档",
+            "operator": "ou_hr_boss_1",
+            "chat_id": "oc_dm_test_001",
+        },
+    )
+    assert r1.status_code == 200
+    d1 = r1.json()
+    assert d1["ok"] is True
+    used_names = [t["tool"] for t in d1["tools_used"]]
+    assert "update_candidate_record" in used_names
+    assert "generate_report" in used_names
+    assert "https://feishu.cn/docx/doxcnAgentDoc" in d1["reply"]
+    # Verify DB + Bitable actually updated in-place!
+    updated_c = client.get(f"/api/candidates/{target['id']}").json()["candidate"]
+    assert updated_c["pipeline_status"] == "advance_interview"
+    assert updated_c["hr_calibrated_score"] == 9.4
+    assert "核心工程能力很强" in updated_c["hr_note"]
+    assert any(r["fields"].get("HR校准分(0-10)") == "9.4 / 10" for r in bitable_store.values())
+
+    # 2. Natural-language Calendar v4 lifecycle: free/busy -> book VC interview -> list -> reschedule -> cancel
+    r_fb = client.post(
+        "/api/feishu/agent/chat",
+        json={"text": "看看我明后天什么时候有空档", "operator": "ou_hr_boss_1", "chat_id": "oc_dm_test_001"},
+    )
+    assert r_fb.status_code == 200
+    assert any(t["tool"] == "check_calendar_freebusy" for t in r_fb.json()["tools_used"])
+
+    future_day = (datetime.now(feishu_service.CN_TZ) + timedelta(days=2)).strftime("%Y-%m-%d")
+    r_book = client.post(
+        "/api/feishu/agent/chat",
+        json={
+            "text": f"帮{target_jd_title}岗位的{target_name}预约 {future_day} 15:00 的一场60分钟技术一面",
+            "operator": "ou_hr_boss_1",
+            "chat_id": "oc_dm_test_001",
+        },
+    )
+    assert r_book.status_code == 200
+    d_book = r_book.json()
+    assert any(t["tool"] == "schedule_interview" and t["ok"] for t in d_book["tools_used"])
+    assert "https://vc.feishu.cn/j/evt_cal_1" in d_book["reply"]
+    assert len(cal_events_store) == 1
+    assert any(a["user_id"] == "ou_hr_boss_1" for att in invited_attendees for a in att.get("attendees", []))
+    assert settings.feishu_calendar_id == "feishu.cn_hirepilot_cal_001"
+
+    r_list = client.get("/api/feishu/calendar/events")
+    assert r_list.status_code == 200
+    assert len(r_list.json()["events"]) == 1
+
+    r_resched = client.post(
+        "/api/feishu/agent/chat",
+        json={
+            "text": f"把{target_name}的面试改期到 {future_day} 16:30",
+            "operator": "ou_hr_boss_1",
+            "chat_id": "oc_dm_test_001",
+        },
+    )
+    assert r_resched.status_code == 200
+    assert any(t["tool"] == "update_or_cancel_calendar_event" and t["ok"] for t in r_resched.json()["tools_used"])
+
+    r_cancel = client.post(
+        "/api/feishu/agent/chat",
+        json={"text": f"取消{target_name}的面试日程", "operator": "ou_hr_boss_1", "chat_id": "oc_dm_test_001"},
+    )
+    assert r_cancel.status_code == 200
+    assert len(cal_events_store) == 0
+
+    # 3. Missing `calendar:calendar` scope reports honestly without faking success
+    perm_denied_calendar["flag"] = True
+    r_perm = client.post(
+        "/api/feishu/agent/chat",
+        json={"text": "看看我明天什么时候有空", "operator": "ou_hr_boss_1", "chat_id": "oc_dm_test_001"},
+    )
+    assert r_perm.status_code == 200
+    assert "calendar:calendar" in r_perm.json()["reply"]
+    perm_denied_calendar["flag"] = False
+
+    # 4. Native LLM Function-Calling ReAct multi-tool orchestration loop + Feishu DM `im.message.receive_v1` routing!
+    monkeypatch.setattr(settings, "demo_mode", False)
+    monkeypatch.setattr(settings, "llm_api_key", "sk-test-react-key")
+    llm_turn = {"n": 0}
+
+    class _FakeLLMClient:
+        class chat:
+            class completions:
+                @staticmethod
+                def create(**kwargs):
+                    llm_turn["n"] += 1
+                    if llm_turn["n"] == 1:
+                        tc = SimpleNamespace(
+                            id="call_1",
+                            function=SimpleNamespace(
+                                name="generate_report",
+                                arguments=json.dumps({"report_type": "recruiting_summary"}, ensure_ascii=False),
+                            ),
+                        )
+                        return SimpleNamespace(
+                            choices=[SimpleNamespace(message=SimpleNamespace(content="", tool_calls=[tc]))]
+                        )
+                    return SimpleNamespace(
+                        choices=[
+                            SimpleNamespace(
+                                message=SimpleNamespace(
+                                    content="已为你生成最新的招聘进展汇总飞书云文档报告，请直接点击链接查阅！",
+                                    tool_calls=[],
+                                )
+                            )
+                        ]
+                    )
+
+    monkeypatch.setattr(agent_mod.llm_gateway, "_build_client", lambda: _FakeLLMClient())
+
+    dm_ev = {
+        "header": {"event_id": f"evt_dm_nl_{uuid4().hex[:8]}", "event_type": "im.message.receive_v1"},
+        "event": {
+            "sender": {"sender_type": "user", "sender_id": {"open_id": "ou_hr_boss_1"}},
+            "message": {
+                "message_id": f"om_dm_{uuid4().hex[:8]}",
+                "chat_id": "oc_dm_test_001",
+                "chat_type": "p2p",
+                "message_type": "text",
+                "content": json.dumps({"text": "帮我出一份当前招聘进展汇总报告发云文档"}),
+            },
+        },
+    }
+    r_dm = client.post("/api/feishu/webhook/event", json=dm_ev)
+    assert r_dm.status_code == 200
+    dm_data = r_dm.json()
+    assert dm_data["ok"] is True
+    assert dm_data["im_reply_ok"] is True
+    assert dm_data["engine"].startswith("llm_react:")
+    assert any(t["tool"] == "generate_report" for t in dm_data["tools_used"])
+    assert "⚡ Agent 执行链：generate_report" in dm_data["reply"]
+    assert any("generate_report" in str(rep["json"]) for rep in im_replies)

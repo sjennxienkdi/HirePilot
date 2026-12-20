@@ -103,14 +103,15 @@ export function FeishuHubView({ jds = [], onRefreshGlobal, onToast }: Props) {
   } | null>(null);
   const [showDocMarkdown, setShowDocMarkdown] = useState<boolean>(false);
 
-  // ChatOps simulator state
+  // Natural-language Feishu Copilot Agent & ChatOps state
   const [chatInput, setChatInput] = useState('');
+  const [sendingChat, setSendingChat] = useState(false);
   const [chatHistory, setChatHistory] = useState<
-    { sender: 'user' | 'bot'; text: string; time: string }[]
+    { sender: 'user' | 'bot'; text: string; time: string; tools?: { tool: string; ok: boolean }[] }[]
   >([
     {
       sender: 'bot',
-      text: '🤖 你好！我是 **HirePilot 飞书招聘助手机器人**（支持真实 WebSocket 长连接双向回复）。你可以直接点击下方快捷指令，或输入 `@HirePilot /搜人 8分以上 确定性校验`、`@HirePilot /岗位列表`、`@HirePilot /题本 黄骥峥` 体验全链路闭环！',
+      text: '🤖 你好！我是 **HirePilot 飞书自然语言招聘 Agent**（私聊与本控制台共用同一套 17 工具编排引擎）。直接用大白话吩咐我分析简历、生成综合评审单/汇总报告云文档、改动多维表格、查空档预约面试或管理日程，也继续兼容 `/统计` 等快捷指令！',
       time: '刚刚',
     },
   ]);
@@ -555,16 +556,27 @@ export function FeishuHubView({ jds = [], onRefreshGlobal, onToast }: Props) {
 
   const handleChatOps = async (textOverride?: string) => {
     const cmd = (textOverride ?? chatInput).trim();
-    if (!cmd) return;
+    if (!cmd || sendingChat) return;
     setChatInput('');
+    setSendingChat(true);
     const now = new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
     setChatHistory((prev) => [...prev, { sender: 'user', text: cmd, time: now }]);
     try {
       const res = await api.simulateChatOps(cmd);
-      setChatHistory((prev) => [...prev, { sender: 'bot', text: res.reply, time: now }]);
+      setChatHistory((prev) => [
+        ...prev,
+        {
+          sender: 'bot',
+          text: res.reply,
+          time: now,
+          tools: (res.tools_used || []).map((t) => ({ tool: t.tool, ok: t.ok })),
+        },
+      ]);
       await Promise.all([loadFeishu(), onRefreshGlobal()]);
     } catch (err: any) {
       setChatHistory((prev) => [...prev, { sender: 'bot', text: `❌ 指令执行失败: ${err.message}`, time: now }]);
+    } finally {
+      setSendingChat(false);
     }
   };
 
@@ -1119,31 +1131,32 @@ export function FeishuHubView({ jds = [], onRefreshGlobal, onToast }: Props) {
           )}
         </div>
 
-        {/* Right: Feishu Group ChatOps Bot Simulator */}
+        {/* Right: Feishu Natural-Language Copilot Agent & ChatOps */}
         <div className="flex flex-col rounded-2xl border border-slate-200/80 bg-white p-5 shadow-soft xl:col-span-5">
           <div className="flex items-center justify-between gap-2 border-b border-slate-100 pb-3">
             <div className="flex min-w-0 items-center gap-2">
               <Bot className="h-4 w-4 shrink-0 text-indigo-600" />
-              <h3 className="truncate text-sm font-bold text-slate-900">飞书群 ChatOps 机器人</h3>
+              <h3 className="truncate text-sm font-bold text-slate-900">飞书自然语言招聘 Agent（17 工具）</h3>
             </div>
             <span className="shrink-0 rounded bg-indigo-50 px-2 py-0.5 font-mono text-[10px] text-indigo-700">
-              WS + /webhook/event
+              ReAct + Calendar v4
             </span>
           </div>
 
           <div className="mt-3 flex flex-wrap gap-1.5">
             {[
+              '总结当前招聘进展并推荐 Top 3',
+              '给赵博生成一份综合录用评审单云文档',
+              '把赵博推进正式面试，HR校准打9.2分并同步表格',
+              '查下我明后天哪段时间有空约一面',
+              '查看最近已预约的面试日程',
               '@HirePilot /统计',
-              '@HirePilot /高分候选人',
-              '@HirePilot /岗位列表',
-              '@HirePilot /搜人 8分以上 确定性校验',
-              '@HirePilot /题本 黄骥峥',
-              '@HirePilot /帮助',
             ].map((preset) => (
               <button
                 key={preset}
+                disabled={sendingChat}
                 onClick={() => handleChatOps(preset)}
-                className="rounded-full bg-slate-100 px-2.5 py-1 text-[11px] font-medium text-slate-700 transition hover:bg-indigo-50 hover:text-indigo-700"
+                className="rounded-full bg-slate-100 px-2.5 py-1 text-[11px] font-medium text-slate-700 transition hover:bg-indigo-50 hover:text-indigo-700 disabled:opacity-50"
               >
                 {preset}
               </button>
@@ -1163,11 +1176,31 @@ export function FeishuHubView({ jds = [], onRefreshGlobal, onToast }: Props) {
                       : 'border border-slate-200/80 bg-white text-slate-700'
                   }`}
                 >
+                  {m.tools && m.tools.length > 0 && (
+                    <div className="mb-1.5 flex flex-wrap gap-1 border-b border-slate-100 pb-1.5">
+                      {m.tools.map((t, idx) => (
+                        <span
+                          key={`${t.tool}-${idx}`}
+                          className={`inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
+                            t.ok ? 'bg-emerald-50 text-emerald-700' : 'bg-amber-50 text-amber-700'
+                          }`}
+                        >
+                          ⚡ {t.tool}
+                        </span>
+                      ))}
+                    </div>
+                  )}
                   {m.text.replace(/\*\*/g, '')}
                 </div>
                 <span className="mt-0.5 text-[10px] text-slate-400">{m.time}</span>
               </div>
             ))}
+            {sendingChat && (
+              <div className="flex items-center gap-1.5 text-[11px] text-indigo-600">
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                Agent 正在自主规划并调用飞书工具...
+              </div>
+            )}
           </div>
 
           <form
@@ -1180,14 +1213,15 @@ export function FeishuHubView({ jds = [], onRefreshGlobal, onToast }: Props) {
             <input
               value={chatInput}
               onChange={(e) => setChatInput(e.target.value)}
-              placeholder="输入指令，如 @HirePilot /切换岗位 核聚变 或 /搜人 LangGraph"
+              placeholder="直接说大白话，如：帮赵博约明天下午3点一面并出综合评审云文档"
               className="flex-1 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs outline-none focus:border-brand-400 focus:bg-white"
             />
             <button
               type="submit"
-              className="inline-flex items-center gap-1 rounded-xl bg-slate-900 px-3.5 py-2 text-xs font-semibold text-white hover:bg-slate-800"
+              disabled={sendingChat}
+              className="inline-flex items-center gap-1 rounded-xl bg-slate-900 px-3.5 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
             >
-              <Terminal className="h-3.5 w-3.5" />
+              {sendingChat ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Terminal className="h-3.5 w-3.5" />}
               发送
             </button>
           </form>

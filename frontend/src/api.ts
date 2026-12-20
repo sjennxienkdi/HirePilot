@@ -633,11 +633,30 @@ export const api = {
       body: JSON.stringify({ action, candidate_id, session_id, decision_stage, operator }),
     }),
 
-  simulateChatOps: (text: string, operator = 'HRBP 负责人') =>
-    request<{ ok: boolean; command: string; reply: string }>('/api/feishu/chatops/simulate', {
+  simulateChatOps: (text: string, operator = 'HRBP 负责人', reset_memory = false) =>
+    request<{
+      ok: boolean;
+      command: string;
+      reply: string;
+      engine?: string;
+      tools_used?: { tool: string; args: Record<string, any>; ok: boolean }[];
+    }>('/api/feishu/chatops/simulate', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text, operator }),
+      body: JSON.stringify({ text, operator, reset_memory }),
+    }),
+
+  chatFeishuAgent: (text: string, operator = 'HRBP 负责人', reset_memory = false) =>
+    request<{
+      ok: boolean;
+      command: string;
+      reply: string;
+      engine?: string;
+      tools_used?: { tool: string; args: Record<string, any>; ok: boolean }[];
+    }>('/api/feishu/agent/chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text, operator, reset_memory }),
     }),
 
   // Official lark-cli (@larksuite/cli) Suite Endpoints

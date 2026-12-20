@@ -319,9 +319,17 @@ class FeishuPushRequest(BaseModel):
 
 
 class FeishuChatOpsRequest(BaseModel):
-    text: str = Field(..., min_length=1, max_length=500)
+    text: str = Field(..., min_length=1, max_length=12000)
     operator: str = "招聘负责人(演示)"
     chat_id: str = ""
+    reset_memory: bool = False
+
+
+class FeishuAgentChatRequest(BaseModel):
+    text: str = Field(..., min_length=1, max_length=12000)
+    operator: str = "招聘负责人(演示)"
+    chat_id: str = ""
+    reset_memory: bool = False
 
 
 class FeishuSandboxActionRequest(BaseModel):

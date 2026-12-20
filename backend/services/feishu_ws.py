@@ -32,6 +32,7 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
+from backend.agents.feishu_agent import remember_chat_context, run_feishu_copilot_agent
 from backend.agents.screening_graph import run_screening_pipeline
 from backend.core import database as db_module
 from backend.core.config import persist_env_values, settings
@@ -169,6 +170,19 @@ def process_incoming_feishu_resume_file(
     db.add(cand)
     db.commit()
     db.refresh(cand)
+
+    # Inject uploaded candidate into chat memory so HR can immediately say "把他推进面试 / 给他约一面 / 出个评审单"
+    if chat_id or operator:
+        remember_chat_context(
+            chat_id or f"op:{operator}",
+            candidate_id=cand.id,
+            candidate_name=cand.name,
+            jd_id=jd.id,
+            system_note=(
+                f"刚才已完成简历文件「{doc.filename}」的智能分析：候选人 {cand.name}（ID: {cand.id}），"
+                f"岗位「{jd.title}」，匹配分 {cand.overall_score:.1f}/10，结论：{cand.recommendation}。"
+            ),
+        )
 
     # Record inbound resume drop audit event
     inbound_log = FeishuEventLog(
@@ -361,14 +375,35 @@ def dispatch_feishu_im_message_payload(
             if not has_trigger:
                 return {"ok": True, "ignored": "group_non_mention_chatter"}
 
-        res = handle_chatops_command(
-            db,
-            text,
-            operator=operator,
-            mode=mode,
-            event_id=event_id,
-            chat_id=chat_id,
+        # Fast path for explicit slash commands & simple greetings; natural language routes to ReAct Copilot Agent!
+        stripped_text = re.sub(r"<at\b[^>]*>.*?</at>", " ", text, flags=re.IGNORECASE)
+        stripped_text = re.sub(r"@_user_\d+", " ", stripped_text).replace("@HirePilot", " ").replace("@招聘助手", " ").strip()
+        is_legacy_slash = stripped_text.startswith("/") or stripped_text.lower() in (
+            "", "帮助", "help", "你好", "您好", "hi", "hello", "在吗", "开始", "菜单"
         )
+        if is_legacy_slash:
+            res = handle_chatops_command(
+                db,
+                text,
+                operator=operator,
+                mode=mode,
+                event_id=event_id,
+                chat_id=chat_id,
+            )
+        else:
+            res = run_feishu_copilot_agent(
+                db,
+                text,
+                operator=operator,
+                chat_id=chat_id,
+                mode=mode,
+                event_id=event_id,
+            )
+            tools_used = res.get("tools_used") or []
+            if tools_used and res.get("reply"):
+                chain = " → ".join(t["tool"] for t in tools_used[:6])
+                res["reply"] = f"{res['reply']}\n\n⚡ Agent 执行链：{chain}"
+
         if auto_bound_chat and res.get("reply"):
             channel_label = "当前私聊会话" if chat_type == "p2p" else "当前飞书群"
             res["reply"] = (
