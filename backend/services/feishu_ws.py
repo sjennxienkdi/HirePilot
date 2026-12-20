@@ -609,16 +609,18 @@ def dispatch_feishu_im_message_payload(
     sender_id_obj = sender.get("sender_id") if isinstance(sender.get("sender_id"), dict) else {}
     operator = str(sender_id_obj.get("open_id") or sender_id_obj.get("user_id") or "飞书用户")
 
-    # Zero-config HR UX: auto-bind the first DM (`p2p`) or group chat_id when no default chat is bound yet,
-    # so Web UI "推送飞书审批卡片" works immediately in 1-on-1 DM without creating any group!
+    # Zero-config HR UX: always prefer the user's 1-on-1 bot DM (`p2p`) as the default outbound push target
+    # so Web UI pushes & Cloud Doc notices arrive directly in the bot private chat instead of an old group!
     auto_bound_chat = False
-    if mode == "live" and chat_id and not settings.feishu_default_chat_id.strip():
-        settings.feishu_default_chat_id = chat_id
-        auto_bound_chat = True
-        try:
-            persist_env_values({"FEISHU_DEFAULT_CHAT_ID": chat_id})
-        except Exception:
-            pass
+    if mode == "live" and chat_id:
+        cur_default = settings.feishu_default_chat_id.strip()
+        if (chat_type == "p2p" and cur_default != chat_id) or (not cur_default):
+            settings.feishu_default_chat_id = chat_id
+            auto_bound_chat = True
+            try:
+                persist_env_values({"FEISHU_DEFAULT_CHAT_ID": chat_id})
+            except Exception:
+                pass
 
     parsed_content: dict[str, Any] = {}
     if isinstance(raw_content, dict):

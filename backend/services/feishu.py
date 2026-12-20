@@ -3560,7 +3560,8 @@ def handle_card_callback(
     effective_mode = mode or ("live" if body.get("header") else "simulated")
     context_obj = event.get("context") if isinstance(event.get("context"), dict) else {}
     open_message_id = str(context_obj.get("open_message_id") or body.get("open_message_id") or "")
-    open_chat_id = str(context_obj.get("open_chat_id") or body.get("open_chat_id") or settings.feishu_default_chat_id or "")
+    raw_event_chat_id = str(context_obj.get("open_chat_id") or body.get("open_chat_id") or "").strip()
+    open_chat_id = raw_event_chat_id or settings.feishu_default_chat_id or ""
 
     # Special card action 1: User clicked a JD option button on the Multi-JD Disambiguation Card!
     if action == "select_pending_jd":
@@ -3595,7 +3596,7 @@ def handle_card_callback(
                         pending_id=pending_id,
                         jd_id=target_jd_id,
                         operator=operator,
-                        chat_id=open_chat_id or pend.chat_id,
+                        chat_id=raw_event_chat_id or pend.chat_id or settings.feishu_default_chat_id,
                         reply_message_id=pend.reply_message_id or open_message_id,
                         mode="live",
                     )
@@ -3616,7 +3617,7 @@ def handle_card_callback(
             pending_id=pending_id,
             jd_id=target_jd_id,
             operator=operator,
-            chat_id=open_chat_id or pend.chat_id,
+            chat_id=raw_event_chat_id or pend.chat_id or settings.feishu_default_chat_id,
             reply_message_id=pend.reply_message_id or open_message_id,
             mode=effective_mode,
         )
