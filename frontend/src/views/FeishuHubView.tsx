@@ -1475,10 +1475,10 @@ export function FeishuHubView({ jds = [], onRefreshGlobal, onToast }: Props) {
               <tr className="border-y border-slate-200 bg-slate-50/80 text-slate-500">
                 <th className="whitespace-nowrap px-2.5 py-2.5 font-semibold">候选人</th>
                 <th className="whitespace-nowrap px-2.5 py-2.5 font-semibold">应聘岗位</th>
+                <th className="whitespace-nowrap px-2.5 py-2.5 font-semibold">当前推进状态</th>
                 <th className="whitespace-nowrap px-2.5 py-2.5 font-semibold">匹配分</th>
                 <th className="whitespace-nowrap px-2.5 py-2.5 font-semibold">证据核验</th>
                 <th className="whitespace-nowrap px-2.5 py-2.5 font-semibold">AI 初筛建议</th>
-                <th className="whitespace-nowrap px-2.5 py-2.5 font-semibold">流程状态</th>
                 <th className="whitespace-nowrap px-2.5 py-2.5 font-semibold">飞书云文档题本</th>
                 <th className="whitespace-nowrap px-2.5 py-2.5 font-semibold">Bitable 记录 ID</th>
               </tr>
@@ -1541,11 +1541,6 @@ export function FeishuHubView({ jds = [], onRefreshGlobal, onToast }: Props) {
                           <td className="max-w-[190px] truncate px-2.5 py-3 text-slate-600" title={row.job_title}>
                             {row.job_title}
                           </td>
-                          <td className="whitespace-nowrap px-2.5 py-3 font-bold tabular-nums text-brand-600">
-                            {Number(row.overall_score).toFixed(1)} / 10
-                          </td>
-                          <td className="whitespace-nowrap px-2.5 py-3 text-emerald-700">{row.grounding_rate}%</td>
-                          <td className="whitespace-nowrap px-2.5 py-3 text-slate-700">{row.recommendation}</td>
                           <td className="whitespace-nowrap px-2.5 py-3">
                             <div className="flex items-center gap-1.5">
                               <PipelineStatusPill status={row.pipeline_status} label={row.pipeline_status_label} />
@@ -1604,6 +1599,11 @@ export function FeishuHubView({ jds = [], onRefreshGlobal, onToast }: Props) {
                               </button>
                             </div>
                           </td>
+                          <td className="whitespace-nowrap px-2.5 py-3 font-bold tabular-nums text-brand-600">
+                            {Number(row.overall_score).toFixed(1)} / 10
+                          </td>
+                          <td className="whitespace-nowrap px-2.5 py-3 text-emerald-700">{row.grounding_rate}%</td>
+                          <td className="whitespace-nowrap px-2.5 py-3 text-slate-700">{row.recommendation}</td>
                           <td className="whitespace-nowrap px-2.5 py-3">
                             {row.feishu_doc_url ? (
                               <a
