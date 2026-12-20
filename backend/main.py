@@ -1606,7 +1606,7 @@ async def quick_upload_and_start_interview(
     jd_text: str = Form(""),
     jd_file: UploadFile | None = File(None),
     resume_file: UploadFile = File(...),
-    persona_id: str = Form("strict_cto"),
+    persona_id: str = Form("warm_hr"),
     max_turns: int = Form(6),
     db: Session = Depends(get_db),
 ):

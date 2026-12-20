@@ -51,7 +51,7 @@ export function InterviewView({
   const [selectedCandidateId, setSelectedCandidateId] = useState(
     preselectedCandidate?.id || candidates[0]?.id || '',
   );
-  const [selectedPersonaId, setSelectedPersonaId] = useState<string>('strict_cto');
+  const [selectedPersonaId, setSelectedPersonaId] = useState<string>('warm_hr');
   const [maxTurns, setMaxTurns] = useState(6);
 
   // Standalone Scenario 2 upload fields

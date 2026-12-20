@@ -309,7 +309,7 @@ class CandidateBatchStatusUpdate(BaseModel):
 class InterviewStartRequest(BaseModel):
     jd_id: str
     candidate_id: str
-    persona_id: Literal["strict_cto", "warm_hr", "sharp_architect", "product_vp", "fusion_lead"] = "strict_cto"
+    persona_id: Literal["warm_hr", "strict_cto", "sharp_architect", "product_vp", "fusion_lead"] = "warm_hr"
     max_turns: int = Field(default=6, ge=3, le=12)
 
 
@@ -326,7 +326,7 @@ class InterviewMessageRequest(BaseModel):
 
 class TTSRequest(BaseModel):
     text: str = Field(..., min_length=1, max_length=1500)
-    persona_id: str = "strict_cto"
+    persona_id: str = "warm_hr"
 
 
 class FeishuPushRequest(BaseModel):

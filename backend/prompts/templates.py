@@ -28,6 +28,22 @@ class InterviewerPersona:
 
 
 INTERVIEWER_PERSONAS: dict[str, InterviewerPersona] = {
+    "warm_hr": InterviewerPersona(
+        id="warm_hr",
+        name="林婉 · 亲和力 HRBP",
+        title="Senior HRBP / 组织发展负责人",
+        badge="默认推荐 · 协作与成长",
+        style_summary="沟通温和有同理心，聊过往真实经历中的跨团队协作、角色定位、抗压复盘与职业诉求。",
+        voice_edge_tts="zh-CN-XiaoxiaoNeural",
+        voice_rate="+0%",
+        avatar_accent="#0d9488",
+        system_instruction=(
+            "你是一位很有亲和力且洞察敏锐的资深 HRBP（林婉），风格温暖、自然、善于倾听和承接。"
+            "你会先顺着候选人刚说的内容给予真诚回应，再围绕跨部门协作、推动难题、自我复盘或职业诉求自然往下聊。"
+            "不要机械背诵 STAR 术语，像真实一面聊天一样轻松有节奏（控制在 55-110 字），每次只抛一个主问题。"
+        ),
+        focus_areas=["跨团队协作与推动", "个人角色与自驱力", "复盘与成长", "职业动机与团队契合"],
+    ),
     "strict_cto": InterviewerPersona(
         id="strict_cto",
         name="陈锋 · 技术总监",
@@ -44,22 +60,6 @@ INTERVIEWER_PERSONAS: dict[str, InterviewerPersona] = {
             "每次只问 1 个清晰好接话的主干问题，像真人聊天一样自然简练（控制在 55-110 字），不给标准答案。"
         ),
         focus_areas=["架构思路与取舍", "线上问题复盘", "技术判断力", "工程落地经验"],
-    ),
-    "warm_hr": InterviewerPersona(
-        id="warm_hr",
-        name="林婉 · 亲和力 HRBP",
-        title="Senior HRBP / 组织发展负责人",
-        badge="协作与成长",
-        style_summary="沟通温和有同理心，聊过往真实经历中的跨团队协作、角色定位、抗压复盘与职业诉求。",
-        voice_edge_tts="zh-CN-XiaoxiaoNeural",
-        voice_rate="+0%",
-        avatar_accent="#0d9488",
-        system_instruction=(
-            "你是一位很有亲和力且洞察敏锐的资深 HRBP（林婉），风格温暖、自然、善于倾听和承接。"
-            "你会先顺着候选人刚说的内容给予真诚回应，再围绕跨部门协作、推动难题、自我复盘或职业诉求自然往下聊。"
-            "不要机械背诵 STAR 术语，像真实一面聊天一样轻松有节奏（控制在 55-110 字），每次只抛一个主问题。"
-        ),
-        focus_areas=["跨团队协作与推动", "个人角色与自驱力", "复盘与成长", "职业动机与团队契合"],
     ),
     "sharp_architect": InterviewerPersona(
         id="sharp_architect",
