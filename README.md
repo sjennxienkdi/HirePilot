@@ -63,30 +63,30 @@
 
 ```mermaid
 graph TB
-    subgraph sg1 ["多端交互入口"]
-        U1["Web HR 工作台 · React + Tailwind + Recharts"]
-        U2["候选人免登录独立 AI 初面门户 · 16kHz 语音录音与 TTS"]
-        U3["飞书私聊与群聊 · 文件图片输入与 Card 2.0 表单回调"]
+    subgraph 多端交互入口
+        U1[Web HR 工作台 · React 与 Recharts]
+        U2[候选人免登录 AI 初面门户 · 语音与 TTS]
+        U3[飞书私聊与群聊 · 文件图片与卡片回调]
     end
 
-    subgraph sg2 ["FastAPI 网关与实时服务层"]
-        G1["文档解析引擎 · PyMuPDF 视觉重排、docx、Vision OCR"]
-        G2["语音服务 · 16kHz PCM 服务端 ASR 与 Edge Neural TTS"]
-        G3["飞书 WS 长连接与 Open API · IM、22列多维表格、云文档、VC"]
-        G4["安全边界 · 回环绑定、API Token、Docker 内网桥接门禁"]
+    subgraph FastAPI网关与服务层
+        G1[文档解析 · PyMuPDF 视觉重排与 OCR]
+        G2[语音服务 · 16kHz 服务端 ASR 与 TTS]
+        G3[飞书 WS 长连接 · 多维表格与云文档与 VC]
+        G4[安全边界 · 回环绑定与 Token 与桥接门禁]
     end
 
-    subgraph sg3 ["LangGraph 编排与 Harness 治理层"]
-        H["Harness 治理底座 · Pydantic V2 契约、自愈重试、原文核验、防通胀护栏"]
-        A1["场景一 StateGraph · 解析、5维证据打分、五段式出题与 Critic 自反思"]
-        A2["场景二 StateGraph · 动态五段式追问、4重异常核实、初面报告与10道复试题"]
-        A3["飞书 ReAct Agent · 36个业务工具、无损附件句柄、多轮记忆"]
+    subgraph LangGraph编排与Harness治理层
+        H[Harness 底座 · 强契约与自愈重试与防通胀]
+        A1[场景一图 · 证据打分与五段式出题自反思]
+        A2[场景二图 · 动态追问与异常核实与复试题]
+        A3[飞书 ReAct Agent · 36工具与多轮记忆]
     end
 
-    subgraph sg4 ["单一事实源与模型底座"]
-        LLM["OpenAI 兼容多模型网关 · DeepSeek、OpenAI、Qwen、Ollama、Demo"]
-        DB["SQLite 单一事实源 · JD、硬筛、全量档案、题本、逐字稿、飞轮记忆"]
-        QBank["企业高频面试真题库 RAG · interview_question_bank.json"]
+    subgraph 单一事实源与模型底座
+        LLM[多模型网关 · DeepSeek 与 Qwen 与 Demo]
+        DB[SQLite 主库 · JD 与档案与逐字稿与飞轮]
+        QBank[企业高频面试真题库 RAG]
     end
 
     U1 --> G1
@@ -94,7 +94,6 @@ graph TB
     U2 --> G2
     U2 --> A2
     U3 --> G3
-    G3 --> U3
     G1 --> A1
     G4 --> A1
     G4 --> A2
@@ -119,28 +118,28 @@ sequenceDiagram
     participant HR as HR与技术面试官
     participant Cand as 候选人
     participant FS as 飞书协同生态
-    participant API as HirePilot服务网关
+    participant API as HirePilot网关
     participant LG as LangGraph与Harness
 
-    HR->>FS: 发送岗位 JD 文本或截图并设定硬性初筛门槛
+    HR->>FS: 发送岗位 JD 并设硬性门槛
     FS->>API: WebSocket 实时事件推送
-    API->>LG: ReAct Agent 解析建岗并持久化硬筛条件
+    API->>LG: ReAct Agent 解析建岗落库
     API-->>FS: 返回 Card 2.0 门槛表单卡片
 
     HR->>FS: 拖入候选人简历 PDF 或 Word
-    API->>LG: 后台并发预解析单飞缓存并预匹配在招岗位
-    API-->>FS: 推送 Card 2.0 下拉选岗卡片
+    API->>LG: 并发预解析缓存并预匹配岗位
+    API-->>FS: 推送下拉选岗卡片
     HR->>FS: 确认目标岗位
-    API->>LG: 场景一 StateGraph 证据链核验与防通胀打分
-    API-->>FS: 24.5秒极速推送初筛卡片与简历原件直链，后台补全12题并原地刷新
-    API-->>FS: 原地更新 22 列飞书多维表格与岗位分组视图
+    API->>LG: 场景一证据链核验与防通胀打分
+    API-->>FS: 24.5秒极速出初筛卡并后台补全12题
+    API-->>FS: 原地更新 22 列多维表格状态
 
-    HR->>FS: 补充特别想问的关注点并点击发起 AI 初面
-    API-->>Cand: 生成免登录独立 AI 初面链接与邀请话术
-    Cand->>API: 语音 16kHz WAV 服务端转写或文字多轮作答
-    API->>LG: 动态五段式追问 + 真题库 RAG + 明显矛盾或常识错误礼貌核实
-    LG-->>API: 生成 5 维初面报告、完整逐字稿与 10 道真人复试建议题
-    API-->>FS: 推送初面报告卡片、写入云文档与多维表格并一键预约飞书视频会议
+    HR->>FS: 补充关注点并发起 AI 初面
+    API-->>Cand: 生成免登录 AI 初面链接
+    Cand->>API: 16kHz 语音转写或文字多轮作答
+    API->>LG: 五段式动态追问、RAG 与异常礼貌核实
+    LG-->>API: 产出5维报告、逐字稿与10道复试题
+    API-->>FS: 推报告卡片、写云文档并预约飞书视频会议
 ```
 
 ---
