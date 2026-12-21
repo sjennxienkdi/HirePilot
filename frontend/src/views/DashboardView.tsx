@@ -661,12 +661,12 @@ export function DashboardView({
                 {
                   tab: 'interview' as NavTab,
                   title: '场景二：AI 模拟面试官 Agent',
-                  desc: '4大拟真人设 · 动态追问记忆 · 语音TTS · 实时评估报告',
+                  desc: '5大拟真人设 · 题本驱动与漏洞核实 · 语音ASR/TTS · 逐字文字稿',
                 },
                 {
                   tab: 'feishu' as NavTab,
-                  title: '加分项：飞书审批卡片 & 多维表格',
-                  desc: '交互式卡片审批回调 · 多维表格同步 · 群聊 ChatOps',
+                  title: '加分项：飞书自然语言 Agent & 多维表格',
+                  desc: 'WS长连接私聊Agent · Card 2.0表单 · 22列多维表格 · VC约面',
                 },
               ].map((item) => (
                 <button

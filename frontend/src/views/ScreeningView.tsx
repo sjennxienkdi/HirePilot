@@ -3030,7 +3030,7 @@ export function ScreeningView({
                       )}
 
                       {/* 1. Core Personal & Job-Intent Grid */}
-                      <div className="grid grid-cols-2 gap-3 rounded-xl border border-slate-200/70 bg-slate-50/70 p-4 sm:grid-cols-3 lg:grid-cols-6">
+                      <div className="grid grid-cols-2 gap-3 rounded-xl border border-slate-200/70 bg-slate-50/70 p-4 sm:grid-cols-3">
                         <div>
                           <p className="text-[11px] text-slate-400">当前职位 / 意向</p>
                           <p className="mt-0.5 font-semibold text-slate-900">

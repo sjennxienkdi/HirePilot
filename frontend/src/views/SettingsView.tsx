@@ -310,13 +310,13 @@ export function SettingsView({ onRefreshGlobal, onToast }: Props) {
           </div>
 
           <div>
-            <div className="mb-1 flex items-center justify-between">
+            <div className="mb-1 flex items-center justify-between gap-2">
               <label className="text-xs font-medium text-slate-600">目标招聘群 Chat ID（应用机器人推可点击卡片）</label>
               <button
                 type="button"
                 onClick={handleTestFeishu}
                 disabled={testingFeishu}
-                className="inline-flex items-center gap-1 text-[11px] font-semibold text-indigo-600 hover:underline disabled:opacity-50"
+                className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap text-[11px] font-semibold text-indigo-600 hover:underline disabled:opacity-50"
               >
                 {testingFeishu ? <Loader2 className="h-3 w-3 animate-spin" /> : <Zap className="h-3 w-3" />}
                 测试连接并拉群
