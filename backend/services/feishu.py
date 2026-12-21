@@ -553,7 +553,14 @@ def build_interview_transcript_markdown(
             wb_src = str(ask_msg.get("workbook_question_source") or "")
             wb_author = str(ask_msg.get("workbook_question_added_by") or "")
             wb_badge = ""
-            if wb_id is not None:
+            if ask_msg.get("strategy_used") == "clarify_anomaly":
+                atype_cn = {
+                    "resume_conflict": "简历冲突核实",
+                    "self_contradiction": "前后矛盾核实",
+                    "factual_error": "明显事实错误核实",
+                }.get(str(ask_msg.get("anomaly_type") or ""), "异常核实")
+                wb_badge = f" ｜ 🔎 {atype_cn}"
+            elif wb_id is not None:
                 wb_badge = (
                     f" ｜ ★ {wb_author or '技术面试官'}必问 Q{wb_id}"
                     if wb_src == "custom"
@@ -562,6 +569,9 @@ def build_interview_transcript_markdown(
 
             lines.append(f"### 第 {k} 轮 · {stage_lbl}{wb_badge}")
             lines.append("")
+            if ask_msg.get("strategy_used") == "clarify_anomaly" and ask_msg.get("anomaly_evidence"):
+                lines.append(f"> **🔎 触发核实依据**：{str(ask_msg['anomaly_evidence']).strip()}")
+                lines.append("")
             if ask_msg.get("content"):
                 lines.append(f"**🎙️ 面试官（{session.persona_name}）**：{str(ask_msg['content']).strip()}")
                 lines.append("")

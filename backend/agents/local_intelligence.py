@@ -1207,6 +1207,7 @@ STRATEGY_LABELS = {
     "opening": "👋 第1题 · 自我介绍",
     "follow_up_probe": "🔍 项目追问 · 业务与技术细节",
     "pressure_verify": "📌 初面交流 · 深入沟通",
+    "clarify_anomaly": "🔎 细节核实 · 矛盾/事实澄清",
     "next_topic": "📌 初面推进 · 下一阶段",
     "tech_basics": "💡 JD必备技能 · 专业技能问答",
     "wrap_up": "✅ 初面收尾 · 即将生成初筛报告",
@@ -1285,12 +1286,105 @@ def demo_opening_turn(
     )
 
 
+_SPOKEN_SCHOOL_RE = re.compile(
+    r"(?:毕业于|本科在|硕士在|就读于|读的是)\s*([\u4e00-\u9fa5]{2,14}(?:大学|学院|理工|科技|师范|交通|财经))"
+)
+
+
+def _detect_clear_answer_anomaly(
+    msg: str,
+    transcript: list[dict[str, Any]] | None,
+    resume: ParsedResume,
+) -> tuple[bool, str, str, str, str]:
+    """High-precision deterministic detector for OBVIOUS contradictions or factual errors.
+
+    Returns `(detected, anomaly_type, severity, evidence, clarification_hint)`.
+    Never fires on minor slips, brief answers, or honest 'I am not familiar' admissions.
+    """
+    clean = (msg or "").strip()
+    low = clean.lower()
+    if len(clean) < 10:
+        return False, "none", "none", "", ""
+
+    # 1. Resume vs Verbal Conflict (`resume_conflict`)
+    m_school = _SPOKEN_SCHOOL_RE.search(clean)
+    if m_school and resume.education:
+        spoken_school = m_school.group(1).strip()
+        resume_schools = [str(e.school or "").strip() for e in resume.education if str(e.school or "").strip()]
+        if resume_schools and not any(
+            spoken_school in rs or rs in spoken_school or len(set(spoken_school) & set(rs)) >= min(4, len(spoken_school))
+            for rs in resume_schools
+        ):
+            ev = f"简历教育背景记录为「{resume_schools[0]}」，但候选人刚才口述毕业于「{spoken_school}」"
+            hint = f"礼貌核实一下毕业院校信息（简历写的是「{resume_schools[0]}」，刚才提到的是「{spoken_school}」），确认是口误、不同学历阶段还是简历笔误。"
+            return True, "resume_conflict", "clear", ev, hint
+
+    if any(
+        pat in clean
+        for pat in ("那个项目不是我做的", "这个项目不是我做的", "其实我没参与过这个项目", "简历上那个项目我没做过")
+    ):
+        proj_ref = resume.projects[0].name if resume.projects else "简历核心项目"
+        ev = f"简历中列出了「{proj_ref}」作为核心项目，但候选人刚才口述称未实际参与或非本人负责"
+        hint = "温和核实一下该项目在简历中的定位以及候选人实际参与的具体环节。"
+        return True, "resume_conflict", "clear", ev, hint
+
+    # 2. Self-Contradiction Across Prior Candidate Turns (`self_contradiction`)
+    prior_cand_msgs = [
+        str(m.get("content") or "").strip()
+        for m in (transcript or [])
+        if m.get("role") == "candidate" and str(m.get("content") or "").strip() != clean
+    ]
+    prior_low = "\n".join(prior_cand_msgs).lower()
+    if prior_low:
+        said_no_k8s = any(k in prior_low for k in ("没用过k8s", "没用过 k8s", "没用过kubernetes", "只是单机部署", "没有集群部署"))
+        claims_k8s = any(k in low for k in ("主导了k8s集群", "生产环境用了k8s集群", "负责kubernetes集群", "十万并发分布式集群"))
+        if said_no_k8s and claims_k8s:
+            ev = "前面轮次提到未做过 K8s/集群部署（仅单机），但本轮称生产环境主导了 K8s 分布式集群"
+            hint = "礼貌核实这两处提到的部署架构分别对应哪一个项目或阶段，确认是不同项目还是表述偏差。"
+            return True, "self_contradiction", "clear", ev, hint
+
+        said_no_ft = any(k in prior_low for k in ("没有微调过", "没做过模型训练", "没微调过模型", "只调了api", "只调用了api"))
+        claims_ft = any(k in low for k in ("从头微调训练了", "全量微调了大模型", "自己训练了基座模型", "我主导了模型预训练"))
+        if said_no_ft and claims_ft:
+            ev = "前面轮次表示未做过模型训练/微调（仅调用 API），但本轮称主导了大模型微调或预训练"
+            hint = "温和确认一下在项目中哪些环节是调用现成模型 API，哪些环节实际参与了训练或微调。"
+            return True, "self_contradiction", "clear", ev, hint
+
+    # 3. Unmistakable Core Technical / Factual Errors (`factual_error`)
+    # Guard against negations ("RAG不是重新训练")!
+    factual_rules = [
+        (
+            re.compile(r"rag.{0,10}(?:就是|其实就是|原理是|本质是|通过).{0,10}(?:重新训练|修改|更新).{0,8}(?:模型权重|模型参数|基座参数)"),
+            "候选人将 RAG（检索增强生成）表述为通过重新训练/修改大模型权重参数来实现",
+            "温和请候选人再确认一下 RAG 在检索上下文注入和模型微调改权重之间的区别。",
+        ),
+        (
+            re.compile(r"lora.{0,10}(?:就是|原理是|本质是|会).{0,8}(?:更新|修改|微调).{0,6}(?:全部|所有|100%).{0,6}(?:参数|权重)"),
+            "候选人将 LoRA（低秩适配微调）误述为会更新模型的全部权重参数",
+            "礼貌请候选人再展开说说 LoRA 冻结基座权重、只训练低秩旁路矩阵的核心思路。",
+        ),
+        (
+            re.compile(r"(?:python.{0,6}gil|全局解释器锁).{0,10}(?:让|可以|能够|支持).{0,8}多线程.{0,8}(?:并行利用多核|充分利用多核)"),
+            "候选人将 Python GIL 误述为可以让多线程在 CPU 密集场景下并行利用多核",
+            "温和请候选人再确认一下 Python GIL 对多线程 CPU 并行的限制以及常用替代方案。",
+        ),
+    ]
+    for pattern, ev, hint in factual_rules:
+        if pattern.search(low) and not re.search(r"(不是|并非|不会|无需|不需要)", low[: max(1, low.find("训练") + 4)]):
+            return True, "factual_error", "clear", ev, hint
+
+    return False, "none", "none", "", ""
+
+
 def demo_analyze_answer(
     candidate_message: str,
     turn_index: int,
     max_turns: int,
     consecutive_probes: int,
     resume: ParsedResume,
+    transcript: list[dict[str, Any]] | None = None,
+    effective_turn: int | None = None,
+    effective_max_turns: int | None = None,
 ) -> AnswerAnalysis:
     msg = candidate_message.strip()
     length = len(msg)
@@ -1315,15 +1409,27 @@ def demo_analyze_answer(
         clarity = min(10, 7 + (1 if length >= 45 else 0) + (1 if has_substance else 0) + (1 if length >= 95 else 0))
         depth = min(10, 7 + (1 if has_tech else 0) + (1 if (has_quant or length >= 75) else 0) + (1 if len(_extract_skills(msg)) >= 2 else 0))
 
+    anomaly_detected, anomaly_type, anomaly_severity, anomaly_evidence, clarification_hint = (
+        _detect_clear_answer_anomaly(msg, transcript, resume)
+    )
+
     gaps: list[str] = []
-    if length < 35:
+    if anomaly_detected and anomaly_severity == "clear":
+        gaps.append(anomaly_evidence)
+        depth = min(depth, 5)
+    elif length < 35:
         gaps.append("回答相对简短，可以稍微多展开一点思路")
     elif not has_tech and not has_substance:
         gaps.append("可以再补充一点具体的做法或想法")
 
-    plan = plan_next_question_stage(turn_index, max_turns)
+    eff_t = effective_turn if effective_turn is not None else turn_index
+    eff_max = effective_max_turns if effective_max_turns is not None else max_turns
+    plan = plan_next_question_stage(eff_t, eff_max)
     stage = plan["stage"]
-    if stage == "wrap_up":
+    if anomaly_detected and anomaly_severity == "clear" and turn_index < max_turns:
+        action = "clarify_anomaly"
+        reason = f"检测到明显异常（{anomaly_evidence}），先温和礼貌地当场核实一次再继续原定题本。"
+    elif stage == "wrap_up":
         action = "wrap_up"
         reason = f"已完成全部 {turn_index} 轮五段式初面交流，信息量已足够生成初筛评估报告，礼貌收尾。"
     elif stage == "project_intro":
@@ -1334,7 +1440,7 @@ def demo_analyze_answer(
             action = "next_topic"
             reason = "自我介绍清晰自然，切入第 2 题了解候选人最近的一个核心项目。"
     elif stage == "project_probe":
-        if max_turns <= 5 and consecutive_probes >= 1 and length >= 35:
+        if eff_max <= 5 and consecutive_probes >= 1 and length >= 35:
             action = "next_topic"
             reason = f"回应扎实详尽，顺势推进项目追问（{plan['facet_name']}）。"
         else:
@@ -1357,6 +1463,11 @@ def demo_analyze_answer(
         key_takeaway=f"第 {turn_index} 轮回应「{snippet}...」，切题度 {relevance}/10，清晰度 {clarity}/10，扎实度 {depth}/10。",
         recommended_action=action,
         strategy_reason=reason,
+        anomaly_detected=anomaly_detected,
+        anomaly_type=anomaly_type,  # type: ignore[arg-type]
+        anomaly_severity=anomaly_severity,  # type: ignore[arg-type]
+        anomaly_evidence=anomaly_evidence,
+        clarification_hint=clarification_hint,
     )
 
 
@@ -1540,9 +1651,13 @@ def demo_interviewer_reply(
     already_asked: list[str] | None = None,
     workbook_question: dict[str, Any] | None = None,
     custom_closing_count: int = 0,
+    effective_turn: int | None = None,
+    effective_max_turns: int | None = None,
 ) -> InterviewTurnResponse:
     action = analysis.recommended_action
-    plan = plan_next_question_stage(turn_index, max_turns, custom_closing_count=custom_closing_count)
+    eff_t = effective_turn if effective_turn is not None else turn_index
+    eff_max = effective_max_turns if effective_max_turns is not None else max_turns
+    plan = plan_next_question_stage(eff_t, eff_max, custom_closing_count=custom_closing_count)
     stage = plan["stage"]
     stage_label = plan["strategy_label"]
     echo_terms = _extract_skills(candidate_message)[:2]
@@ -1554,6 +1669,44 @@ def demo_interviewer_reply(
     wb_author = str((workbook_question or {}).get("added_by") or "")
     wb_focus = str((workbook_question or {}).get("competency_focus") or "")
     wb_is_custom = bool(workbook_question and (wb_source == "custom" or workbook_question.get("must_ask")))
+
+    if action == "clarify_anomaly":
+        ev = (analysis.anomaly_evidence or "").strip()
+        atype = analysis.anomaly_type or "self_contradiction"
+        if atype == "resume_conflict":
+            reply = (
+                f"不好意思顺便跟你核对一个小细节——{ev}，这边是我看岔了、简历笔误，还是对应了不同阶段的经历呢？方便简单说明一下吗？"
+            )
+            hints = [
+                "抱歉刚才口误了，其实我本科/硕士的真实情况是和简历一致的，刚才说岔了。",
+                "这两段其实分别对应本科和研究生阶段（或不同时期），简历上只写了最高学历，补充说明一下。",
+            ]
+        elif atype == "factual_error":
+            reply = (
+                f"刚才听你聊到这一块我稍微确认一下——{ev}，你平时实际用的时候对这块底层原理具体是怎么理解的呢？我想确认下咱们说的是不是同一个机制。"
+            )
+            hints = [
+                "不好意思刚才表达太快说混了，RAG 本质是检索外部知识拼接到上下文增强生成，并不修改模型权重；微调才是更新参数。",
+                "刚才口误了，LoRA 会冻结原始基座权重，只训练少量低秩旁路矩阵参数，所以显存开销小很多。",
+            ]
+        else:
+            reply = (
+                f"不好意思稍微跟你确认一个小地方——{ev}，方便帮我理一下这两块分别是对应不同项目，还是刚才顺口说串了呢？"
+            )
+            hints = [
+                "抱歉前面没分清楚，单机部署是我早期做的内部小工具，K8s 集群是另一个线上业务项目里的实践。",
+                "刚才表达不够严谨，核心集群是基础设施团队搭的，我在上面负责服务容器化和配置发布。",
+            ]
+        return InterviewTurnResponse(
+            reply_text=reply,
+            strategy_used="clarify_anomaly",
+            strategy_label=STRATEGY_LABELS["clarify_anomaly"],
+            strategy_reason=analysis.strategy_reason,
+            topic_covered=f"细节核实：{ev[:48]}" if ev else "明显矛盾/事实核实",
+            suggested_candidate_hints=hints,
+            anomaly_type=atype,
+            anomaly_evidence=ev,
+        )
 
     if stage == "wrap_up" or action == "wrap_up":
         closing_map = {

@@ -192,6 +192,8 @@ export interface TranscriptMessage {
   workbook_question_source?: string;
   workbook_question_added_by?: string;
   workbook_question_text?: string;
+  anomaly_type?: string;
+  anomaly_evidence?: string;
   analysis_snapshot?: {
     relevance_score?: number;
     clarity_score: number;
@@ -201,6 +203,10 @@ export interface TranscriptMessage {
     key_takeaway: string;
     recommended_action: string;
     strategy_reason: string;
+    anomaly_detected?: boolean;
+    anomaly_type?: string;
+    anomaly_severity?: string;
+    anomaly_evidence?: string;
   };
   timestamp: string;
 }

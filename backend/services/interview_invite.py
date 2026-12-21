@@ -50,6 +50,8 @@ def _friendly_candidate_stage_label(raw_label: str) -> str:
         return "项目深入交流"
     if "JD必备技能" in lbl or "技能" in lbl:
         return "岗位技能交流"
+    if "细节核实" in lbl or "矛盾" in lbl or "澄清" in lbl:
+        return "细节确认"
     if "协作" in lbl or "意向" in lbl:
         return "协作与求职意向"
     if "收尾" in lbl:
@@ -378,6 +380,8 @@ def process_public_candidate_turn(
         max_turns=session.max_turns,
         consecutive_probes=int(state.get("consecutive_probes", 0)),
         topic_index=int(state.get("topic_index", 0)),
+        clarification_count=int(state.get("clarification_count", 0)),
+        consecutive_clarifications=int(state.get("consecutive_clarifications", 0)),
         calibration_memory=calibration_memory,
         flywheel_meta=flywheel_meta,
     )
@@ -400,6 +404,8 @@ def process_public_candidate_turn(
             "workbook_question_source": reply.get("workbook_question_source", ""),
             "workbook_question_added_by": reply.get("workbook_question_added_by", ""),
             "workbook_question_text": reply.get("workbook_question_text", ""),
+            "anomaly_type": reply.get("anomaly_type", ""),
+            "anomaly_evidence": reply.get("anomaly_evidence", ""),
             "analysis_snapshot": analysis,
             "timestamp": datetime.now(timezone.utc).isoformat(),
         }
@@ -408,9 +414,15 @@ def process_public_candidate_turn(
     turn_analyses = list(state.get("turn_analyses", [])) + [analysis]
     state["consecutive_probes"] = turn_result.get("consecutive_probes", 0)
     state["topic_index"] = turn_result.get("topic_index", 0)
+    state["clarification_count"] = int(turn_result.get("clarification_count", state.get("clarification_count", 0)))
+    state["consecutive_clarifications"] = int(turn_result.get("consecutive_clarifications", 0))
     state["turn_analyses"] = turn_analyses
     state["flywheel_active"] = bool(flywheel_meta.get("active"))
     state["flywheel_signals"] = int(flywheel_meta.get("signal_count", 0))
+
+    max_turns_delta = int(turn_result.get("max_turns_delta", 0))
+    if max_turns_delta > 0 and session.max_turns < 14:
+        session.max_turns = min(14, session.max_turns + max_turns_delta)
 
     session.current_turn = next_turn
     session.transcript_json = json.dumps(transcript, ensure_ascii=False)

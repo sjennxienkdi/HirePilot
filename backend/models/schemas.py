@@ -200,10 +200,37 @@ class AnswerAnalysis(BaseModel):
     star_completeness: int = Field(default=7, ge=1, le=10, description="兼容字段，自动对齐 relevance_score")
     detected_gaps: list[str] = Field(default_factory=list, description="回答中确实没说清的地方（若已答到点子上应留空）")
     key_takeaway: str = Field(..., description="本轮回答核心亮点/信号摘要")
-    recommended_action: Literal["follow_up_probe", "pressure_verify", "next_topic", "tech_basics", "wrap_up"] = Field(
+    recommended_action: Literal[
+        "follow_up_probe",
+        "pressure_verify",
+        "clarify_anomaly",
+        "next_topic",
+        "tech_basics",
+        "wrap_up",
+    ] = Field(
         ..., description="下一步面试策略路由决策"
     )
     strategy_reason: str = Field(..., description="选择该策略的简短原因")
+    anomaly_detected: bool = Field(
+        default=False,
+        description="是否检测到非常明显的自我矛盾、简历冲突或明显事实/概念错误（轻微口误或诚实说不熟必须为 false）",
+    )
+    anomaly_type: Literal["none", "resume_conflict", "self_contradiction", "factual_error"] = Field(
+        default="none",
+        description="明显异常类型：resume_conflict(口述与简历明显冲突) / self_contradiction(前后对话明显自相矛盾) / factual_error(明显基础事实或概念错误)",
+    )
+    anomaly_severity: Literal["none", "minor", "clear"] = Field(
+        default="none",
+        description="异常显著程度：仅当客观确凿、明显影响判断时才填 clear；存疑或轻微口误填 minor 或 none",
+    )
+    anomaly_evidence: str = Field(
+        default="",
+        description="用一句话指明冲突双方原话或明显错误点（如「简历写毕业于A校，口述称毕业于B校」）；无明显异常留空",
+    )
+    clarification_hint: str = Field(
+        default="",
+        description="温和礼貌核实该问题的切入角度建议（非审讯口吻）",
+    )
 
     @model_validator(mode="after")
     def sync_relevance_compat(self) -> "AnswerAnalysis":
@@ -219,7 +246,15 @@ class InterviewTurnResponse(BaseModel):
     """Interviewer Agent response alongside structured internal telemetry."""
 
     reply_text: str = Field(..., min_length=5, description="面试官对候选人说的话（自然、符合人设）")
-    strategy_used: Literal["opening", "follow_up_probe", "pressure_verify", "next_topic", "tech_basics", "wrap_up"] = Field(...)
+    strategy_used: Literal[
+        "opening",
+        "follow_up_probe",
+        "pressure_verify",
+        "clarify_anomaly",
+        "next_topic",
+        "tech_basics",
+        "wrap_up",
+    ] = Field(...)
     strategy_label: str = Field(..., description="前端展示的策略标签")
     strategy_reason: str = Field(default="", description="本轮提问/追问意图说明")
     topic_covered: str = Field(default="", description="当前考察的主题维度")
@@ -231,6 +266,8 @@ class InterviewTurnResponse(BaseModel):
     workbook_question_source: str = Field(default="", description="题本来源：ai 或 custom")
     workbook_question_added_by: str = Field(default="", description="若为自定义加题，记录补充角色（技术面试官/HR）")
     workbook_question_text: str = Field(default="", description="关联题本原题摘要")
+    anomaly_type: str = Field(default="", description="若本轮为明显矛盾/错误核实追问，记录异常类型")
+    anomaly_evidence: str = Field(default="", description="若本轮为明显矛盾/错误核实追问，记录冲突或错误依据")
 
 
 class InterviewCompetencyDimension(BaseModel):

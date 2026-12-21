@@ -844,14 +844,31 @@ export function InterviewView({
                       <div
                         className={`max-w-[85%] rounded-2xl px-4 py-3 text-sm leading-relaxed ${
                           isInterviewer
-                            ? 'rounded-tl-sm border border-slate-200/80 bg-slate-50/90 text-slate-800'
+                            ? m.strategy_used === 'clarify_anomaly'
+                              ? 'rounded-tl-sm border border-rose-300/90 bg-rose-50/70 text-slate-800'
+                              : 'rounded-tl-sm border border-slate-200/80 bg-slate-50/90 text-slate-800'
                             : 'rounded-tr-sm bg-brand-500 text-white shadow-sm'
                         }`}
                       >
                         {isInterviewer && m.strategy_label && (
                           <div className="mb-2 flex flex-wrap items-center justify-between gap-2 border-b border-slate-200/70 pb-1.5 text-[11px]">
                             <div className="flex flex-wrap items-center gap-1.5">
-                              <span className="font-semibold text-brand-700">{m.strategy_label}</span>
+                              <span
+                                className={`font-semibold ${
+                                  m.strategy_used === 'clarify_anomaly' ? 'text-rose-700' : 'text-brand-700'
+                                }`}
+                              >
+                                {m.strategy_label}
+                              </span>
+                              {m.strategy_used === 'clarify_anomaly' && (
+                                <span className="rounded bg-rose-100 px-1.5 py-0.5 text-[10px] font-semibold text-rose-800">
+                                  {m.anomaly_type === 'resume_conflict'
+                                    ? '简历冲突核实'
+                                    : m.anomaly_type === 'factual_error'
+                                    ? '明显事实错误核实'
+                                    : '前后矛盾核实'}
+                                </span>
+                              )}
                               {m.workbook_question_id != null && (
                                 <span
                                   className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
@@ -891,8 +908,13 @@ export function InterviewView({
                       </div>
 
                       {/* Real-time Cognitive Analysis & Strategy Telemetry Pill */}
-                      {isInterviewer && (m.strategy_reason || m.analysis_snapshot) && (
+                      {isInterviewer && (m.strategy_reason || m.analysis_snapshot || m.anomaly_evidence) && (
                         <div className="mt-1.5 flex flex-wrap items-center gap-2 px-1 text-[11px] text-slate-500">
+                          {m.strategy_used === 'clarify_anomaly' && m.anomaly_evidence && (
+                            <span className="rounded bg-rose-50 px-2 py-0.5 font-medium text-rose-700 ring-1 ring-rose-200">
+                              🔎 触发依据：{m.anomaly_evidence}
+                            </span>
+                          )}
                           {m.analysis_snapshot && (
                             <span className="rounded bg-violet-50 px-2 py-0.5 font-medium text-violet-700">
                               上轮回应：切题度{' '}
@@ -1281,6 +1303,11 @@ export function InterviewView({
                                   {m.strategy_label}
                                 </span>
                               )}
+                              {isAi && m.strategy_used === 'clarify_anomaly' && (
+                                <span className="rounded bg-rose-100 px-1.5 py-0.5 text-[10px] font-semibold text-rose-800">
+                                  🔎 异常核实
+                                </span>
+                              )}
                               {isAi && m.workbook_question_id != null && (
                                 <span
                                   className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
@@ -1296,6 +1323,11 @@ export function InterviewView({
                               )}
                             </div>
                             <p className="whitespace-pre-wrap leading-relaxed text-slate-700">{m.content}</p>
+                            {isAi && m.strategy_used === 'clarify_anomaly' && m.anomaly_evidence && (
+                              <p className="mt-1.5 rounded bg-rose-50 px-2 py-1 text-[11px] font-medium text-rose-700">
+                                🔎 触发核实依据：{m.anomaly_evidence}
+                              </p>
+                            )}
                             {isAi && m.analysis_snapshot && (
                               <p className="mt-1.5 text-[11px] text-slate-500">
                                 📊 AI 记录：回应质量 {m.analysis_snapshot.relevance_score ?? m.analysis_snapshot.clarity_score}/10 · 沟通清晰 {m.analysis_snapshot.clarity_score}/10 · 内容扎实 {m.analysis_snapshot.depth_score}/10

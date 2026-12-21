@@ -72,6 +72,9 @@ class InterviewTurnState(TypedDict, total=False):
     max_turns: int
     consecutive_probes: int
     topic_index: int
+    clarification_count: int
+    consecutive_clarifications: int
+    max_turns_delta: int
     calibration_memory: str
     flywheel_meta: dict[str, Any]
     analysis: dict[str, Any]
@@ -159,11 +162,14 @@ def _node_analyze_answer(state: InterviewTurnState) -> InterviewTurnState:
     turn_index = int(state.get("turn_index", 1))
     max_turns = int(state.get("max_turns", 11))
     consecutive_probes = int(state.get("consecutive_probes", 0))
+    clarification_count = int(state.get("clarification_count", 0))
+    effective_turn = max(1, turn_index - clarification_count)
+    effective_max = max(3, max_turns - clarification_count)
 
     calibration_memory = state.get("calibration_memory") or ""
     plan = plan_next_question_stage(
-        turn_index,
-        max_turns,
+        effective_turn,
+        effective_max,
         custom_closing_count=_count_custom_closing(workbook_questions),
     )
     last_ai_msg = next(
@@ -196,15 +202,25 @@ def _node_analyze_answer(state: InterviewTurnState) -> InterviewTurnState:
                 f"（提示：仅供初面判断候选人是否基本了解该知识点，用大白话讲清核心原理即应给予 7.5-9.0 分，严禁按标准答案逐条扣分）\n"
                 f"</question_rubric_reference>\n"
             )
+    resume_facts = {
+        "name": resume.name,
+        "years_experience": resume.years_experience,
+        "education_level": resume.education_level,
+        "education": [e.model_dump() for e in resume.education[:3]],
+        "work_experience": [
+            {"company": w.company, "role": w.role, "duration": w.duration} for w in resume.work_experience[:4]
+        ],
+        "projects": [{"name": p.name, "role": p.role, "tech_stack": p.tech_stack[:6]} for p in resume.projects[:4]],
+    }
     user_prompt = (
         f"<job_title>{jd.title}（必备技能：{', '.join(jd.must_have_skills[:8])}）</job_title>\n"
-        f"<candidate_summary>{resume.summary}；核心项目：{[p.name for p in resume.projects]}</candidate_summary>\n"
+        f"<candidate_resume>{json.dumps(resume_facts, ensure_ascii=False)}</candidate_resume>\n"
         + (f"{calibration_memory}\n" if calibration_memory else "")
         + rubric_block
         + f"<conversation_history>\n{_format_transcript(transcript)}\n</conversation_history>\n"
         f"<latest_candidate_answer>\n{msg}\n</latest_candidate_answer>\n"
-        f"当前候选人刚完成第 {turn_index}/{max_turns} 轮作答；下一题规划阶段：{plan['strategy_label']}（{plan['facet_name']}），"
-        f"请重点客观评估本轮回应质量、沟通表达与理解扎实度（严禁压力测试）。"
+        f"当前候选人刚完成第 {turn_index}/{max_turns} 轮作答；下一题规划阶段：{plan['strategy_label']}（{plan['facet_name']}）。\n"
+        f"请评估本轮回应质量，同时核查是否存在【非常明显、客观确凿】的简历冲突、前后自我矛盾或核心事实/概念硬伤（轻微口误或诚实说不熟必须标为 anomaly_detected=false）。"
     )
 
     analysis, trace = llm_gateway.invoke_structured(
@@ -212,76 +228,130 @@ def _node_analyze_answer(state: InterviewTurnState) -> InterviewTurnState:
         schema_cls=AnswerAnalysis,
         system_prompt=PROMPTS["interview_analyzer"]["system"],
         user_prompt=user_prompt,
-        demo_builder=lambda: demo_analyze_answer(msg, turn_index, max_turns, consecutive_probes, resume),
+        demo_builder=lambda: demo_analyze_answer(
+            msg,
+            turn_index,
+            max_turns,
+            consecutive_probes,
+            resume,
+            transcript=transcript,
+            effective_turn=effective_turn,
+            effective_max_turns=effective_max,
+        ),
         temperature=0.15,
     )
     traces = list(state.get("traces", [])) + [trace.model_dump()]
     return {"analysis": analysis.model_dump(), "traces": traces}
 
 
+_HONEST_UNFAMILIAR_RE = re.compile(r"(不太了解|不太熟悉|没用过|没怎么用过|记不太清|不太清楚|没接触过)")
+
+
 def _node_route_strategy(state: InterviewTurnState) -> InterviewTurnState:
-    """Deterministic Harness guardrail over LLM routing decisions following the 5-stage blueprint."""
+    """Deterministic Harness guardrail over LLM routing decisions following the 5-stage blueprint + clear-anomaly verification."""
     started = time.perf_counter()
     analysis = AnswerAnalysis.model_validate(state["analysis"])
-    msg_len = len((state.get("candidate_message") or "").strip())
+    raw_msg = (state.get("candidate_message") or "").strip()
+    msg_len = len(raw_msg)
     turn_index = int(state.get("turn_index", 1))
     max_turns = int(state.get("max_turns", 11))
     consecutive_probes = int(state.get("consecutive_probes", 0))
     topic_index = int(state.get("topic_index", 0))
+    clarification_count = int(state.get("clarification_count", 0))
+    consecutive_clarifications = int(state.get("consecutive_clarifications", 0))
     workbook_questions = state.get("workbook_questions") or []
 
+    effective_turn = max(1, turn_index - clarification_count)
+    effective_max = max(3, max_turns - clarification_count)
     plan = plan_next_question_stage(
-        turn_index,
-        max_turns,
+        effective_turn,
+        effective_max,
         custom_closing_count=_count_custom_closing(workbook_questions),
     )
     stage = plan["stage"]
     llm_action = analysis.recommended_action
     override_note = ""
 
-    if stage == "wrap_up":
-        action = "wrap_up"
-        override_note = f"已完成全部 {max_turns} 轮五段式初面，礼貌收尾并生成初筛报告"
-    elif stage == "project_intro":
-        if msg_len < 30:
-            action = "follow_up_probe"
-            override_note = "自我介绍偏简短，结合第 2 题「最近项目概述」温和引导展开"
-        else:
-            action = "next_topic"
-            override_note = "自我介绍已完成，切入第 2 题「最近项目概述」"
-    elif stage == "project_probe":
-        if max_turns <= 5 and consecutive_probes >= 1 and msg_len >= 35:
-            action = "next_topic"
-            override_note = f"回应详实，顺势推进项目追问（{plan['facet_name']}）"
-        else:
-            action = "follow_up_probe"
-            override_note = f"进入项目追问 ({plan['stage_idx']}/{plan['stage_total']})：{plan['facet_name']}"
-    elif stage == "jd_skill":
-        action = "tech_basics"
-        override_note = (
-            f"项目追问已完成，进入「JD 必备专业技能问答」（第 {plan['stage_idx']}/{plan['stage_total']} 题）"
-            if plan["stage_idx"] == 1
-            else f"继续「JD 必备专业技能问答」（第 {plan['stage_idx']}/{plan['stage_total']} 题）"
-        )
-    else:
-        # stage == "closing_fit"
-        action = "next_topic"
-        override_note = "JD 必备技能问答已完成，进入收尾沟通（协作习惯与求职意向）"
+    # High-precision deterministic guardrail: ONLY trigger immediate clarification on CLEAR, evidenced anomalies!
+    honest_admission_only = (
+        analysis.anomaly_type == "factual_error"
+        and msg_len < 45
+        and bool(_HONEST_UNFAMILIAR_RE.search(raw_msg))
+    )
+    should_clarify = (
+        bool(analysis.anomaly_detected)
+        and analysis.anomaly_severity == "clear"
+        and analysis.anomaly_type in {"resume_conflict", "self_contradiction", "factual_error"}
+        and len((analysis.anomaly_evidence or "").strip()) >= 8
+        and not honest_admission_only
+        and consecutive_clarifications == 0
+        and clarification_count < 2
+        and turn_index < max_turns
+        and stage != "wrap_up"
+    )
 
-    # Hard guardrail: first-round AI screening NEVER emits stress testing (`pressure_verify`)
-    if action == "pressure_verify":
-        action = "next_topic"
-        override_note = "初面不做压力测试，平滑推进当前阶段"
-
-    if action == "follow_up_probe":
-        next_probes = consecutive_probes + 1
-        next_topic_idx = topic_index + 1 if stage == "project_probe" else topic_index
-    elif action in {"next_topic", "tech_basics"}:
-        next_probes = 0
-        next_topic_idx = topic_index + 1
-    else:
-        next_probes = 0
+    max_turns_delta = 0
+    if should_clarify:
+        action = "clarify_anomaly"
+        next_clarification_count = clarification_count + 1
+        next_consecutive_clarifications = 1
+        # Compensate +1 turn (up to 14) so this clarification NEVER crowds out any workbook or custom must-ask question!
+        if max_turns < 14:
+            max_turns_delta = 1
+        type_cn = {
+            "resume_conflict": "口述与简历明显冲突",
+            "self_contradiction": "前后对话明显自相矛盾",
+            "factual_error": "明显核心事实/概念错误",
+        }.get(analysis.anomaly_type, "明显矛盾/错误")
+        override_note = f"检测到{type_cn}（{analysis.anomaly_evidence[:42]}），礼貌核实一次后再继续原定题本"
+        next_probes = consecutive_probes
         next_topic_idx = topic_index
+    else:
+        next_clarification_count = clarification_count
+        next_consecutive_clarifications = 0
+        if stage == "wrap_up":
+            action = "wrap_up"
+            override_note = f"已完成全部 {turn_index} 轮五段式初面，礼貌收尾并生成初筛报告"
+        elif stage == "project_intro":
+            if msg_len < 30:
+                action = "follow_up_probe"
+                override_note = "自我介绍偏简短，结合第 2 题「最近项目概述」温和引导展开"
+            else:
+                action = "next_topic"
+                override_note = "自我介绍已完成，切入第 2 题「最近项目概述」"
+        elif stage == "project_probe":
+            if effective_max <= 5 and consecutive_probes >= 1 and msg_len >= 35:
+                action = "next_topic"
+                override_note = f"回应详实，顺势推进项目追问（{plan['facet_name']}）"
+            else:
+                action = "follow_up_probe"
+                override_note = f"进入项目追问 ({plan['stage_idx']}/{plan['stage_total']})：{plan['facet_name']}"
+        elif stage == "jd_skill":
+            action = "tech_basics"
+            override_note = (
+                f"项目追问已完成，进入「JD 必备专业技能问答」（第 {plan['stage_idx']}/{plan['stage_total']} 题）"
+                if plan["stage_idx"] == 1
+                else f"继续「JD 必备专业技能问答」（第 {plan['stage_idx']}/{plan['stage_total']} 题）"
+            )
+        else:
+            # stage == "closing_fit"
+            action = "next_topic"
+            override_note = "JD 必备技能问答已完成，进入收尾沟通（协作习惯与求职意向）"
+
+        # Hard guardrail: first-round AI screening NEVER emits stress testing (`pressure_verify`)
+        if action == "pressure_verify":
+            action = "next_topic"
+            override_note = "初面不做压力测试，平滑推进当前阶段"
+
+        if action == "follow_up_probe":
+            next_probes = consecutive_probes + 1
+            next_topic_idx = topic_index + 1 if stage == "project_probe" else topic_index
+        elif action in {"next_topic", "tech_basics"}:
+            next_probes = 0
+            next_topic_idx = topic_index + 1
+        else:
+            next_probes = 0
+            next_topic_idx = topic_index
 
     reason_text = analysis.strategy_reason or ""
     if override_note and override_note not in reason_text and llm_action != action:
@@ -298,12 +368,17 @@ def _node_route_strategy(state: InterviewTurnState) -> InterviewTurnState:
         }
     )
 
+    detail_stage = STRATEGY_LABELS["clarify_anomaly"] if action == "clarify_anomaly" else plan["strategy_label"]
     trace = HarnessStepTrace(
         node=f"interview_strategy_router_t{turn_index}",
         status="success",
         latency_ms=max(2, int((time.perf_counter() - started) * 1000)),
         retries=0,
-        detail=f"阶段={plan['strategy_label']} | 决策动作={action} | 回应切题={analysis.relevance_score} 清晰度={analysis.clarity_score} 扎实度={analysis.depth_score}",
+        detail=(
+            f"阶段={detail_stage} | 决策动作={action} | 回应切题={analysis.relevance_score} "
+            f"清晰度={analysis.clarity_score} 扎实度={analysis.depth_score}"
+            + (f" | 核实异常={analysis.anomaly_type}" if action == "clarify_anomaly" else "")
+        ),
         timestamp=_now_iso(),
     )
     traces = list(state.get("traces", [])) + [trace.model_dump()]
@@ -311,6 +386,9 @@ def _node_route_strategy(state: InterviewTurnState) -> InterviewTurnState:
         "analysis": updated_analysis.model_dump(),
         "consecutive_probes": next_probes,
         "topic_index": next_topic_idx,
+        "clarification_count": next_clarification_count,
+        "consecutive_clarifications": next_consecutive_clarifications,
+        "max_turns_delta": max_turns_delta,
         "traces": traces,
     }
 
@@ -326,12 +404,17 @@ def _node_generate_reply(state: InterviewTurnState) -> InterviewTurnState:
     turn_index = int(state.get("turn_index", 1))
     max_turns = int(state.get("max_turns", 11))
     topic_index = int(state.get("topic_index", 0))
+    clarification_count = int(state.get("clarification_count", 0))
     action = analysis.recommended_action
 
+    # Remember: when action == "clarify_anomaly", clarification_count was already incremented by router for NEXT turn,
+    # while for non-clarify turns effective_turn = turn_index - clarification_count keeps the 5-stage workbook aligned!
+    effective_turn = max(1, turn_index - clarification_count)
+    effective_max = max(3, max_turns - clarification_count)
     custom_closing_cnt = _count_custom_closing(workbook_questions)
-    plan = plan_next_question_stage(turn_index, max_turns, custom_closing_count=custom_closing_cnt)
+    plan = plan_next_question_stage(effective_turn, effective_max, custom_closing_count=custom_closing_cnt)
     stage = plan["stage"]
-    stage_label = plan["strategy_label"]
+    stage_label = STRATEGY_LABELS["clarify_anomaly"] if action == "clarify_anomaly" else plan["strategy_label"]
     calibration_memory = state.get("calibration_memory") or ""
     recent_proj = resume.projects[0].name if resume.projects else "最近做过的一个核心项目"
 
@@ -343,7 +426,7 @@ def _node_generate_reply(state: InterviewTurnState) -> InterviewTurnState:
             stage_idx=int(plan.get("stage_idx", 1)),
             asked_question_ids=asked_wb_ids,
         )
-        if stage != "wrap_up"
+        if (stage != "wrap_up" and action != "clarify_anomaly")
         else None
     )
     wb_is_custom = bool(selected_wb_q and (selected_wb_q.get("source") == "custom" or selected_wb_q.get("must_ask")))
@@ -359,7 +442,26 @@ def _node_generate_reply(state: InterviewTurnState) -> InterviewTurnState:
     ]
     bank_ref_block = ""
 
-    if stage == "project_intro":
+    if action == "clarify_anomaly":
+        atype_cn = {
+            "resume_conflict": "口述与简历信息明显不一致",
+            "self_contradiction": "前后对话存在明显矛盾",
+            "factual_error": "存在明显核心事实或概念误差",
+        }.get(analysis.anomaly_type, "明显细节矛盾/误差")
+        wb_block = (
+            f"<anomaly_clarification type=\"{analysis.anomaly_type}\" label=\"{atype_cn}\">\n"
+            f"核实依据：{analysis.anomaly_evidence}\n"
+            f"建议切入方式：{analysis.clarification_hint or '温和礼貌地请候选人核对并澄清上述细节，给对方留出解释空间。'}\n"
+            f"</anomaly_clarification>"
+        )
+        phase_instruction = (
+            f"【🔎 明显矛盾/事实错误 · 当场礼貌核实（仅此 1 轮，绝不审讯）】\n"
+            f"针对上方 <anomaly_clarification> 指出的具体冲突或明显错误，用**非常自然、温和、尊重、给台阶下**的真人面试官口吻当场核实清楚"
+            f"（例如「不好意思顺便跟你确认一个小细节，刚才听你提到……，我这边看简历/前面聊到写的是……，是我听岔了还是中间有调整呢？」"
+            f"或「刚才听你提到……，方便再稍微展开说说你是怎么理解这块机制的吗？」）。\n"
+            f"**红线**：严禁出现「你答错了」「你前后矛盾」「你在撒谎」等指责字眼；只聚焦澄清这 1 处明显问题，不要顺带抛新题（原定题本会在候选人说明后顺延继续），55-120字。"
+        )
+    elif stage == "project_intro":
         if selected_wb_q:
             wb_block = (
                 f"<workbook_question id=\"Q{selected_wb_q['id']}\" stage=\"最近项目概述\" source=\"{selected_wb_q.get('source', 'ai')}\">\n"
@@ -548,13 +650,27 @@ def _node_generate_reply(state: InterviewTurnState) -> InterviewTurnState:
             already_asked=already_asked_skill_texts,
             workbook_question=selected_wb_q,
             custom_closing_count=custom_closing_cnt,
+            effective_turn=effective_turn,
+            effective_max_turns=effective_max,
         ),
         temperature=0.45,
     )
-    # Normalize strategy, stage label & deterministic workbook linkage for full auditability
+    # Normalize strategy, stage label, anomaly metadata & deterministic workbook linkage for full auditability
     reply.strategy_used = action
     reply.strategy_label = stage_label
-    if selected_wb_q:
+    if action == "clarify_anomaly":
+        reply.anomaly_type = analysis.anomaly_type
+        reply.anomaly_evidence = analysis.anomaly_evidence
+        reply.workbook_question_id = None
+        reply.workbook_question_source = ""
+        reply.workbook_question_added_by = ""
+        reply.workbook_question_text = ""
+        trace = trace.model_copy(
+            update={"detail": f"{trace.detail} | 🔎 核实明显异常({analysis.anomaly_type})".strip(" |")}
+        )
+    elif selected_wb_q:
+        reply.anomaly_type = ""
+        reply.anomaly_evidence = ""
         reply.workbook_question_id = int(selected_wb_q["id"])
         reply.workbook_question_source = str(selected_wb_q.get("source") or "ai")
         reply.workbook_question_added_by = str(selected_wb_q.get("added_by") or "")
@@ -562,6 +678,8 @@ def _node_generate_reply(state: InterviewTurnState) -> InterviewTurnState:
         tag = f"★ 执行{wb_author}必问 Q{selected_wb_q['id']}" if wb_is_custom else f"依据题本 Q{selected_wb_q['id']}"
         trace = trace.model_copy(update={"detail": f"{trace.detail} | {tag}".strip(" |")})
     else:
+        reply.anomaly_type = ""
+        reply.anomaly_evidence = ""
         reply.workbook_question_id = None
         reply.workbook_question_source = ""
         reply.workbook_question_added_by = ""
@@ -599,6 +717,8 @@ def run_interview_turn(
     max_turns: int,
     consecutive_probes: int,
     topic_index: int,
+    clarification_count: int = 0,
+    consecutive_clarifications: int = 0,
     calibration_memory: str = "",
     flywheel_meta: dict[str, Any] | None = None,
     workbook_questions: list[dict[str, Any]] | None = None,
@@ -616,6 +736,9 @@ def run_interview_turn(
         "max_turns": max_turns,
         "consecutive_probes": consecutive_probes,
         "topic_index": topic_index,
+        "clarification_count": clarification_count,
+        "consecutive_clarifications": consecutive_clarifications,
+        "max_turns_delta": 0,
         "calibration_memory": calibration_memory,
         "flywheel_meta": flywheel_meta or {},
         "traces": [],
@@ -631,13 +754,29 @@ def generate_final_interview_report(
     transcript: list[dict[str, Any]],
     turn_analyses: list[dict[str, Any]],
 ) -> tuple[InterviewEvaluationReport, HarnessStepTrace]:
-    """Compile comprehensive post-interview assessment report with turn citations."""
+    """Compile comprehensive post-interview assessment report with turn citations & anomaly verification audit."""
     persona = INTERVIEWER_PERSONAS[persona_id]
+    clarifications: list[str] = []
+    for idx, msg in enumerate(transcript):
+        if msg.get("role") == "interviewer" and msg.get("strategy_used") == "clarify_anomaly":
+            follow_ans = ""
+            if idx + 1 < len(transcript) and transcript[idx + 1].get("role") == "candidate":
+                follow_ans = str(transcript[idx + 1].get("content") or "")[:200]
+            clarifications.append(
+                f"- [第{msg.get('turn', 0)}轮触发核实 · {msg.get('anomaly_type', 'anomaly')}] "
+                f"依据：{msg.get('anomaly_evidence', '')}｜候选人现场澄清：{follow_ans or '未继续作答'}"
+            )
+    clarify_block = (
+        f"<anomaly_clarifications>\n" + "\n".join(clarifications) + "\n</anomaly_clarifications>\n"
+        if clarifications
+        else ""
+    )
     user_prompt = (
         f"<interviewer>{persona.name}（{persona.title}）</interviewer>\n"
         f"<job_description>{json.dumps(jd.model_dump(), ensure_ascii=False)}</job_description>\n"
         f"<candidate_resume>{json.dumps(resume.model_dump(), ensure_ascii=False)}</candidate_resume>\n"
-        f"<full_transcript>\n{_format_transcript(transcript, limit=40)}\n</full_transcript>\n"
+        + clarify_block
+        + f"<full_transcript>\n{_format_transcript(transcript, limit=40)}\n</full_transcript>\n"
         f"<per_turn_analyses>\n{json.dumps(turn_analyses, ensure_ascii=False)}\n</per_turn_analyses>"
     )
     report, trace = llm_gateway.invoke_structured(

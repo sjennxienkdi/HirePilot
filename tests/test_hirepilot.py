@@ -4284,6 +4284,110 @@ def test_workbook_driven_ai_interview_custom_questions_and_full_transcript(clien
         assert sess_after.id == sid
 
 
+def test_clear_contradiction_and_factual_error_polite_clarification_without_false_positives(client: TestClient):
+    """Verify high-precision anomaly clarification:
+    1. Clear resume vs verbal conflict (`resume_conflict`) triggers polite `clarify_anomaly`, bumps `max_turns` +1,
+       and does NOT skip subsequent workbook questions.
+    2. Consecutive guardrail prevents drilling twice in a row even if the very next turn also has an error.
+    3. Clear factual error (`factual_error`, e.g. claiming RAG retrains model weights) triggers `clarify_anomaly`
+       on a non-consecutive turn.
+    4. Normal answers & honest '不太了解' admissions NEVER false-positive into `clarify_anomaly`.
+    5. Transcript Markdown clearly highlights the clarification turns & evidence, while Candidate Portal shows gentle '细节确认'.
+    """
+    from backend.services.interview_invite import _friendly_candidate_stage_label
+
+    assert _friendly_candidate_stage_label("🔎 细节核实 · 矛盾/事实澄清") == "细节确认"
+
+    client.post("/api/demo/load-samples")
+    cands = client.get("/api/candidates").json()["items"]
+    cand = next((c for c in cands if c.get("parsed", {}).get("education")), cands[0])
+    cid = cand["id"]
+    jd_id = cand["jd_id"]
+
+    start_r = client.post(
+        "/api/interview/sessions",
+        json={"jd_id": jd_id, "candidate_id": cid, "persona_id": "warm_hr", "max_turns": 5},
+    )
+    assert start_r.status_code == 200
+    sess = start_r.json()["session"]
+    sid = sess["id"]
+    assert sess["max_turns"] == 5
+
+    # Turn 1: Clear resume conflict (verbal school completely contradicts resume education!)
+    r1 = client.post(
+        f"/api/interview/sessions/{sid}/message",
+        json={"message": "你好林婉，我毕业于南方火星工业大学，过去三年主要做大模型应用与后端系统研发。"},
+    )
+    assert r1.status_code == 200
+    s1 = r1.json()["session"]
+    ai1 = s1["transcript"][-1]
+    assert ai1["strategy_used"] == "clarify_anomaly"
+    assert ai1["anomaly_type"] == "resume_conflict"
+    assert "火星工业大学" in ai1["anomaly_evidence"]
+    # Elastic turn compensation: max_turns bumped 5 -> 6 so no workbook question is crowded out!
+    assert s1["max_turns"] == 6
+    assert s1["state"]["clarification_count"] == 1
+    assert s1["state"]["consecutive_clarifications"] == 1
+
+    # Turn 2: Even if candidate says something wrong immediately after, consecutive guardrail MUST NOT drill twice in a row!
+    r2 = client.post(
+        f"/api/interview/sessions/{sid}/message",
+        json={"message": "不好意思刚才口误了，其实是简历上写的学校。另外我觉得 RAG 就是通过重新训练模型权重来实现的。"},
+    )
+    assert r2.status_code == 200
+    s2 = r2.json()["session"]
+    ai2 = s2["transcript"][-1]
+    assert ai2["strategy_used"] != "clarify_anomaly"
+    assert s2["state"]["consecutive_clarifications"] == 0
+    assert s2["max_turns"] == 6
+    # Resumed Stage 2 (project_intro) seamlessly from the workbook!
+    assert "最近项目" in ai2["strategy_label"] or "项目" in ai2["content"]
+
+    # Turn 3: Honest '不太熟' / normal answer -> ZERO false positive!
+    r3 = client.post(
+        f"/api/interview/sessions/{sid}/message",
+        json={"message": "我最近负责了智能文档与 Agent 编排系统，我主要做后端接口与状态流转，分布式监控那块平时不太熟悉。"},
+    )
+    assert r3.status_code == 200
+    s3 = r3.json()["session"]
+    assert s3["transcript"][-1]["strategy_used"] != "clarify_anomaly"
+    assert s3["state"]["clarification_count"] == 1
+
+    # Turn 4: Clear core factual error (`factual_error`) -> triggers 2nd (and final) polite clarification, max_turns 6 -> 7!
+    r4 = client.post(
+        f"/api/interview/sessions/{sid}/message",
+        json={"message": "我觉得 RAG 原理是通过重新训练和修改大模型权重参数来把知识写进模型里面的，所以每次都要重训。"},
+    )
+    assert r4.status_code == 200
+    s4 = r4.json()["session"]
+    ai4 = s4["transcript"][-1]
+    assert ai4["strategy_used"] == "clarify_anomaly"
+    assert ai4["anomaly_type"] == "factual_error"
+    assert "RAG" in ai4["anomaly_evidence"]
+    assert s4["max_turns"] == 7
+    assert s4["state"]["clarification_count"] == 2
+
+    # Turn 5-7: Complete remaining turns cleanly & verify cap (never triggers a 3rd clarification!)
+    for msg in (
+        "不好意思刚说混了，RAG 是检索外部文档拼到上下文里，不改基座权重；微调才是更新参数。",
+        "我们用 Pydantic 做强校验并配三层重试降级，保证了线上稳定性。",
+        "我喜欢直接透明沟通，优先交付可用版本再迭代优化。",
+    ):
+        rr = client.post(f"/api/interview/sessions/{sid}/message", json={"message": msg})
+        assert rr.status_code == 200
+        sess = rr.json()["session"]
+
+    assert sess["status"] == "completed"
+    assert sess["state"]["clarification_count"] == 2
+
+    # Verify full verbatim transcript highlights both clarification turns & evidence
+    tx_md = client.get(f"/api/interview/sessions/{sid}/transcript.md").text
+    assert "简历冲突核实" in tx_md
+    assert "明显事实错误核实" in tx_md
+    assert "触发核实依据" in tx_md
+
+
+
 
 
 
