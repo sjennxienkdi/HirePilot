@@ -4474,8 +4474,23 @@ def test_anti_inflation_guardrail_and_docx_table_fallback():
 
     facts = _audit_objective_candidate_facts(jd, resume, raw_jd, raw_res)
     assert facts["school_tier"] == "普通院校"
-    assert facts["major_fit"] == "non_core"
+    assert facts["major_fit"] == "stem_adjacent"
     assert facts["has_hard_credentials"] is False
+
+    # Math / Applied Math MUST be classified as core STEM (strong quantitative fit, NOT penalized as non-STEM!)
+    math_resume = resume.model_copy(
+        update={"education": [EducationItem(school="浙江大学", degree="硕士", major="数学与应用数学", period="2020-2023")]}
+    )
+    math_facts = _audit_objective_candidate_facts(jd, math_resume, raw_jd, "浙江大学 硕士 数学与应用数学")
+    assert math_facts["school_tier"] == "985"
+    assert math_facts["major_fit"] == "core"
+
+    # Pure non-STEM ordinary undergrad gets stricter cap (<= 5.0) than STEM-adjacent (<= 6.0)
+    biz_resume = resume.model_copy(
+        update={"education": [EducationItem(school="某普通学院", degree="本科", major="工商管理", period="2019-2023")]}
+    )
+    biz_facts = _audit_objective_candidate_facts(jd, biz_resume, raw_jd, "某普通学院 本科 工商管理")
+    assert biz_facts["major_fit"] == "non_stem"
 
     inflated = RawMatchingEvaluation(
         dimensions=[
@@ -4509,10 +4524,14 @@ def test_anti_inflation_guardrail_and_docx_table_fallback():
     guarded, notes = _apply_anti_inflation_guardrail(inflated, facts)
     edu_dim = next(d for d in guarded.dimensions if d.dimension == "教育与基础素质")
     bonus_dim = next(d for d in guarded.dimensions if d.dimension == "加分项与成长潜力")
-    assert edu_dim.score <= 5.5
+    assert edu_dim.score <= 6.0
     assert "对多模态" not in edu_dim.reasoning
     assert bonus_dim.score <= 6.5
     assert len(notes) == 2
+
+    guarded_biz, _ = _apply_anti_inflation_guardrail(inflated, biz_facts)
+    biz_edu = next(d for d in guarded_biz.dimensions if d.dimension == "教育与基础素质")
+    assert biz_edu.score <= 5.0
 
     # Verify Cloud Doc plain-block fallback strips `| :--- |` and formats table rows cleanly as bullets
     sample_md = (

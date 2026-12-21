@@ -164,20 +164,67 @@ _CORE_CS_MAJOR_KEYWORDS = (
     "大数据",
     "自动化",
     "数学",
+    "应用数学",
+    "计算数学",
+    "信息与计算科学",
+    "运筹学",
     "统计学",
     "电子信息",
+    "电子科学",
+    "微电子",
+    "集成电路",
     "通信工程",
+    "信息工程",
     "信息安全",
     "网络工程",
+    "网络空间安全",
     "模式识别",
     "机器学习",
     "智能科学",
+    "机器人工程",
     "物理",
+    "应用物理",
     "核工程",
+    "核物理",
     "控制工程",
+    "控制科学",
     "computer science",
     "software engineering",
     "artificial intelligence",
+    "mathematics",
+    "statistics",
+    "physics",
+)
+_STEM_ADJACENT_MAJOR_KEYWORDS = (
+    "数字媒体技术",
+    "物联网",
+    "信息管理",
+    "机械",
+    "电气",
+    "测控",
+    "仪器",
+    "光电",
+    "光学",
+    "力学",
+    "材料",
+    "能源",
+    "动力",
+    "航空",
+    "航天",
+    "工业工程",
+    "生物医学工程",
+    "化学工程",
+    "化工",
+    "地理信息",
+    "遥感",
+    "测绘",
+    "土木",
+    "环境工程",
+    "交通工程",
+    "车辆工程",
+    "工程",
+    "理工",
+    "技术",
 )
 _HARD_CREDENTIAL_KEYWORDS = (
     "论文",
@@ -207,7 +254,7 @@ def _audit_objective_candidate_facts(
     raw_jd_text: str,
     raw_resume: str,
 ) -> dict[str, Any]:
-    """Deterministically evaluate school tier, major fit, degree gap, and objective credentials before scoring."""
+    """Deterministically evaluate school tier, 3-tier major fit, degree gap, and objective credentials before scoring."""
     from backend.services.hard_filter import detect_university_info, parse_education_rank
 
     parsed_dict = resume.model_dump()
@@ -226,8 +273,10 @@ def _audit_objective_candidate_facts(
         major_fit = "unknown"
     elif any(k in major_blob for k in _CORE_CS_MAJOR_KEYWORDS):
         major_fit = "core"
+    elif any(k in major_blob for k in _STEM_ADJACENT_MAJOR_KEYWORDS):
+        major_fit = "stem_adjacent"
     else:
-        major_fit = "non_core"
+        major_fit = "non_stem"
 
     cred_blob = (" ".join(resume.certifications_and_awards or []) + " " + raw_resume).lower()
     has_hard_credentials = any(k in cred_blob for k in _HARD_CREDENTIAL_KEYWORDS)
@@ -249,7 +298,7 @@ def _apply_anti_inflation_guardrail(
     raw_eval: RawMatchingEvaluation,
     facts: dict[str, Any],
 ) -> tuple[RawMatchingEvaluation, list[str]]:
-    """Deterministic Harness anti-inflation guardrail preventing sycophantic education or boilerplate score inflation."""
+    """Deterministic Harness anti-inflation guardrail with fair 3-tier STEM major differentiation."""
     notes: list[str] = []
     updated_dims = []
     tier = facts["school_tier"]
@@ -259,19 +308,23 @@ def _apply_anti_inflation_guardrail(
     has_creds = facts["has_hard_credentials"]
     is_ordinary_school = tier in ("普通院校", "未识别")
 
-    # Compute deterministic ceiling for 教育与基础素质 when objective facts clearly do not support high marks
+    # Compute deterministic ceiling for 教育与基础素质 across 3 fair major tiers
     edu_cap: float | None = None
     edu_cap_reason = ""
+    maj_str = "、".join(facts["majors"][:2]) or "未注明专业"
     if jd_min_rank > 0 and 0 < edu_rank < jd_min_rank:
         edu_cap = 4.5
         edu_cap_reason = f"学历({facts['education_level']})低于岗位要求，上限封顶 4.5"
-    elif facts["jd_prefers_cs_or_elite"] and is_ordinary_school and edu_rank <= 2 and major_fit == "non_core" and not has_creds:
-        edu_cap = 5.5
-        maj_str = "、".join(facts["majors"][:2]) or "非核心专业"
-        edu_cap_reason = f"普通院校本科+非核心对口专业({maj_str})且无硬核学术/开源背书，教育维度封顶 5.5"
-    elif facts["jd_prefers_cs_or_elite"] and is_ordinary_school and edu_rank == 2 and major_fit == "core" and not has_creds:
-        edu_cap = 6.8
-        edu_cap_reason = "普通院校本科对口专业且无学术/竞赛背书，教育维度封顶 6.8"
+    elif facts["jd_prefers_cs_or_elite"] and is_ordinary_school and edu_rank <= 2 and not has_creds:
+        if major_fit == "non_stem":
+            edu_cap = 5.0
+            edu_cap_reason = f"普通院校本科+非理工跨专业({maj_str})且无学术/开源背书，教育维度封顶 5.0"
+        elif major_fit == "stem_adjacent":
+            edu_cap = 6.0
+            edu_cap_reason = f"普通院校本科+理工科跨专业({maj_str})认可一定数理工程基础但非核心CS/数学专业，教育维度封顶 6.0"
+        elif major_fit == "core":
+            edu_cap = 6.8
+            edu_cap_reason = f"普通院校本科核心对口专业({maj_str})且无学术/竞赛背书，教育维度封顶 6.8"
 
     med_or_high_flags = sum(1 for rf in (raw_eval.red_flags or []) if rf.severity in ("medium", "high"))
     bonus_cap: float | None = None
@@ -283,14 +336,19 @@ def _apply_anti_inflation_guardrail(
         sc100 = float(dim.score_100) if dim.score_100 > 0 else round(sc * 10.0, 1)
         reasoning = dim.reasoning
 
-        if dim.dimension == "教育与基础素质" and edu_cap is not None and sc > edu_cap:
-            sc = edu_cap
-            sc100 = round(edu_cap * 10.0, 1)
-            # Strip sycophantic non-core major spin if LLM still emitted it
-            reasoning = re.sub(r"[^，。；]*对多模态[^，。；]*加成[，；。]?", "", reasoning).strip()
-            if not reasoning:
-                reasoning = f"{facts['education_level']}学历（{tier}，专业：{'、'.join(facts['majors']) or '未注明'}），非核心对口专业且缺少竞赛/论文背书。"
-            notes.append(f"教育维度防通胀校准 -> {edu_cap:.1f}（{edu_cap_reason}）")
+        if dim.dimension == "教育与基础素质":
+            cleaned_reasoning = re.sub(r"[^，。；]*对多模态[^，。；]*加成[，；。]?", "", reasoning).strip()
+            if edu_cap is not None and sc > edu_cap:
+                sc = edu_cap
+                sc100 = round(edu_cap * 10.0, 1)
+                reasoning = cleaned_reasoning or (
+                    f"{facts['education_level']}学历（{tier}，专业：{maj_str}），具备一定理工科基础但非核心 CS/AI 对口专业。"
+                    if major_fit == "stem_adjacent"
+                    else f"{facts['education_level']}学历（{tier}，专业：{maj_str}），非核心对口专业且缺少竞赛/论文背书。"
+                )
+                notes.append(f"教育维度防通胀校准 -> {edu_cap:.1f}（{edu_cap_reason}）")
+            elif cleaned_reasoning != reasoning:
+                reasoning = cleaned_reasoning or reasoning
         elif dim.dimension == "加分项与成长潜力" and bonus_cap is not None and sc > bonus_cap:
             sc = bonus_cap
             sc100 = round(bonus_cap * 10.0, 1)
@@ -317,8 +375,9 @@ def _node_match_and_score(state: ScreeningState) -> ScreeningState:
 
     fact_audit = _audit_objective_candidate_facts(jd, resume, state["raw_jd_text"], raw_resume)
     major_fit_cn = {
-        "core": "核心对口理工专业",
-        "non_core": "非核心/边缘专业（严禁牵强解释为对 AI/多模态有加成！）",
+        "core": "核心强对口理工/数理专业（计算机/AI/软件/数学/统计/物理/电子自动化等，正面认可）",
+        "stem_adjacent": "其他理工科跨专业（认可一定数理/工程基础，客观给 5.2–6.0 基础分；但非核心 CS/AI 专业，严禁硬夸「对多模态有加成」）",
+        "non_stem": "非理工跨专业（无明显专业加成，客观按实际学历和硬核实绩给分）",
         "unknown": "专业未注明",
     }[fact_audit["major_fit"]]
     fact_audit_xml = (

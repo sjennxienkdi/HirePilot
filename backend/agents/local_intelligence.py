@@ -853,33 +853,56 @@ def demo_match_and_score(
         1,
     )
 
-    # 4. Education & Fundamentals (strictly calibrated by school tier + major fit + degree — zero sycophantic inflation!)
+    # 4. Education & Fundamentals (fair 3-tier STEM calibration: core CS/Math/Physics > STEM-adjacent > non-STEM)
     from backend.services.hard_filter import detect_university_info
 
     uni_info = detect_university_info(resume.model_dump(), raw_resume_text)
     uni_tier = uni_info.get("school_tier") or "未识别"
     majors_blob = " ".join(str(e.major or "") for e in (resume.education or [])).lower()
-    is_core_cs_major = any(
+    is_core_stem = any(
         k in majors_blob
-        for k in ("计算机", "软件", "人工智能", "数据科学", "自动化", "数学", "统计", "电子信息", "通信", "物理", "核工程")
+        for k in (
+            "计算机", "软件", "人工智能", "数据科学", "自动化", "数学", "统计", "信息与计算",
+            "电子信息", "微电子", "集成电路", "通信", "物理", "核工程", "控制", "机器人",
+        )
     )
-    has_explicit_non_core_major = bool(majors_blob.strip()) and not is_core_cs_major
+    is_stem_adjacent = (not is_core_stem) and any(
+        k in majors_blob
+        for k in ("数字媒体技术", "机械", "电气", "测控", "材料", "光电", "力学", "工业工程", "物联网", "化工", "工程", "理工", "技术")
+    )
+    is_non_stem = bool(majors_blob.strip()) and (not is_core_stem) and (not is_stem_adjacent)
+
     if resume.education_level == "博士":
         edu_base = 92.0 if uni_tier in ("985", "海外名校") else 84.0
     elif resume.education_level == "硕士":
         if uni_tier in ("985", "海外名校"):
-            edu_base = 88.0 if not has_explicit_non_core_major else 76.0
+            edu_base = 88.0 if not is_non_stem else 74.0
+            if is_stem_adjacent:
+                edu_base = 82.0
         elif uni_tier == "211":
-            edu_base = 82.0 if not has_explicit_non_core_major else 72.0
+            edu_base = 82.0 if not is_non_stem else 68.0
+            if is_stem_adjacent:
+                edu_base = 76.0
         else:
-            edu_base = 74.0 if not has_explicit_non_core_major else 62.0
+            edu_base = 74.0 if not is_non_stem else 58.0
+            if is_stem_adjacent:
+                edu_base = 67.0
     elif resume.education_level == "本科":
         if uni_tier in ("985", "海外名校"):
-            edu_base = 82.0 if not has_explicit_non_core_major else 70.0
+            edu_base = 82.0 if not is_non_stem else 66.0
+            if is_stem_adjacent:
+                edu_base = 75.0
         elif uni_tier == "211":
-            edu_base = 76.0 if not has_explicit_non_core_major else 64.0
+            edu_base = 76.0 if not is_non_stem else 60.0
+            if is_stem_adjacent:
+                edu_base = 69.0
         else:
-            edu_base = 52.0 if has_explicit_non_core_major else 65.0
+            if is_non_stem:
+                edu_base = 46.0
+            elif is_stem_adjacent:
+                edu_base = 56.0
+            else:
+                edu_base = 65.0
     elif resume.education_level == "大专":
         edu_base = 44.0
     else:
