@@ -121,33 +121,49 @@ export function DashboardView({
 
   return (
     <div className="space-y-6">
-      {/* Hero Banner */}
-      <div className="relative overflow-hidden rounded-2xl border border-slate-200/80 bg-gradient-to-br from-white via-brand-50/40 to-indigo-50/60 p-6 shadow-soft">
-        <div className="flex flex-col gap-5 lg:flex-row lg:items-center lg:justify-between">
-          <div className="max-w-2xl space-y-2">
-            <div className="inline-flex items-center gap-2 rounded-full bg-white/90 px-3 py-1 text-xs font-semibold text-brand-700 shadow-sm ring-1 ring-brand-200/70">
-              <Sparkles className="h-3.5 w-3.5 shrink-0" />
-              智能简历证据核验 · 定制出题 · 拟人模拟面试 · 飞书协同
+      {/* Flagship Executive AI Hero Banner */}
+      <div className="hero-mesh relative overflow-hidden rounded-3xl p-6 text-white shadow-card ring-1 ring-white/10 lg:p-7">
+        <div className="hero-grid pointer-events-none absolute inset-0 opacity-70" />
+        <div className="relative flex flex-col gap-5 lg:flex-row lg:items-center lg:justify-between">
+          <div className="max-w-2xl space-y-3">
+            <div className="inline-flex items-center gap-2 rounded-full bg-white/10 px-3.5 py-1 text-xs font-semibold text-sky-200 backdrop-blur-md ring-1 ring-white/15">
+              <Sparkles className="h-3.5 w-3.5 shrink-0 text-sky-300" />
+              LangGraph 多智能体 · Harness 防通胀治理 · 飞书 36 工具自然语言闭环
             </div>
-            <h1 className="text-2xl font-bold tracking-tight text-slate-900">
+            <h1 className="text-2xl font-extrabold tracking-tight text-white lg:text-3xl">
               HirePilot AI 智能招聘工作台
             </h1>
-            <p className="text-sm leading-relaxed text-slate-600">
-              面向研发线与职能线的全链路智能招聘助手：支持批量解析 PDF/Word 简历、原文证据链打分（0–10）、自反思定制面试题库（≥10道）、多性格拟人语音模拟面试与飞书实时审批协同。
+            <p className="text-sm leading-relaxed text-slate-300">
+              面向研发线与职能线的全链路智能招聘 Agent 平台：打通结构化硬门槛初筛、跨行业防通胀证据链打分、五段式自反思题本与必问题、独立免登录语音 AI 初面（含明显漏洞礼貌核实与逐字文字稿）以及飞书实时协同。
             </p>
+            <div className="flex flex-wrap gap-2 pt-1 text-[11px] font-medium text-slate-200">
+              {[
+                '⚡ 飞书两阶段极速出卡',
+                '🛡️ 原文核验 & 防通胀校准',
+                '🎙️ 独立语音初面 + 漏洞核实',
+                '📊 22 列多维表格原地维护',
+              ].map((tag) => (
+                <span
+                  key={tag}
+                  className="rounded-lg bg-white/[0.08] px-2.5 py-1 backdrop-blur-sm ring-1 ring-white/10"
+                >
+                  {tag}
+                </span>
+              ))}
+            </div>
           </div>
           <div className="flex flex-wrap items-center gap-2.5 lg:shrink-0">
             <button
               onClick={handleSeed}
               disabled={seeding || loading}
-              className="inline-flex items-center gap-2 whitespace-nowrap rounded-xl bg-brand-500 px-4 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:bg-brand-600 disabled:opacity-60"
+              className="inline-flex items-center gap-2 whitespace-nowrap rounded-xl bg-white px-4 py-2.5 text-sm font-bold text-slate-900 shadow-lg shadow-slate-950/25 transition hover:bg-sky-50 disabled:opacity-60"
             >
-              {seeding ? <Loader2 className="h-4 w-4 animate-spin" /> : <Sparkles className="h-4 w-4" />}
+              {seeding ? <Loader2 className="h-4 w-4 animate-spin" /> : <Sparkles className="h-4 w-4 text-brand-600" />}
               一键加载示范包（含核聚变岗 · 5 JD）
             </button>
             <button
               onClick={() => onNavigate('screening')}
-              className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-sm font-medium text-slate-700 shadow-sm transition hover:bg-slate-50"
+              className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-xl bg-white/10 px-4 py-2.5 text-sm font-semibold text-white backdrop-blur-md ring-1 ring-white/20 transition hover:bg-white/20"
             >
               进入智能筛选
               <ArrowRight className="h-4 w-4" />
@@ -156,52 +172,57 @@ export function DashboardView({
         </div>
       </div>
 
-      {/* KPI Cards */}
+      {/* Elevated KPI Cards */}
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
         {[
           {
             label: '已解析入库简历',
             value: metrics?.total_candidates ?? 0,
-            sub: `${metrics?.total_jds ?? 0} 个在招岗位 · ${talentStats?.indexed_candidates ?? 0} 位去重人才 · ${talentStats?.indexed_projects ?? talentStats?.indexed_chunks ?? 0} 段项目经历`,
+            sub: `${metrics?.total_jds ?? 0} 个岗位 · ${talentStats?.indexed_candidates ?? 0} 位去重人才 · ${talentStats?.indexed_projects ?? talentStats?.indexed_chunks ?? 0} 段项目经历`,
             icon: Users,
-            accent: 'text-brand-600 bg-brand-50',
+            iconBg: 'from-brand-500 to-indigo-600 shadow-brand-500/25',
+            barBg: 'from-brand-500 to-indigo-500',
           },
           {
             label: '建议推进面试',
             value: metrics?.recommended_candidates ?? 0,
             sub: `平均匹配分 ${metrics?.avg_match_score ?? 0} / 10 · 已推进 ${metrics?.advanced_candidates ?? 0} 人`,
             icon: CheckCircle2,
-            accent: 'text-emerald-600 bg-emerald-50',
+            iconBg: 'from-emerald-500 to-teal-600 shadow-emerald-500/25',
+            barBg: 'from-emerald-500 to-teal-500',
           },
           {
             label: '原文证据核验率',
             value: `${metrics?.avg_grounding_rate ?? 0}%`,
-            sub: '每项打分锚定简历原文 · 防幻觉确定性校准',
+            sub: '每项打分锚定简历原文 · 防幻觉防通胀校准',
             icon: ShieldCheck,
-            accent: 'text-violet-600 bg-violet-50',
+            iconBg: 'from-violet-500 to-purple-600 shadow-violet-500/25',
+            barBg: 'from-violet-500 to-purple-500',
           },
           {
             label: 'AI 面试 & 飞书协同',
             value: `${metrics?.total_interviews ?? 0} / ${metrics?.feishu_events_count ?? 0}`,
-            sub: '模拟面试场次 / 飞书卡片与多维表格事件',
+            sub: '独立 AI 初面场次 / 飞书卡片与多维表格事件',
             icon: Send,
-            accent: 'text-amber-600 bg-amber-50',
+            iconBg: 'from-amber-500 to-orange-500 shadow-amber-500/25',
+            barBg: 'from-amber-400 to-orange-500',
           },
         ].map((card) => (
           <div
             key={card.label}
-            className="rounded-2xl border border-slate-200/80 bg-white p-5 shadow-soft transition hover:border-slate-300/80"
+            className="group relative overflow-hidden rounded-2xl border border-slate-200/80 bg-white p-5 shadow-soft transition-all duration-200 hover:-translate-y-0.5 hover:border-slate-300/80 hover:shadow-card"
           >
+            <div className={`absolute inset-x-0 top-0 h-1 bg-gradient-to-r ${card.barBg} opacity-80`} />
             <div className="flex items-start justify-between">
               <div>
-                <p className="text-xs font-medium text-slate-500">{card.label}</p>
-                <p className="mt-2 text-2xl font-bold tabular-nums text-slate-900">{card.value}</p>
+                <p className="text-xs font-semibold text-slate-500">{card.label}</p>
+                <p className="mt-2 text-3xl font-extrabold tracking-tight tabular-nums text-slate-900">{card.value}</p>
               </div>
-              <div className={`rounded-xl p-2.5 ${card.accent}`}>
+              <div className={`rounded-xl bg-gradient-to-br p-2.5 text-white shadow-md ${card.iconBg}`}>
                 <card.icon className="h-5 w-5" />
               </div>
             </div>
-            <p className="mt-3 text-xs text-slate-500">{card.sub}</p>
+            <p className="mt-3 text-xs leading-relaxed text-slate-500">{card.sub}</p>
           </div>
         ))}
       </div>

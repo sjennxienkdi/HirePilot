@@ -1,6 +1,6 @@
 # 核心技术挑战与工程解决方案（交付物 5）
 
-本文档复盘 HirePilot AI 从原型到真实飞书、真实大模型与真实语音全链路跑通期间，暴露并攻克的 **8 大核心工程难题** 及对应落地架构。
+本文档复盘 HirePilot AI 从原型到真实飞书、真实大模型与真实语音全链路跑通期间，暴露并攻克的 **9 大核心工程难题** 及对应落地架构。
 
 ---
 
@@ -89,3 +89,15 @@
 - **工程解决方案**（[Dockerfile](file:///d:/workspace/面试系统2/Dockerfile) + [docker-compose.yml](file:///d:/workspace/面试系统2/docker-compose.yml) + [security.py](file:///d:/workspace/面试系统2/backend/core/security.py)）：
   1. **多阶段瘦身镜像与热配置持久化**：`node:20-alpine` 编译 React SPA + `python:3.11-slim` 运行后端，挂载 `./data:/app/data` 持久化 SQLite、简历原件、TTS 缓存与 Web 端热保存的 `runtime.env`，内置纯 Python 健康检查探针与 `host.docker.internal` 宿主机模型直连；
   2. **安全零妥协的本地 Docker 门禁**：`docker-compose.yml` 默认仅发布宿主机回环端口 `127.0.0.1:8000:8000`；服务端引入不可由 Web 修改的 `ALLOW_LOCAL_DOCKER_NO_AUTH`（代码默认 `false`），仅在显式开启且来源为 RFC-1918/回环内网桥接 IP 时免 Token 放行——**公网 IP 仍一律 403 拦截，且一旦配置了 `API_ACCESS_TOKEN` 立即强制 Bearer/X-API-Key 鉴权**，并编写了完整安全回归单元测试验证。
+
+---
+
+## 挑战九：飞书简历深度解析到卡片返回耗时过长（~130 秒 → 24.5 秒，提速 5.3 倍）
+
+- **现象与根因**：在真实大模型端到端测试中，通过 SQLite `HarnessStepTrace` 逐节点剖析耗时，发现单份简历从飞书确认岗位到弹出初筛审批卡片平均耗时 **~118–130 秒**：其中 `parse_resume`（15–19s）+ `evidence_matcher`（19–35s）仅占 ~35%，而串行等待 **`question_generator`（48–67s）+ `question_critic`（7–14s）占了 65%（约 75 秒）**，叠加同步上传飞书云盘原件、同步写多维表格与 Agent 终轮长文总结，导致 HR 等待体验漫长。
+- **工程解决方案（4 层并发与渐进式交付架构）**（[screening_graph.py](file:///d:/workspace/面试系统2/backend/agents/screening_graph.py) + [feishu_ws.py](file:///d:/workspace/面试系统2/backend/services/feishu_ws.py) + [feishu.py](file:///d:/workspace/面试系统2/backend/services/feishu.py)）：
+  1. **并发预解析单飞缓存（Single-Flight Speculative Parse）**：飞书收到简历并弹出「下拉选岗卡片」的瞬间，后台立即启动 `prefetch_parsed_resume()`；利用 HR 阅读选岗卡片的 5–15 秒窗口完成简历结构化解析并缓存，选岗确认后 `parse_resume_agent` 直接 **`1ms` 命中缓存**；
+  2. **并行上传飞书云盘原件**：在调用打分模型前即并发把原始 PDF/DOCX 上传至飞书云盘，与 LLM 耗时 100% 重叠（`0s` 额外阻塞）；
+  3. **两阶段极速出卡 + 后台异步出题原地 `PATCH` 刷新**：Phase 1 跑完解析与跨行业防通胀打分后**立刻发出完整审批卡片**（标注「⏳ 12 题后台生成中」），HR 立即查看评分、原文证据链、原件链接并可操作推进/淘汰；Phase 2 在独立后台线程池完成 12 题生成、Critic 自反思与多维表格同步后，合并保留期间 HR 补充的自定义必问题，并调用 `patch_im_card()` 原地把已发卡片刷新为「✅ 12 题已就绪」（若 HR 在出题完成前即点云文档/AI 初面，`ensure_candidate_questions_ready()` 自动衔接等待后台事件，零重复调模型）；
+  4. **Prompt 精炼输出预算**：为 `resume_parser v2.4` 与 `question_generator v3.1` 设定精炼字数预算并压缩出题上下文，后台出题自身亦提速 ~30%。
+- **实测效果**：同一份真实简历在真实大模型下，飞书选岗确认后出卡时间从 **~130 秒降至 `24.5 秒`（提速 5.3 倍）**，彻底消除等待卡顿感。

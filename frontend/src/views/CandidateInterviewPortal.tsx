@@ -286,76 +286,83 @@ export function CandidateInterviewPortal({ inviteToken }: { inviteToken: string 
   // Welcome lobby before candidate clicks "开始初面"
   if (!started && session.status !== 'completed') {
     return (
-      <div className="flex min-h-screen items-center justify-center bg-gradient-to-br from-slate-50 via-white to-brand-50/50 p-6">
-        <div className="w-full max-w-lg rounded-3xl border border-slate-200/80 bg-white p-8 shadow-xl">
-          <div className="flex items-center gap-3">
-            <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-gradient-to-br from-brand-500 to-indigo-600 text-white shadow-md">
-              <Sparkles className="h-6 w-6" />
+      <div className="app-canvas flex min-h-screen items-center justify-center p-6">
+        <div className="animate-fade-in w-full max-w-lg overflow-hidden rounded-3xl border border-slate-200/80 bg-white shadow-card">
+          <div className="hero-mesh relative px-8 py-6 text-white">
+            <div className="hero-grid pointer-events-none absolute inset-0 opacity-60" />
+            <div className="relative flex items-center gap-3.5">
+              <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-white/15 text-white backdrop-blur-md ring-1 ring-white/20">
+                <Sparkles className="h-6 w-6 text-sky-300" />
+              </div>
+              <div>
+                <span className="inline-flex items-center rounded-full bg-white/15 px-2.5 py-0.5 text-[11px] font-semibold text-sky-200 ring-1 ring-white/15">
+                  HirePilot 线上 AI 初面邀请
+                </span>
+                <h1 className="mt-1 text-xl font-extrabold tracking-tight text-white">{session.jd_title}</h1>
+              </div>
             </div>
-            <div>
-              <span className="inline-flex items-center rounded-full bg-brand-50 px-2.5 py-0.5 text-[11px] font-semibold text-brand-700">
-                线上 AI 初面邀请
+          </div>
+
+          <div className="p-8">
+            <div className="rounded-2xl border border-slate-200/70 bg-slate-50/70 p-4 text-sm text-slate-700">
+              <p className="font-bold text-slate-900">{session.candidate_name}，你好呀！</p>
+              <p className="mt-1.5 text-xs leading-relaxed text-slate-600">
+                本次初面由 <strong>{session.persona_name}</strong>（{session.persona_title}）主持，
+                共 <strong>{session.max_turns} 轮轻松问答</strong>，预计耗时 10–15 分钟，支持<strong>语音播报 + 语音/文字作答</strong>。
+              </p>
+              <div className="mt-3.5 grid grid-cols-2 gap-2 text-[11px] font-medium text-slate-700">
+                {['1. 简短自我介绍', '2. 最近项目交流', '3. 岗位相关技能问答', '4. 协作习惯与求职期待'].map((step) => (
+                  <div key={step} className="rounded-xl bg-white px-3 py-2 shadow-xs ring-1 ring-slate-200/70">
+                    {step}
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            <label className="mt-5 flex cursor-pointer items-center justify-between rounded-2xl border border-slate-200/90 bg-white px-4 py-3 text-xs text-slate-700 transition hover:border-brand-300">
+              <span className="inline-flex items-center gap-2 font-medium">
+                <Volume2 className="h-4 w-4 text-brand-600" />
+                开启面试官拟人语音播报（推荐，体验更自然）
               </span>
-              <h1 className="mt-1 text-xl font-bold text-slate-900">{session.jd_title}</h1>
-            </div>
-          </div>
+              <input
+                type="checkbox"
+                checked={ttsEnabled}
+                onChange={(e) => setTtsEnabled(e.target.checked)}
+                className="rounded border-slate-300 text-brand-600"
+              />
+            </label>
 
-          <div className="mt-6 rounded-2xl border border-slate-100 bg-slate-50/70 p-4 text-sm text-slate-700">
-            <p className="font-semibold text-slate-900">{session.candidate_name}，你好呀！</p>
-            <p className="mt-1.5 text-xs leading-relaxed text-slate-600">
-              本次初面由 <strong>{session.persona_name}</strong>（{session.persona_title}）主持，
-              共 <strong>{session.max_turns} 轮轻松问答</strong>，预计耗时 10–15 分钟，支持<strong>语音播报 + 语音/文字作答</strong>。
+            <button
+              type="button"
+              onClick={handleEnterRoom}
+              className="mt-6 flex w-full items-center justify-center gap-2 rounded-2xl bg-gradient-to-r from-brand-600 to-indigo-600 py-3.5 text-sm font-bold text-white shadow-lg shadow-brand-500/25 transition hover:from-brand-700 hover:to-indigo-700"
+            >
+              <Mic className="h-4 w-4" />
+              准备好了，开始 AI 初面
+            </button>
+            <p className="mt-3.5 text-center text-[11px] text-slate-400">
+              本次对话仅用于当前岗位初面评估，您可像平时聊天一样自然作答，无需紧张。
             </p>
-            <div className="mt-3 grid grid-cols-2 gap-2 text-[11px] text-slate-600">
-              <div className="rounded-lg bg-white px-2.5 py-1.5 ring-1 ring-slate-200/70">1. 简短自我介绍</div>
-              <div className="rounded-lg bg-white px-2.5 py-1.5 ring-1 ring-slate-200/70">2. 最近项目交流</div>
-              <div className="rounded-lg bg-white px-2.5 py-1.5 ring-1 ring-slate-200/70">3. 岗位相关技能问答</div>
-              <div className="rounded-lg bg-white px-2.5 py-1.5 ring-1 ring-slate-200/70">4. 协作习惯与求职期待</div>
-            </div>
           </div>
-
-          <label className="mt-5 flex cursor-pointer items-center justify-between rounded-xl border border-slate-200 px-4 py-3 text-xs text-slate-700">
-            <span className="inline-flex items-center gap-2 font-medium">
-              <Volume2 className="h-4 w-4 text-brand-600" />
-              开启面试官拟人语音播报（推荐，体验更自然）
-            </span>
-            <input
-              type="checkbox"
-              checked={ttsEnabled}
-              onChange={(e) => setTtsEnabled(e.target.checked)}
-              className="rounded border-slate-300 text-brand-600"
-            />
-          </label>
-
-          <button
-            type="button"
-            onClick={handleEnterRoom}
-            className="mt-6 flex w-full items-center justify-center gap-2 rounded-2xl bg-brand-600 py-3.5 text-sm font-semibold text-white shadow-md transition hover:bg-brand-700"
-          >
-            <Mic className="h-4 w-4" />
-            准备好了，开始 AI 初面
-          </button>
-          <p className="mt-3 text-center text-[11px] text-slate-400">
-            本次对话仅用于当前岗位初面评估，您可像平时聊天一样自然作答，无需紧张。
-          </p>
         </div>
       </div>
     );
   }
 
   return (
-    <div className="flex min-h-screen flex-col bg-slate-50">
-      {/* Clean Top Bar (Zero HR navigation!) */}
-      <header className="sticky top-0 z-10 border-b border-slate-200/80 bg-white/95 px-4 py-3 backdrop-blur">
+    <div className="app-canvas flex min-h-screen flex-col">
+      {/* Clean Glass Top Bar (Zero HR navigation!) */}
+      <header className="sticky top-0 z-10 border-b border-slate-200/70 bg-white/85 px-4 py-3 backdrop-blur-md">
         <div className="mx-auto flex max-w-3xl items-center justify-between gap-4">
           <div className="flex items-center gap-3">
-            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-brand-500 to-indigo-600 text-white">
+            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl bg-gradient-to-br from-brand-500 to-indigo-600 text-white shadow-md shadow-brand-500/20">
               <Sparkles className="h-5 w-5" />
             </div>
             <div className="min-w-0">
               <div className="flex items-center gap-2">
                 <h1 className="truncate text-sm font-bold text-slate-900">{session.persona_name}</h1>
-                <span className="rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-700">
+                <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 ring-1 ring-emerald-200/70">
+                  <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
                   {session.status === 'completed' ? '已完成' : isSpeaking ? '播报中…' : '在线交流'}
                 </span>
               </div>
@@ -367,9 +374,9 @@ export function CandidateInterviewPortal({ inviteToken }: { inviteToken: string 
 
           <div className="flex items-center gap-2.5">
             <div className="hidden items-center gap-2 sm:flex">
-              <div className="h-2 w-24 overflow-hidden rounded-full bg-slate-100">
+              <div className="h-2 w-28 overflow-hidden rounded-full bg-slate-200/70">
                 <div
-                  className="h-full rounded-full bg-brand-500 transition-all"
+                  className="h-full rounded-full bg-gradient-to-r from-brand-500 to-indigo-500 transition-all duration-300"
                   style={{ width: `${progressPct}%` }}
                 />
               </div>
@@ -435,10 +442,10 @@ export function CandidateInterviewPortal({ inviteToken }: { inviteToken: string 
                   )}
                 </div>
                 <div
-                  className={`max-w-[85%] rounded-2xl px-4 py-3 text-sm leading-relaxed shadow-sm ${
+                  className={`max-w-[85%] rounded-2xl px-4 py-3.5 text-sm leading-relaxed ${
                     isAi
-                      ? 'rounded-tl-sm border border-slate-200/80 bg-white text-slate-800'
-                      : 'rounded-tr-sm bg-brand-600 text-white'
+                      ? 'rounded-tl-sm border border-slate-200/80 bg-white text-slate-800 shadow-soft'
+                      : 'rounded-tr-sm bg-gradient-to-br from-brand-600 to-indigo-600 text-white shadow-md shadow-brand-500/20'
                   }`}
                 >
                   {m.content}
@@ -481,7 +488,7 @@ export function CandidateInterviewPortal({ inviteToken }: { inviteToken: string 
 
       {/* Input Composer */}
       {session.status !== 'completed' && (
-        <footer className="sticky bottom-0 border-t border-slate-200 bg-white px-4 py-3">
+        <footer className="sticky bottom-0 border-t border-slate-200/80 bg-white/90 px-4 py-3.5 backdrop-blur-md">
           <div className="mx-auto max-w-3xl">
             {(isListening || transcribing) && (
               <div className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-200 bg-rose-50/70 px-3 py-2 text-xs">
