@@ -3940,6 +3940,31 @@ def test_per_jd_hard_criteria_at_create_edit_feishu_card_and_agent(client: TestC
         )
         assert "本岗硬性门槛核验" in json.dumps(sc_card, ensure_ascii=False)
 
+        # Verify JD Selection Card uses Card JSON 2.0 `form` + `select_static` dropdown (not truncated buttons)
+        from backend.models.orm import PendingResumeUpload
+
+        pend_mock = PendingResumeUpload(
+            id="pend_test_dropdown",
+            filename="简历测试.pdf",
+            raw_text="测试简历",
+            candidate_preview_name="测试候选人",
+            ranked_jds_json="[]",
+            status="pending",
+        )
+        sel_card = feishu_mod.build_jd_selection_card(
+            pend_mock,
+            [
+                {"rank": 1, "jd_id": jd_id, "jd_title": "带硬门槛的后端岗位", "department": "", "match_score": 7.8, "match_pct": 78, "matched_skills": ["Python", "LangGraph"]},
+                {"rank": 2, "jd_id": new_jd_id, "jd_title": "飞书新建测试岗", "department": "AI部", "match_score": 7.1, "match_pct": 71, "matched_skills": ["Python"]},
+            ],
+            {"name": "测试候选人", "years_experience": 3, "skills": ["Python"]},
+        )
+        sel_str = json.dumps(sel_card, ensure_ascii=False)
+        assert '"tag": "form"' in sel_str
+        assert '"tag": "select_static"' in sel_str
+        assert '"name": "jd_id"' in sel_str
+        assert "（）" not in sel_str
+
 
 
 

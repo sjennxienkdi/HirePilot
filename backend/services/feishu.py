@@ -620,35 +620,25 @@ def build_jd_selection_card(
 
     rank_lines: list[str] = []
     for item in ranked_jds[:4]:
-        matched_s = "、".join((item.get("matched_skills") or [])[:4]) or "综合语义匹配"
+        dept = str(item.get("department") or "").strip()
+        dept_part = f"（{dept}）" if dept else ""
+        raw_skills = [str(s).strip() for s in (item.get("matched_skills") or []) if str(s).strip()]
+        clipped_skills = [_clip_card_text(s, 22) for s in raw_skills[:4]]
+        matched_s = "、".join(clipped_skills) or "综合语义匹配"
         rank_lines.append(
-            f"**{item['rank']}. {item['jd_title']}**（{item.get('department', '')}）\n"
+            f"**{item['rank']}. {item['jd_title']}**{dept_part}\n"
             f"   初估匹配度：**{float(item['match_score']):.1f} / 10（{int(item['match_pct'])}%）** · 命中：{matched_s}"
         )
 
     is_done = bool(operator_note)
-    btn_columns: list[dict[str, Any]] = []
-    for idx, item in enumerate(ranked_jds[:3]):
-        short_title = str(item["jd_title"])
-        if len(short_title) > 12:
-            short_title = short_title[:12] + "…"
-        btn_columns.append(
+    select_options: list[dict[str, Any]] = []
+    for item in ranked_jds[:10]:
+        title_str = _clip_card_text(str(item["jd_title"]), 26)
+        opt_label = f"{item['rank']}. {title_str}（{float(item['match_score']):.1f}/10 · {int(item['match_pct'])}%）"
+        select_options.append(
             {
-                "tag": "column",
-                "width": "auto",
-                "elements": [
-                    _make_callback_button(
-                        f"🎯 {item['rank']}. {short_title} ({int(item['match_pct'])}%)",
-                        btn_type="primary" if idx == 0 else "default",
-                        disabled=is_done,
-                        value={
-                            "action": "select_pending_jd",
-                            "pending_id": pending.id,
-                            "jd_id": item["jd_id"],
-                            "jd_title": item["jd_title"],
-                        },
-                    )
-                ],
+                "text": {"tag": "plain_text", "content": opt_label},
+                "value": str(item["jd_id"]),
             }
         )
 
@@ -666,42 +656,39 @@ def build_jd_selection_card(
     if operator_note:
         elements.append({"tag": "markdown", "content": operator_note})
 
-    if btn_columns:
+    if select_options and not is_done:
         elements.append(
             {
-                "tag": "column_set",
-                "flex_mode": "none",
-                "horizontal_spacing": "small",
-                "columns": btn_columns,
-            }
-        )
-
-    if len(ranked_jds) >= 4:
-        fourth = ranked_jds[3]
-        s4 = str(fourth["jd_title"])[:16]
-        elements.append(
-            {
-                "tag": "column_set",
-                "flex_mode": "none",
-                "horizontal_spacing": "small",
-                "columns": [
+                "tag": "form",
+                "name": "jd_selection_form",
+                "direction": "vertical",
+                "elements": [
                     {
-                        "tag": "column",
-                        "width": "auto",
-                        "elements": [
-                            _make_callback_button(
-                                f"🎯 4. {s4} ({int(fourth['match_pct'])}%)",
-                                btn_type="default",
-                                disabled=is_done,
-                                value={
+                        "tag": "select_static",
+                        "name": "jd_id",
+                        "required": True,
+                        "width": "fill",
+                        "initial_option": select_options[0]["value"],
+                        "placeholder": {"tag": "plain_text", "content": "请选择要投递评估的岗位"},
+                        "options": select_options,
+                    },
+                    {
+                        "tag": "button",
+                        "name": "submit_select_jd_btn",
+                        "text": {"tag": "plain_text", "content": "🎯 确认岗位并启动深度评估"},
+                        "type": "primary",
+                        "form_action_type": "submit",
+                        "behaviors": [
+                            {
+                                "type": "callback",
+                                "value": {
                                     "action": "select_pending_jd",
                                     "pending_id": pending.id,
-                                    "jd_id": fourth["jd_id"],
-                                    "jd_title": fourth["jd_title"],
+                                    "mode": "form",
                                 },
-                            )
+                            }
                         ],
-                    }
+                    },
                 ],
             }
         )
@@ -710,7 +697,7 @@ def build_jd_selection_card(
         {
             "tag": "markdown",
             "content": (
-                f"<font color='grey'>💡 可直接点击上方按钮，或回复「选第1个 / 按XX岗位筛」启动完整深度评估与 12 道自反思出题；"
+                f"<font color='grey'>💡 可在上方下拉框选择目标岗位并确认，或回复「选第1个 / 按XX岗位筛」启动完整深度评估与 12 道自反思出题；"
                 f"若要投递新岗位，直接发 JD 给我即可新建。· 暂存编号：{pending.id}</font>"
             ),
         }
@@ -726,7 +713,7 @@ def build_jd_selection_card(
                 "title": {"tag": "plain_text", "content": f"🎯 请确认简历投递岗位 · {cand_name}"},
                 "subtitle": {
                     "tag": "plain_text",
-                    "content": f"来源文件：{pending.filename} | 已为您按匹配度排序 Top {min(4, len(ranked_jds))} 岗位",
+                    "content": f"来源文件：{pending.filename} | 共匹配到 {len(ranked_jds)} 个在招岗位（按匹配度排序）",
                 },
             },
             "body": {"elements": elements},
@@ -4332,10 +4319,19 @@ def handle_card_callback(
     raw_event_chat_id = str(context_obj.get("open_chat_id") or body.get("open_chat_id") or "").strip()
     open_chat_id = raw_event_chat_id or settings.feishu_default_chat_id or ""
 
-    # Special card action 1: User clicked a JD option button on the Multi-JD Disambiguation Card!
+    # Special card action 1: User selected a JD from the Multi-JD Disambiguation Card (dropdown form OR legacy button)!
     if action == "select_pending_jd":
         pending_id = str(action_value.get("pending_id") or "").strip()
-        target_jd_id = str(action_value.get("jd_id") or "").strip()
+        form_val = (
+            (event.get("action") or {}).get("form_value")
+            or (body.get("action") or {}).get("form_value")
+            or {}
+        )
+        target_jd_id = str(
+            (form_val.get("jd_id") if isinstance(form_val, dict) else "")
+            or action_value.get("jd_id")
+            or ""
+        ).strip()
         pend = db.query(PendingResumeUpload).filter(PendingResumeUpload.id == pending_id).first()
         if not pend:
             return {"toast": {"type": "error", "content": "未找到该待筛选简历记录，请重新发送简历文件。"}}
@@ -4348,8 +4344,9 @@ def handle_card_callback(
             return {"toast": {"type": "warning", "content": f"岗位「{target_jd.title}」已暂停或已招满结束，请选择其他招聘中的岗位。"}}
 
         ranked = json.loads(pend.ranked_jds_json or "[]")
+        actor = _format_operator_display(operator)
         done_note = (
-            f"✅ **已由 {operator} 确认投递岗位为「{target_jd.title}」**（{_now_cn_str()}）\n"
+            f"✅ **已由 {actor} 确认投递岗位为「{target_jd.title}」**（{_now_cn_str()}）\n"
             f"正在执行 LangGraph 深度评估、原文证据核验、12 道自反思出题与多维表格同步，结果卡片即将送达..."
         )
         updated_card = build_jd_selection_card(pend, ranked, operator_note=done_note)["card"]

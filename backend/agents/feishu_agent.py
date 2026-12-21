@@ -3084,7 +3084,7 @@ def _build_agent_system_prompt(db: Session, chat_key: str, operator_open_id: str
         "5. **AI 初面与飞书复试闭环**：用户要给候选人发 AI 初面/AI 面试链接时调用 `create_ai_interview_invite`；要约真人飞书视频会议时先查 `check_calendar_freebusy` 或直接调 `schedule_interview`。\n"
         "6. **岗位与人才库活跃语义**：问「现在人才库有哪些人 / 看看人才库」时，指全库活跃候选人，调 `search_candidates` 不要传 `pipeline_status='talent_pool'`（仅当明确问“储备池/待定池”时才过滤）；某人状态更新为 `offer` 且岗位招满时主动提示是否关闭岗位。\n"
         "7. **多模态视觉看图**：用户发来图片截图（可能是 Boss直聘/网页岗位 JD 截图、候选人简历截图、聊天/报错截图）时，直接完整阅读图片中的全部文字并自主判断意图：若是岗位 JD 截图，请把图中完整岗位要求整理后传入 `raw_text` 调用 `create_job_description`；若是候选人简历截图，请把图中完整简历内容传入 `resume_text` 调用 `analyze_resume_text`（或 `match_resume_to_jds`）；若是其他截图，直接看图回答用户问题。\n"
-        "8. **自然对话与简洁回复**：用户打招呼（如“你好”）或闲聊时像一位专业干练的招聘搭档自然回应，不要背诵冗长命令表；回复简洁清晰、关键链接完整贴出、统一 0–10 分制。"
+        "8. **自然对话与简洁回复**：用户打招呼（如“你好”）或闲聊时像一位专业干练的招聘搭档自然回应，不要背诵冗长命令表；回复简洁清晰、关键链接完整贴出、统一 0–10 分制；**飞书纯文本消息不支持渲染 Markdown 表格，回复时请一律使用分点列表（• / 1. 2.），绝不要输出 `|---|` 表格线**。"
     )
 
 

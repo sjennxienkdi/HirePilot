@@ -221,8 +221,8 @@ def stage_pending_resume_for_jd_selection(
     mode: str = "live",
     event_id: str = "",
 ) -> dict[str, Any]:
-    """Pre-match a resume against all JDs, stage it in SQLite, and ask HR to pick a JD via Card JSON 2.0."""
-    rank_res = rank_jds_for_resume(db, raw_text, filename, top_k=4)
+    """Pre-match a resume against all active JDs, stage it in SQLite, and ask HR to pick a JD via Card JSON 2.0."""
+    rank_res = rank_jds_for_resume(db, raw_text, filename, top_k=10)
     preview = rank_res["candidate_preview"]
     ranked_jds = rank_res["ranked_jds"]
 
