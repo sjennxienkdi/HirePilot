@@ -303,7 +303,7 @@ export function ScreeningView({
   const [batchUpdating, setBatchUpdating] = useState(false);
 
   // Structured Hard-Criteria Filter state (years / degree / 985·211 / skills / score / city)
-  const [hardFilterOpen, setHardFilterOpen] = useState(false);
+  const [hardFilterOpen, setHardFilterOpen] = useState(true);
   const [hfMinYears, setHfMinYears] = useState<string>('');
   const [hfMinEdu, setHfMinEdu] = useState<'any' | 'college' | 'bachelor' | 'master' | 'phd'>('any');
   const [hfSchoolTier, setHfSchoolTier] = useState<'any' | '985' | '211' | 'top_global'>('any');
@@ -1624,90 +1624,18 @@ export function ScreeningView({
                 </span>
               ) : (
                 <span className="hidden text-[11px] text-slate-400 sm:inline">
-                  工作经验 · 本硕学历 · 985/211/海外名校 · 必备技能 · 一键淘汰
+                  按条件自由组合：工作年限 · 学历 · 院校层次 · 必备技能 · 匹配分 · 城市
                 </span>
               )}
-              <div className="flex flex-wrap items-center gap-1.5">
+              {activeJd && (
                 <button
                   type="button"
-                  onClick={() => {
-                    setHardFilterOpen(true);
-                    setHfMinEdu(hfMinEdu === 'bachelor' ? 'any' : 'bachelor');
-                  }}
-                  className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium transition ${
-                    hfMinEdu === 'bachelor'
-                      ? 'bg-brand-600 text-white'
-                      : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-                  }`}
+                  onClick={applyJdHardDefaults}
+                  className="rounded-full bg-violet-50 px-2.5 py-0.5 text-[11px] font-semibold text-violet-700 ring-1 ring-violet-200 transition hover:bg-violet-100"
                 >
-                  本科及以上
+                  按当前 JD 自动填入门槛
                 </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setHardFilterOpen(true);
-                    setHfMinEdu(hfMinEdu === 'master' ? 'any' : 'master');
-                  }}
-                  className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium transition ${
-                    hfMinEdu === 'master'
-                      ? 'bg-brand-600 text-white'
-                      : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-                  }`}
-                >
-                  硕士及以上
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setHardFilterOpen(true);
-                    setHfSchoolTier(hfSchoolTier === '211' ? 'any' : '211');
-                  }}
-                  className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium transition ${
-                    hfSchoolTier === '211'
-                      ? 'bg-indigo-600 text-white'
-                      : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-                  }`}
-                >
-                  985 / 211
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setHardFilterOpen(true);
-                    setHfSchoolTier(hfSchoolTier === '985' ? 'any' : '985');
-                  }}
-                  className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium transition ${
-                    hfSchoolTier === '985'
-                      ? 'bg-amber-600 text-white'
-                      : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-                  }`}
-                >
-                  仅 985
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setHardFilterOpen(true);
-                    setHfMinYears(hfMinYears === '3' ? '' : '3');
-                  }}
-                  className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium transition ${
-                    hfMinYears === '3'
-                      ? 'bg-emerald-600 text-white'
-                      : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-                  }`}
-                >
-                  经验 ≥ 3年
-                </button>
-                {activeJd && (
-                  <button
-                    type="button"
-                    onClick={applyJdHardDefaults}
-                    className="rounded-full bg-violet-50 px-2.5 py-0.5 text-[11px] font-semibold text-violet-700 ring-1 ring-violet-200 transition hover:bg-violet-100"
-                  >
-                    按当前 JD 自动填门槛
-                  </button>
-                )}
-              </div>
+              )}
             </div>
 
             {hasActiveHardFilter && (

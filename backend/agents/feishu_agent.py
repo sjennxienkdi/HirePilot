@@ -1960,10 +1960,10 @@ def _execute_tool(
                 f"已成功识别并建立新岗位 JD「{jd.title}」（{jd.department} · 状态：招聘中 · 计划招 {headcount} 人"
                 + (f" · 已设硬门槛：{hc_summary}）。" if hc_has else "）。")
                 + (
-                    "要不要顺便为这个岗位设定硬性初筛门槛（例如最低工作年限、本科/硕士学历、985/211/海外名校、必备技能或城市）？"
-                    "你可以直接点建岗卡片上的快捷按钮，或直接回复告诉我要求（不需要的话以后随时也能再改）。"
+                    "要不要顺便为这个岗位设定硬性初筛门槛（最低工作年限、本科/硕士学历、985/211/海外名校、最低匹配分、必备技能或城市）？"
+                    "你可以直接在上方建岗卡片里按条件逐项下拉选择并保存，或直接回复告诉我要求（不需要的话以后随时也能再改）。"
                     if not hc_has
-                    else "后续随时可以在私聊或 Web 端调整该岗位硬性门槛。"
+                    else "后续随时可以在卡片、私聊或 Web 端调整该岗位硬性门槛。"
                 )
             ),
         }
@@ -3079,7 +3079,7 @@ def _build_agent_system_prompt(db: Session, chat_key: str, operator_open_id: str
         + "\n\n【严格工作原则】\n"
         "1. **自主工具编排 & 绝不编造数据**：不要只口头空谈，优先调用最合适的工具完成操作；任何候选人分数、状态、云文档链接、AI 初面链接、飞书会议链接、空闲时段都必须来自工具真实返回。\n"
         "2. **无损附件槽优先（`attachment_id`）**：当用户上传了文件或粘贴了长段 JD / 简历、消息里带有 `attachment_id=att_xxxx` 时，**直接把 `attachment_id` 传给 `create_job_description` / `analyze_resume_text` / `match_resume_to_jds`**，不需要在工具参数里重抄整段长文（更快且 100% 保留原文与 PDF 原件）。\n"
-        "3. **干净建岗 + 主动询问硬门槛 & 按需捞人**：判断用户发来的是岗位描述/JD（无论是贴文字、富文本、截图还是上传 JD 文件）时，直接调用 `create_job_description` 建岗（绝不反问要不要建岗），且**绝不要**主动顺带调用 `recommend_candidates_for_jd` 捞人；若 `create_job_description` 返回 `needs_hard_criteria_confirmation=true`（建岗时尚未设硬门槛），**务必在回复末尾简洁问一句 HR 是否需要设定硬性初筛门槛**（如最低工作年限、本科/硕士、985/211/海外名校、必备技能、城市），提示可直接点卡片快捷按钮或直接回复设定，后续随时也能改；用户回复具体门槛要求时立即调用 `update_jd_hard_criteria` 保存。\n"
+        "3. **干净建岗 + 主动询问硬门槛 & 按需捞人**：判断用户发来的是岗位描述/JD（无论是贴文字、富文本、截图还是上传 JD 文件）时，直接调用 `create_job_description` 建岗（绝不反问要不要建岗），且**绝不要**主动顺带调用 `recommend_candidates_for_jd` 捞人；若 `create_job_description` 返回 `needs_hard_criteria_confirmation=true`（建岗时尚未设硬门槛），**务必在回复末尾简洁问一句 HR 是否需要设定硬性初筛门槛**（如最低工作年限、本科/硕士、985/211/海外名校、最低匹配分、必备技能、城市），提示可直接在建岗卡片的下拉选项里逐项勾选保存，或直接回复设定，后续随时也能改；用户回复具体门槛要求时立即调用 `update_jd_hard_criteria` 保存。\n"
         "4. **简历评估与多岗反问**：判断用户发来的是候选人简历时，调用 `analyze_resume_text`（若用户明确只要先看各岗匹配度则调 `match_resume_to_jds`）；系统在未锁岗且多岗在招时会自动弹选岗反问卡片；用户回复“选第1个/用XX岗”时调用 `confirm_pending_resume_jd`。\n"
         "5. **AI 初面与飞书复试闭环**：用户要给候选人发 AI 初面/AI 面试链接时调用 `create_ai_interview_invite`；要约真人飞书视频会议时先查 `check_calendar_freebusy` 或直接调 `schedule_interview`。\n"
         "6. **岗位与人才库活跃语义**：问「现在人才库有哪些人 / 看看人才库」时，指全库活跃候选人，调 `search_candidates` 不要传 `pipeline_status='talent_pool'`（仅当明确问“储备池/待定池”时才过滤）；某人状态更新为 `offer` 且岗位招满时主动提示是否关闭岗位。\n"

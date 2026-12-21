@@ -742,8 +742,12 @@ def build_jd_created_card(
     is_active: bool = False,
     operator_note: str = "",
 ) -> dict[str, Any]:
-    """Build Feishu Card JSON 2.0 confirming auto-created JD with one-click hard-criteria presets."""
-    from backend.services.hard_filter import format_hard_criteria_summary, has_active_hard_criteria
+    """Build Feishu Card JSON 2.0 confirming auto-created JD with per-criterion hard-filter form."""
+    from backend.services.hard_filter import (
+        format_hard_criteria_summary,
+        has_active_hard_criteria,
+        normalize_hard_criteria,
+    )
     from backend.services.lifecycle import JD_STATUS_LABELS
 
     must_skills = " / ".join((parsed_jd.get("must_have_skills") or [])[:8]) or "已结构化解析"
@@ -752,18 +756,36 @@ def build_jd_created_card(
     edu = parsed_jd.get("education_requirement") or "不限"
     jd_status_label = JD_STATUS_LABELS.get(jd.status or "active", "招聘中")
     hc = max(1, int(jd.headcount or 1))
-    hc_summary = format_hard_criteria_summary(getattr(jd, "hard_criteria_json", "{}"))
-    has_hc = has_active_hard_criteria(getattr(jd, "hard_criteria_json", "{}"))
-    hc_line = f"✅ {hc_summary}" if has_hc else "暂未设定（可点下方快捷按钮，或在私聊直接回复自定义门槛）"
+    dept_clean = (jd.department or "").strip()
+    dept_md = f"**所属部门**：{dept_clean} | " if dept_clean else ""
+    dept_sub = f"部门：{dept_clean} | " if dept_clean else ""
+
+    cur_hc = normalize_hard_criteria(getattr(jd, "hard_criteria_json", "{}"))
+    hc_summary = format_hard_criteria_summary(cur_hc)
+    has_hc = has_active_hard_criteria(cur_hc)
+    hc_line = f"✅ {hc_summary}" if has_hc else "暂未设定（可在下方按条件逐项选择并保存，或直接私聊告诉我）"
+
+    def _opt_num_str(val: float | None, allowed: tuple[str, ...]) -> str:
+        if val is None:
+            return "any"
+        s = f"{val:g}"
+        return s if s in allowed else "any"
+
+    init_years = _opt_num_str(cur_hc.get("min_years"), ("1", "2", "3", "5", "8"))
+    init_edu = str(cur_hc.get("min_education") or "any")
+    init_school = str(cur_hc.get("school_tier") or "any")
+    init_score = _opt_num_str(cur_hc.get("min_score"), ("6", "6.5", "7", "7.5", "8"))
+    init_skills = ", ".join(cur_hc.get("required_skills") or [])
+    init_loc = str(cur_hc.get("location") or "")
 
     elements: list[dict[str, Any]] = [
         {
             "tag": "markdown",
             "content": (
                 f"**岗位名称**：{jd.title}\n"
-                f"**所属部门**：{jd.department} | **招聘状态**：{jd_status_label}（计划招 {hc} 人）\n"
+                f"{dept_md}**招聘状态**：{jd_status_label}（计划招 {hc} 人）\n"
                 f"**JD 经验/学历**：{min_yr} 年+ · {edu}\n"
-                f"**硬性初筛门槛**：{hc_line}\n"
+                f"**当前硬性门槛**：{hc_line}\n"
                 f"**必备技能**：{must_skills}\n"
                 f"**加分项**：{nice_skills}"
             ),
@@ -792,76 +814,168 @@ def build_jd_created_card(
     elements.append(
         {
             "tag": "markdown",
-            "content": "**🎯 快捷设定本岗位硬性初筛门槛**（也可直接私聊回复如「要求3年+、本科、985/211、必须会Python」，随时可改）：",
+            "content": "**🎯 设定本岗位硬性初筛门槛**（按需逐项选择，后续随时可修改）：",
         }
     )
     elements.append(
         {
-            "tag": "column_set",
-            "flex_mode": "none",
-            "horizontal_spacing": "small",
-            "columns": [
+            "tag": "form",
+            "name": "jd_hard_criteria_form",
+            "direction": "vertical",
+            "elements": [
                 {
-                    "tag": "column",
-                    "width": "auto",
-                    "elements": [
-                        _make_callback_button(
-                            "🎓 本科+ · 3年+",
-                            btn_type="default",
-                            value={
-                                "action": "set_jd_hard_criteria",
-                                "jd_id": jd.id,
-                                "min_education": "bachelor",
-                                "min_years": 3,
-                            },
-                        )
+                    "tag": "column_set",
+                    "flex_mode": "bisect",
+                    "horizontal_spacing": "small",
+                    "columns": [
+                        {
+                            "tag": "column",
+                            "width": "weighted",
+                            "weight": 1,
+                            "elements": [
+                                {
+                                    "tag": "select_static",
+                                    "name": "min_years",
+                                    "width": "fill",
+                                    "initial_option": init_years,
+                                    "placeholder": {"tag": "plain_text", "content": "选择最低工作年限"},
+                                    "options": [
+                                        {"text": {"tag": "plain_text", "content": "年限：不限"}, "value": "any"},
+                                        {"text": {"tag": "plain_text", "content": "年限：≥ 1 年"}, "value": "1"},
+                                        {"text": {"tag": "plain_text", "content": "年限：≥ 2 年"}, "value": "2"},
+                                        {"text": {"tag": "plain_text", "content": "年限：≥ 3 年"}, "value": "3"},
+                                        {"text": {"tag": "plain_text", "content": "年限：≥ 5 年"}, "value": "5"},
+                                        {"text": {"tag": "plain_text", "content": "年限：≥ 8 年"}, "value": "8"},
+                                    ],
+                                }
+                            ],
+                        },
+                        {
+                            "tag": "column",
+                            "width": "weighted",
+                            "weight": 1,
+                            "elements": [
+                                {
+                                    "tag": "select_static",
+                                    "name": "min_education",
+                                    "width": "fill",
+                                    "initial_option": init_edu,
+                                    "placeholder": {"tag": "plain_text", "content": "选择最低学历"},
+                                    "options": [
+                                        {"text": {"tag": "plain_text", "content": "学历：不限"}, "value": "any"},
+                                        {"text": {"tag": "plain_text", "content": "学历：大专及以上"}, "value": "college"},
+                                        {"text": {"tag": "plain_text", "content": "学历：本科及以上"}, "value": "bachelor"},
+                                        {"text": {"tag": "plain_text", "content": "学历：硕士及以上"}, "value": "master"},
+                                        {"text": {"tag": "plain_text", "content": "学历：仅博士"}, "value": "phd"},
+                                    ],
+                                }
+                            ],
+                        },
                     ],
                 },
                 {
-                    "tag": "column",
-                    "width": "auto",
-                    "elements": [
-                        _make_callback_button(
-                            "🏫 985/211 · 本科+",
-                            btn_type="default",
-                            value={
-                                "action": "set_jd_hard_criteria",
-                                "jd_id": jd.id,
-                                "min_education": "bachelor",
-                                "school_tier": "211",
-                            },
-                        )
+                    "tag": "column_set",
+                    "flex_mode": "bisect",
+                    "horizontal_spacing": "small",
+                    "columns": [
+                        {
+                            "tag": "column",
+                            "width": "weighted",
+                            "weight": 1,
+                            "elements": [
+                                {
+                                    "tag": "select_static",
+                                    "name": "school_tier",
+                                    "width": "fill",
+                                    "initial_option": init_school,
+                                    "placeholder": {"tag": "plain_text", "content": "选择院校层次"},
+                                    "options": [
+                                        {"text": {"tag": "plain_text", "content": "院校：不限"}, "value": "any"},
+                                        {"text": {"tag": "plain_text", "content": "院校：仅 985"}, "value": "985"},
+                                        {"text": {"tag": "plain_text", "content": "院校：985 / 211"}, "value": "211"},
+                                        {"text": {"tag": "plain_text", "content": "院校：985/211/海外名校"}, "value": "top_global"},
+                                    ],
+                                }
+                            ],
+                        },
+                        {
+                            "tag": "column",
+                            "width": "weighted",
+                            "weight": 1,
+                            "elements": [
+                                {
+                                    "tag": "select_static",
+                                    "name": "min_score",
+                                    "width": "fill",
+                                    "initial_option": init_score,
+                                    "placeholder": {"tag": "plain_text", "content": "选择最低 AI 匹配分"},
+                                    "options": [
+                                        {"text": {"tag": "plain_text", "content": "匹配分：不限"}, "value": "any"},
+                                        {"text": {"tag": "plain_text", "content": "匹配分：≥ 6.0 / 10"}, "value": "6"},
+                                        {"text": {"tag": "plain_text", "content": "匹配分：≥ 6.5 / 10"}, "value": "6.5"},
+                                        {"text": {"tag": "plain_text", "content": "匹配分：≥ 7.0 / 10"}, "value": "7"},
+                                        {"text": {"tag": "plain_text", "content": "匹配分：≥ 7.5 / 10"}, "value": "7.5"},
+                                        {"text": {"tag": "plain_text", "content": "匹配分：≥ 8.0 / 10"}, "value": "8"},
+                                    ],
+                                }
+                            ],
+                        },
                     ],
                 },
                 {
-                    "tag": "column",
-                    "width": "auto",
-                    "elements": [
-                        _make_callback_button(
-                            "📚 硕士+ · 985/211",
-                            btn_type="default",
-                            value={
-                                "action": "set_jd_hard_criteria",
-                                "jd_id": jd.id,
-                                "min_education": "master",
-                                "school_tier": "211",
-                            },
-                        )
+                    "tag": "column_set",
+                    "flex_mode": "bisect",
+                    "horizontal_spacing": "small",
+                    "columns": [
+                        {
+                            "tag": "column",
+                            "width": "weighted",
+                            "weight": 1,
+                            "elements": [
+                                {
+                                    "tag": "input",
+                                    "name": "required_skills",
+                                    "required": False,
+                                    "width": "fill",
+                                    "input_type": "text",
+                                    "default_value": init_skills,
+                                    "placeholder": {"tag": "plain_text", "content": "必备技能（选填，如 Python, MCP）"},
+                                }
+                            ],
+                        },
+                        {
+                            "tag": "column",
+                            "width": "weighted",
+                            "weight": 1,
+                            "elements": [
+                                {
+                                    "tag": "input",
+                                    "name": "location",
+                                    "required": False,
+                                    "width": "fill",
+                                    "input_type": "text",
+                                    "default_value": init_loc,
+                                    "placeholder": {"tag": "plain_text", "content": "工作城市（选填，如 成都 / 杭州）"},
+                                }
+                            ],
+                        },
                     ],
                 },
                 {
-                    "tag": "column",
-                    "width": "auto",
-                    "elements": [
-                        _make_callback_button(
-                            "🔓 清空/不设门槛",
-                            btn_type="default",
-                            value={
+                    "tag": "button",
+                    "name": "submit_jd_hard_criteria_btn",
+                    "text": {"tag": "plain_text", "content": "💾 保存本岗硬性初筛门槛"},
+                    "type": "primary",
+                    "form_action_type": "submit",
+                    "behaviors": [
+                        {
+                            "type": "callback",
+                            "value": {
                                 "action": "set_jd_hard_criteria",
                                 "jd_id": jd.id,
-                                "clear": True,
+                                "mode": "form",
                             },
-                        )
+                        }
                     ],
                 },
             ],
@@ -879,12 +993,24 @@ def build_jd_created_card(
                     "elements": [
                         _make_callback_button(
                             "✅ 已设为默认筛岗 JD" if is_active else "📌 设为默认筛岗岗位",
-                            btn_type="primary" if not is_active else "default",
+                            btn_type="default",
                             disabled=is_active or ((jd.status or "active") != "active"),
                             value={"action": "set_active_jd", "jd_id": jd.id, "jd_title": jd.title},
                         )
                     ],
-                }
+                },
+                {
+                    "tag": "column",
+                    "width": "auto",
+                    "elements": [
+                        _make_callback_button(
+                            "🔓 清空硬性门槛",
+                            btn_type="default",
+                            disabled=not has_hc,
+                            value={"action": "set_jd_hard_criteria", "jd_id": jd.id, "clear": True},
+                        )
+                    ],
+                },
             ],
         }
     )
@@ -893,15 +1019,15 @@ def build_jd_created_card(
             "tag": "markdown",
             "content": (
                 f"<font color='grey'>由 HirePilot AI 自动识别建岗 · JD ID: {jd.id}"
-                f"（按需捞人可回复「从人才库帮这个岗位捞人」；招满后回复「关闭这个岗位」即可结束招聘）</font>"
+                f"（也可直接私聊回复修改门槛、按需回复「从人才库捞人」或「关闭这个岗位」）</font>"
             ),
         }
     )
 
     subtitle_text = (
-        f"部门：{jd.department} | 状态：{jd_status_label} · 计划招 {hc} 人"
+        f"{dept_sub}状态：{jd_status_label} · 计划招 {hc} 人"
         if not top_talent
-        else f"部门：{jd.department} | 状态：{jd_status_label} · 活跃人才库推荐 {len(top_talent)} 人"
+        else f"{dept_sub}状态：{jd_status_label} · 活跃人才库推荐 {len(top_talent)} 人"
     )
     return {
         "msg_type": "interactive",
@@ -4302,7 +4428,7 @@ def handle_card_callback(
             "card": {"type": "raw", "data": updated_card},
         }
 
-    # Special card action 2b: User clicked a hard-criteria quick preset button on the JD Created Card!
+    # Special card action 2b: User submitted the per-criterion hard-criteria form (or cleared criteria) on JD Created Card!
     if action == "set_jd_hard_criteria":
         from backend.services.hard_filter import format_hard_criteria_summary, normalize_hard_criteria
 
@@ -4313,15 +4439,26 @@ def handle_card_callback(
         if action_value.get("clear"):
             hc_norm = normalize_hard_criteria({})
         else:
+            form_val = (
+                (event.get("action") or {}).get("form_value")
+                or (body.get("action") or {}).get("form_value")
+                or {}
+            )
+            src = form_val if (isinstance(form_val, dict) and form_val) else action_value
+
+            def _clean_opt(val: Any) -> Any:
+                s = str(val or "").strip()
+                return None if s.lower() in ("", "any", "none", "null") else s
+
             hc_norm = normalize_hard_criteria(
                 {
-                    "min_years": action_value.get("min_years"),
-                    "max_years": action_value.get("max_years"),
-                    "min_education": action_value.get("min_education", "any"),
-                    "school_tier": action_value.get("school_tier", "any"),
-                    "required_skills": action_value.get("required_skills") or [],
-                    "min_score": action_value.get("min_score"),
-                    "location": action_value.get("location", ""),
+                    "min_years": _clean_opt(src.get("min_years")),
+                    "max_years": _clean_opt(src.get("max_years")),
+                    "min_education": str(src.get("min_education") or "any"),
+                    "school_tier": str(src.get("school_tier") or "any"),
+                    "required_skills": src.get("required_skills") or [],
+                    "min_score": _clean_opt(src.get("min_score")),
+                    "location": str(src.get("location") or "").strip(),
                 }
             )
         target_jd.hard_criteria_json = json.dumps(hc_norm, ensure_ascii=False)
@@ -4329,10 +4466,11 @@ def handle_card_callback(
         db.refresh(target_jd)
         summary = format_hard_criteria_summary(hc_norm)
         parsed_jd_dict = json.loads(target_jd.parsed_json or "{}")
+        actor = _format_operator_display(operator)
         note = (
-            f"✅ **已由 {operator} 设定本岗硬性初筛门槛：{summary}**（{_now_cn_str()}）· 后续随时可在私聊或 Web 端修改"
+            f"✅ **已由 {actor} 设定本岗硬性初筛门槛：{summary}**（{_now_cn_str()}）· 后续随时可在卡片、私聊或 Web 端修改"
             if summary
-            else f"🔓 **已由 {operator} 清空本岗硬性初筛门槛**（{_now_cn_str()}）"
+            else f"🔓 **已由 {actor} 清空本岗硬性初筛门槛**（{_now_cn_str()}）"
         )
         updated_card = build_jd_created_card(
             target_jd,

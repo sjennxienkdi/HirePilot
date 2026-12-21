@@ -3865,24 +3865,41 @@ def test_per_jd_hard_criteria_at_create_edit_feishu_card_and_agent(client: TestC
         assert "硬性初筛门槛" in r_ag_create["message"]
         new_jd_id = r_ag_create["jd_id"]
 
-        # Verify JD Created Card contains `set_jd_hard_criteria` quick-set buttons
+        # Verify JD Created Card embeds Card 2.0 per-criterion form (`select_static` + `input` + submit)
         jd_obj = db.query(JobDescription).filter(JobDescription.id == new_jd_id).first()
         assert jd_obj is not None
         jd_card = feishu_mod.build_jd_created_card(jd_obj, json.loads(jd_obj.parsed_json or "{}"))
-        btns = extract_card_callback_buttons(jd_card)
-        assert any(b.get("value", {}).get("action") == "set_jd_hard_criteria" for b in btns)
+        jd_card_str = json.dumps(jd_card, ensure_ascii=False)
+        assert '"tag": "form"' in jd_card_str
+        assert '"tag": "select_static"' in jd_card_str
+        assert '"name": "min_years"' in jd_card_str
+        assert '"name": "min_education"' in jd_card_str
+        assert '"name": "school_tier"' in jd_card_str
+        assert '"name": "min_score"' in jd_card_str
+        assert '"name": "required_skills"' in jd_card_str
+        assert '"name": "location"' in jd_card_str
 
-        # Clicking a quick-set button updates DB & returns refreshed Card JSON 2.0
+        # Submitting per-criterion form_value updates DB & returns refreshed Card JSON 2.0
         cb = feishu_mod.handle_card_callback(
             db,
             {
-                "action": {
-                    "value": {
-                        "action": "set_jd_hard_criteria",
-                        "jd_id": new_jd_id,
-                        "min_education": "bachelor",
-                        "min_years": 3,
-                    }
+                "event": {
+                    "operator": {"open_id": "ou_test_hr_form"},
+                    "action": {
+                        "value": {
+                            "action": "set_jd_hard_criteria",
+                            "jd_id": new_jd_id,
+                            "mode": "form",
+                        },
+                        "form_value": {
+                            "min_years": "3",
+                            "min_education": "bachelor",
+                            "school_tier": "any",
+                            "min_score": "7",
+                            "required_skills": "Python, MCP",
+                            "location": "成都",
+                        },
+                    },
                 }
             },
             mode="simulated",
@@ -3891,6 +3908,9 @@ def test_per_jd_hard_criteria_at_create_edit_feishu_card_and_agent(client: TestC
         assert cb["ok"] is True
         assert "经验 ≥3年" in cb["hard_criteria_summary"]
         assert "本科及以上" in cb["hard_criteria_summary"]
+        assert "匹配分 ≥7.0" in cb["hard_criteria_summary"]
+        assert "Python/MCP" in cb["hard_criteria_summary"]
+        assert "成都" in cb["hard_criteria_summary"]
 
         # Agent `update_jd_hard_criteria` merges partial update (changes school_tier without losing min_years=3!)
         r_merge = agent_mod._execute_tool(
@@ -3908,6 +3928,9 @@ def test_per_jd_hard_criteria_at_create_edit_feishu_card_and_agent(client: TestC
 
         # Screening card displays hard-criteria verification badge
         cands = db.query(Candidate).all()
+        if not cands:
+            client.post("/api/demo/load-samples")
+            cands = db.query(Candidate).all()
         assert cands
         sc_card = feishu_mod.build_screening_card(
             cands[0],
