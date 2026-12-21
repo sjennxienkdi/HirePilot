@@ -1634,15 +1634,29 @@ export function ScreeningView({
               </span>
             </div>
             <p className="mt-1.5 text-xs font-medium text-brand-700">当前 LangGraph 节点：{uploadProgress.stageLabel}</p>
-            <div className="mt-2.5 grid grid-cols-5 gap-1.5 text-[10px]">
-              {[
-                { key: 'parse_resume', label: '1. 简历解析' },
-                { key: 'structured_index_recall', label: '2. 结构化召回' },
-                { key: 'match_and_score', label: '3. 证据链校准' },
-                { key: 'generate_questions', label: '4. 12道定制题' },
-                { key: 'critic_reflect', label: '5. Critic自反思' },
-              ].map((st, idx) => {
-                const order = ['document_parse', 'parse_resume', 'structured_index_recall', 'match_and_score', 'generate_questions', 'critic_reflect'];
+            <div
+              className={`mt-2.5 grid gap-1.5 text-[10px] ${
+                generateQuestionsMode === 'skip' ? 'grid-cols-3' : 'grid-cols-5'
+              }`}
+            >
+              {(generateQuestionsMode === 'skip'
+                ? [
+                    { key: 'parse_resume', label: '1. 简历解析' },
+                    { key: 'structured_index_recall', label: '2. 结构化建档与召回' },
+                    { key: 'match_and_score', label: '3. 证据链防通胀校准' },
+                  ]
+                : [
+                    { key: 'parse_resume', label: '1. 简历解析' },
+                    { key: 'structured_index_recall', label: '2. 结构化召回' },
+                    { key: 'match_and_score', label: '3. 证据链校准' },
+                    { key: 'generate_questions', label: '4. 12道定制题' },
+                    { key: 'critic_reflect', label: '5. Critic自反思' },
+                  ]
+              ).map((st, idx) => {
+                const order =
+                  generateQuestionsMode === 'skip'
+                    ? ['document_parse', 'parse_resume', 'structured_index_recall', 'match_and_score', 'skip_questions_roi']
+                    : ['document_parse', 'parse_resume', 'structured_index_recall', 'match_and_score', 'generate_questions', 'critic_reflect'];
                 const curIdx = order.indexOf(uploadProgress.stageNode);
                 const done = curIdx > idx + 1;
                 const active = curIdx === idx + 1;
