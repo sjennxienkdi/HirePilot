@@ -63,31 +63,23 @@
 
 ```mermaid
 graph TB
-    subgraph 多端交互入口
-        U1[Web HR 工作台 · React 与 Recharts]
-        U2[候选人免登录 AI 初面门户 · 语音与 TTS]
-        U3[飞书私聊与群聊 · 文件图片与卡片回调]
-    end
+    U1[入口层 · Web HR 工作台]
+    U2[入口层 · 候选人独立 AI 面试门户]
+    U3[入口层 · 飞书私聊群聊与卡片回调]
 
-    subgraph FastAPI网关与服务层
-        G1[文档解析 · PyMuPDF 视觉重排与 OCR]
-        G2[语音服务 · 16kHz 服务端 ASR 与 TTS]
-        G3[飞书 WS 长连接 · 多维表格与云文档与 VC]
-        G4[安全边界 · 回环绑定与 Token 与桥接门禁]
-    end
+    G1[网关层 · 文档视觉重排与 OCR]
+    G2[网关层 · 16kHz 服务端 ASR 与 TTS]
+    G3[网关层 · 飞书 WS 长连接与多维表格、云文档、VC]
+    G4[网关层 · 回环绑定与 Token 安全门禁]
 
-    subgraph LangGraph编排与Harness治理层
-        H[Harness 底座 · 强契约与自愈重试与防通胀]
-        A1[场景一图 · 证据打分与五段式出题自反思]
-        A2[场景二图 · 动态追问与异常核实与复试题]
-        A3[飞书 ReAct Agent · 36工具与多轮记忆]
-    end
+    A1[编排层 · 场景一 证据打分与五段式自反思]
+    A2[编排层 · 场景二 动态追问与异常核实与复试题]
+    A3[编排层 · 飞书 36 工具 ReAct Agent]
+    H[治理层 · Harness 强契约与自愈重试与防通胀]
 
-    subgraph 单一事实源与模型底座
-        LLM[多模型网关 · DeepSeek 与 Qwen 与 Demo]
-        DB[SQLite 主库 · JD 与档案与逐字稿与飞轮]
-        QBank[企业高频面试真题库 RAG]
-    end
+    LLM[底座层 · 多模型网关 DeepSeek、Qwen、Demo]
+    DB[底座层 · SQLite 单一事实源与飞轮记忆]
+    QBank[底座层 · 企业高频面试真题库 RAG]
 
     U1 --> G1
     U1 --> G4
@@ -109,6 +101,21 @@ graph TB
     A3 --> DB
     A1 --> QBank
     A2 --> QBank
+
+    style U1 fill:#eff6ff,stroke:#3b82f6,color:#1e3a8a
+    style U2 fill:#eff6ff,stroke:#3b82f6,color:#1e3a8a
+    style U3 fill:#eff6ff,stroke:#3b82f6,color:#1e3a8a
+    style G1 fill:#eef2ff,stroke:#6366f1,color:#312e81
+    style G2 fill:#eef2ff,stroke:#6366f1,color:#312e81
+    style G3 fill:#eef2ff,stroke:#6366f1,color:#312e81
+    style G4 fill:#eef2ff,stroke:#6366f1,color:#312e81
+    style A1 fill:#f5f3ff,stroke:#8b5cf6,color:#4c1d95
+    style A2 fill:#f5f3ff,stroke:#8b5cf6,color:#4c1d95
+    style A3 fill:#f5f3ff,stroke:#8b5cf6,color:#4c1d95
+    style H fill:#fef3c7,stroke:#d97706,color:#78350f
+    style LLM fill:#ecfdf5,stroke:#10b981,color:#065f46
+    style DB fill:#ecfdf5,stroke:#10b981,color:#065f46
+    style QBank fill:#ecfdf5,stroke:#10b981,color:#065f46
 ```
 
 ### 2.2 端到端招聘闭环时序图
