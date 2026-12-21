@@ -4474,10 +4474,10 @@ def test_anti_inflation_guardrail_and_docx_table_fallback():
 
     facts = _audit_objective_candidate_facts(jd, resume, raw_jd, raw_res)
     assert facts["school_tier"] == "普通院校"
-    assert facts["major_fit"] == "stem_adjacent"
+    assert facts["major_fit"] == "adjacent"
     assert facts["has_hard_credentials"] is False
 
-    # Math / Applied Math MUST be classified as core STEM (strong quantitative fit, NOT penalized as non-STEM!)
+    # Math / Applied Math MUST be classified as core for an AI Algorithm JD
     math_resume = resume.model_copy(
         update={"education": [EducationItem(school="浙江大学", degree="硕士", major="数学与应用数学", period="2020-2023")]}
     )
@@ -4485,12 +4485,34 @@ def test_anti_inflation_guardrail_and_docx_table_fallback():
     assert math_facts["school_tier"] == "985"
     assert math_facts["major_fit"] == "core"
 
-    # Pure non-STEM ordinary undergrad gets stricter cap (<= 5.0) than STEM-adjacent (<= 6.0)
+    # Business/Management applied to an AI Algorithm JD -> unrelated (<= 5.2)
     biz_resume = resume.model_copy(
         update={"education": [EducationItem(school="某普通学院", degree="本科", major="工商管理", period="2019-2023")]}
     )
     biz_facts = _audit_objective_candidate_facts(jd, biz_resume, raw_jd, "某普通学院 本科 工商管理")
-    assert biz_facts["major_fit"] == "non_stem"
+    assert biz_facts["major_fit"] == "unrelated"
+
+    # Non-dev roles MUST be evaluated relative to THEIR OWN JD!
+    # 1) Business/HR candidate applying for an HRBP / Business JD -> CORE fit (NOT penalized!)
+    hr_jd = ParsedJD(
+        title="高级 HRBP",
+        department="人力资源部",
+        education_requirement="本科及以上，人力资源/工商管理/心理学相关专业优先",
+        must_have_skills=["招聘", "组织发展", "员工关系"],
+    )
+    hr_facts = _audit_objective_candidate_facts(hr_jd, biz_resume, "高级 HRBP 人力资源 工商管理相关专业优先", "某普通学院 本科 工商管理")
+    assert hr_facts["jd_discipline"] == "finance_biz_hr"
+    assert hr_facts["major_fit"] == "core"
+
+    # 2) Any candidate applying for a JD with "专业不限" -> not_restricted (zero major penalty!)
+    open_jd = ParsedJD(
+        title="客户成功经理",
+        department="商业化",
+        education_requirement="本科及以上，专业不限",
+        must_have_skills=["客户沟通"],
+    )
+    open_facts = _audit_objective_candidate_facts(open_jd, biz_resume, "客户成功经理 本科及以上 专业不限", "某普通学院 本科 工商管理")
+    assert open_facts["major_fit"] == "not_restricted"
 
     inflated = RawMatchingEvaluation(
         dimensions=[
@@ -4531,7 +4553,7 @@ def test_anti_inflation_guardrail_and_docx_table_fallback():
 
     guarded_biz, _ = _apply_anti_inflation_guardrail(inflated, biz_facts)
     biz_edu = next(d for d in guarded_biz.dimensions if d.dimension == "教育与基础素质")
-    assert biz_edu.score <= 5.0
+    assert biz_edu.score <= 5.2
 
     # Verify Cloud Doc plain-block fallback strips `| :--- |` and formats table rows cleanly as bullets
     sample_md = (

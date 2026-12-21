@@ -156,96 +156,85 @@ def _node_structured_index_recall(state: ScreeningState) -> ScreeningState:
     }
 
 
-_CORE_CS_MAJOR_KEYWORDS = (
-    "计算机",
-    "软件工程",
-    "人工智能",
-    "数据科学",
-    "大数据",
-    "自动化",
-    "数学",
-    "应用数学",
-    "计算数学",
-    "信息与计算科学",
-    "运筹学",
-    "统计学",
-    "电子信息",
-    "电子科学",
-    "微电子",
-    "集成电路",
-    "通信工程",
-    "信息工程",
-    "信息安全",
-    "网络工程",
-    "网络空间安全",
-    "模式识别",
-    "机器学习",
-    "智能科学",
-    "机器人工程",
-    "物理",
-    "应用物理",
-    "核工程",
-    "核物理",
-    "控制工程",
-    "控制科学",
-    "computer science",
-    "software engineering",
-    "artificial intelligence",
-    "mathematics",
-    "statistics",
-    "physics",
-)
-_STEM_ADJACENT_MAJOR_KEYWORDS = (
-    "数字媒体技术",
-    "物联网",
-    "信息管理",
-    "机械",
-    "电气",
-    "测控",
-    "仪器",
-    "光电",
-    "光学",
-    "力学",
-    "材料",
-    "能源",
-    "动力",
-    "航空",
-    "航天",
-    "工业工程",
-    "生物医学工程",
-    "化学工程",
-    "化工",
-    "地理信息",
-    "遥感",
-    "测绘",
-    "土木",
-    "环境工程",
-    "交通工程",
-    "车辆工程",
-    "工程",
-    "理工",
-    "技术",
-)
+# Domain-agnostic multi-track discipline clusters: major relevance is ALWAYS evaluated relative to the target JD!
+_DISCIPLINE_CLUSTERS: dict[str, dict[str, tuple[str, ...]]] = {
+    "cs_ai_math": {
+        "jd_markers": ("计算机", "软件工程", "人工智能", "数据科学", "机器学习", "算法", "后端", "前端", "开发", "agent", "llm"),
+        "core_majors": (
+            "计算机", "软件工程", "人工智能", "数据科学", "大数据", "自动化",
+            "数学", "应用数学", "计算数学", "信息与计算科学", "运筹学", "统计学",
+            "电子信息", "微电子", "集成电路", "通信工程", "信息安全", "网络工程",
+            "模式识别", "机器学习", "智能科学", "机器人工程", "物理", "控制工程",
+            "computer science", "software engineering", "artificial intelligence", "mathematics", "statistics", "physics",
+        ),
+        "adjacent_majors": (
+            "数字媒体技术", "物联网", "信息管理", "机械", "电气", "测控", "仪器", "光电",
+            "力学", "材料", "能源", "动力", "航空", "航天", "工业工程", "生物医学工程",
+            "化工", "地理信息", "遥感", "土木", "核工程", "工程", "理工", "技术",
+        ),
+    },
+    "hard_engineering": {
+        "jd_markers": ("核聚变", "核工程", "机械", "电气", "超导", "磁体", "真空", "热力学", "仿真", "硬件", "嵌入式", "自动化", "芯片", "材料"),
+        "core_majors": (
+            "核工程", "核物理", "等离子体", "物理", "机械", "电气", "电子", "自动化",
+            "控制", "材料", "力学", "能源", "动力", "热能", "测控", "仪器", "微电子",
+            "集成电路", "光电", "航空", "航天", "机器人", "计算机", "软件", "数学",
+        ),
+        "adjacent_majors": ("工业工程", "化工", "土木", "通信", "数据科学", "工程", "理工", "技术"),
+    },
+    "design_creative": {
+        "jd_markers": ("建筑", "室内设计", "景观设计", "工业设计", "视觉设计", "ui", "ux", "交互设计", "平面设计", "全屋定制", "美术", "审美"),
+        "core_majors": (
+            "建筑", "室内设计", "环境艺术", "环境设计", "景观", "工业设计", "产品设计",
+            "视觉传达", "交互设计", "数字媒体艺术", "数字媒体技术", "艺术设计", "美术", "服装设计", "动画",
+        ),
+        "adjacent_majors": ("人机交互", "心理学", "广告", "传播", "软件工程", "计算机"),
+    },
+    "finance_biz_hr": {
+        "jd_markers": ("财务", "会计", "审计", "金融", "投资", "税务", "人力资源", "hrbp", "招聘", "薪酬", "组织发展", "工商管理", "市场", "营销", "运营", "销售", "供应链"),
+        "core_majors": (
+            "会计", "财务", "审计", "金融", "经济学", "税务", "统计学", "工商管理",
+            "人力资源", "心理学", "劳动关系", "市场营销", "企业管理", "供应链", "物流", "国际贸易", "新闻", "传播", "广告",
+        ),
+        "adjacent_majors": ("数学", "信息管理", "公共管理", "社会学", "法学", "数据科学", "管理"),
+    },
+    "legal_compliance": {
+        "jd_markers": ("法务", "法律", "合规", "律师", "知识产权", "专利代理", "合同审查"),
+        "core_majors": ("法学", "法律", "知识产权", "民商法", "经济法", "刑法", "国际法"),
+        "adjacent_majors": ("政治学", "公共管理", "金融", "会计", "工商管理"),
+    },
+}
+
 _HARD_CREDENTIAL_KEYWORDS = (
-    "论文",
-    "acl",
-    "emnlp",
-    "neurips",
-    "icml",
-    "cvpr",
-    "iclr",
-    "aaai",
-    "专利",
-    "acm",
-    "icpc",
-    "kaggle",
-    "国家奖学金",
-    "一等奖",
-    "github",
-    "开源项目",
-    "contributor",
-    "star",
+    "论文", "acl", "emnlp", "neurips", "icml", "cvpr", "iclr", "aaai",
+    "专利", "acm", "icpc", "kaggle", "国家奖学金", "一等奖",
+    "github", "开源项目", "contributor", "star",
+    "cpa", "cfa", "法律职业资格", "司法考试", "注册会计师", "一级建造师", "红点奖", "if奖", "作品集",
 )
+
+
+def _infer_jd_discipline_cluster(jd: ParsedJD, raw_jd_text: str) -> tuple[str, bool]:
+    """Identify the JD's own discipline cluster & whether the JD explicitly states a major/elite requirement."""
+    edu_line = (jd.education_requirement or "").strip()
+    jd_head = f"{jd.title or ''} {jd.department or ''} {edu_line} {raw_jd_text[:1800]}".lower()
+
+    # Check if the JD explicitly mentions major/school constraints in its education requirement or JD text
+    explicit_major_or_elite = bool(
+        re.search(r"(?:相关专业|专业优先|专业背景|985|211|双一流|硕士|博士)", f"{edu_line} {raw_jd_text[:1800]}")
+        and not re.search(r"专业不限", f"{edu_line} {raw_jd_text[:1800]}")
+    )
+
+    best_cluster = ""
+    best_hits = 0
+    for cid, spec in _DISCIPLINE_CLUSTERS.items():
+        hits = sum(1 for mk in spec["jd_markers"] if mk in jd_head)
+        if hits > best_hits:
+            best_hits = hits
+            best_cluster = cid
+
+    if best_hits == 0:
+        return "general", explicit_major_or_elite
+    return best_cluster, explicit_major_or_elite
 
 
 def _audit_objective_candidate_facts(
@@ -254,29 +243,37 @@ def _audit_objective_candidate_facts(
     raw_jd_text: str,
     raw_resume: str,
 ) -> dict[str, Any]:
-    """Deterministically evaluate school tier, 3-tier major fit, degree gap, and objective credentials before scoring."""
+    """Deterministically evaluate school tier, JD-relative major fit, degree gap, and objective credentials."""
     from backend.services.hard_filter import detect_university_info, parse_education_rank
 
     parsed_dict = resume.model_dump()
     uni_info = detect_university_info(parsed_dict, raw_resume)
     edu_rank = parse_education_rank(resume.education_level or "")
     jd_edu_text = f"{jd.education_requirement or ''} {raw_jd_text[:1800]}"
-    jd_min_edu_rank = 3 if ("仅硕士" in jd_edu_text or "硕士及以上" in jd_edu_text) else (2 if "本科" in jd_edu_text else 0)
-    jd_prefers_cs_or_elite = any(
-        k in jd_edu_text.lower()
-        for k in ("计算机", "软件工程", "人工智能", "985", "211", "硕士", "算法", "agent", "llm")
+    jd_min_edu_rank = (
+        4
+        if ("仅博士" in jd_edu_text or "博士及以上" in jd_edu_text)
+        else 3
+        if ("仅硕士" in jd_edu_text or "硕士及以上" in jd_edu_text)
+        else 2
+        if "本科" in jd_edu_text
+        else 0
     )
 
+    jd_cluster, explicit_major_or_elite = _infer_jd_discipline_cluster(jd, raw_jd_text)
     majors = [str(e.major or "").strip() for e in (resume.education or []) if str(e.major or "").strip()]
     major_blob = " ".join(majors).lower()
-    if not majors:
-        major_fit = "unknown"
-    elif any(k in major_blob for k in _CORE_CS_MAJOR_KEYWORDS):
-        major_fit = "core"
-    elif any(k in major_blob for k in _STEM_ADJACENT_MAJOR_KEYWORDS):
-        major_fit = "stem_adjacent"
+
+    if not majors or jd_cluster == "general" or not explicit_major_or_elite:
+        major_fit = "not_restricted"
     else:
-        major_fit = "non_stem"
+        spec = _DISCIPLINE_CLUSTERS[jd_cluster]
+        if any(k in major_blob for k in spec["core_majors"]):
+            major_fit = "core"
+        elif any(k in major_blob for k in spec["adjacent_majors"]):
+            major_fit = "adjacent"
+        else:
+            major_fit = "unrelated"
 
     cred_blob = (" ".join(resume.certifications_and_awards or []) + " " + raw_resume).lower()
     has_hard_credentials = any(k in cred_blob for k in _HARD_CREDENTIAL_KEYWORDS)
@@ -287,9 +284,11 @@ def _audit_objective_candidate_facts(
         "education_level": resume.education_level or "未注明",
         "edu_rank": edu_rank,
         "jd_min_edu_rank": jd_min_edu_rank,
+        "jd_education_requirement": jd.education_requirement or "未注明",
+        "jd_discipline": jd_cluster,
+        "explicit_major_or_elite": explicit_major_or_elite,
         "majors": majors,
         "major_fit": major_fit,
-        "jd_prefers_cs_or_elite": jd_prefers_cs_or_elite,
         "has_hard_credentials": has_hard_credentials,
     }
 
@@ -298,7 +297,7 @@ def _apply_anti_inflation_guardrail(
     raw_eval: RawMatchingEvaluation,
     facts: dict[str, Any],
 ) -> tuple[RawMatchingEvaluation, list[str]]:
-    """Deterministic Harness anti-inflation guardrail with fair 3-tier STEM major differentiation."""
+    """Domain-agnostic Harness anti-inflation guardrail: always evaluates major fit relative to the JD's own requirements."""
     notes: list[str] = []
     updated_dims = []
     tier = facts["school_tier"]
@@ -308,23 +307,23 @@ def _apply_anti_inflation_guardrail(
     has_creds = facts["has_hard_credentials"]
     is_ordinary_school = tier in ("普通院校", "未识别")
 
-    # Compute deterministic ceiling for 教育与基础素质 across 3 fair major tiers
+    # Apply education ceiling ONLY based on objective degree mismatch or JD-specified discipline mismatch
     edu_cap: float | None = None
     edu_cap_reason = ""
     maj_str = "、".join(facts["majors"][:2]) or "未注明专业"
     if jd_min_rank > 0 and 0 < edu_rank < jd_min_rank:
         edu_cap = 4.5
-        edu_cap_reason = f"学历({facts['education_level']})低于岗位要求，上限封顶 4.5"
-    elif facts["jd_prefers_cs_or_elite"] and is_ordinary_school and edu_rank <= 2 and not has_creds:
-        if major_fit == "non_stem":
-            edu_cap = 5.0
-            edu_cap_reason = f"普通院校本科+非理工跨专业({maj_str})且无学术/开源背书，教育维度封顶 5.0"
-        elif major_fit == "stem_adjacent":
+        edu_cap_reason = f"学历({facts['education_level']})低于本岗位最低要求，教育维度封顶 4.5"
+    elif facts["explicit_major_or_elite"] and is_ordinary_school and edu_rank <= 2 and not has_creds:
+        if major_fit == "unrelated":
+            edu_cap = 5.2
+            edu_cap_reason = f"普通院校本科且专业({maj_str})与本岗位要求学科跨度较大、无硬核背书，教育维度封顶 5.2"
+        elif major_fit == "adjacent":
             edu_cap = 6.0
-            edu_cap_reason = f"普通院校本科+理工科跨专业({maj_str})认可一定数理工程基础但非核心CS/数学专业，教育维度封顶 6.0"
+            edu_cap_reason = f"普通院校本科+相近可迁移专业({maj_str})认可一定学科基础但非本岗核心对口专业，教育维度封顶 6.0"
         elif major_fit == "core":
             edu_cap = 6.8
-            edu_cap_reason = f"普通院校本科核心对口专业({maj_str})且无学术/竞赛背书，教育维度封顶 6.8"
+            edu_cap_reason = f"普通院校本科+本岗核心对口专业({maj_str})且无学术/资格证/竞赛背书，教育维度封顶 6.8"
 
     med_or_high_flags = sum(1 for rf in (raw_eval.red_flags or []) if rf.severity in ("medium", "high"))
     bonus_cap: float | None = None
@@ -342,9 +341,9 @@ def _apply_anti_inflation_guardrail(
                 sc = edu_cap
                 sc100 = round(edu_cap * 10.0, 1)
                 reasoning = cleaned_reasoning or (
-                    f"{facts['education_level']}学历（{tier}，专业：{maj_str}），具备一定理工科基础但非核心 CS/AI 对口专业。"
-                    if major_fit == "stem_adjacent"
-                    else f"{facts['education_level']}学历（{tier}，专业：{maj_str}），非核心对口专业且缺少竞赛/论文背书。"
+                    f"{facts['education_level']}学历（{tier}，专业：{maj_str}），具备一定相关学科基础但非本岗位核心对口专业。"
+                    if major_fit == "adjacent"
+                    else f"{facts['education_level']}学历（{tier}，专业：{maj_str}），与本岗位核心要求专业存在差距且缺少硬核背书。"
                 )
                 notes.append(f"教育维度防通胀校准 -> {edu_cap:.1f}（{edu_cap_reason}）")
             elif cleaned_reasoning != reasoning:
@@ -352,7 +351,7 @@ def _apply_anti_inflation_guardrail(
         elif dim.dimension == "加分项与成长潜力" and bonus_cap is not None and sc > bonus_cap:
             sc = bonus_cap
             sc100 = round(bonus_cap * 10.0, 1)
-            notes.append(f"加分项防通胀校准 -> {bonus_cap:.1f}（无硬核开源/论文/竞赛背书且存在多项业务或工程缺口）")
+            notes.append(f"加分项防通胀校准 -> {bonus_cap:.1f}（无硬核客观背书且存在多项业务或能力缺口）")
 
         updated_dims.append(
             dim.model_copy(update={"score": sc, "score_100": sc100, "reasoning": reasoning})
@@ -375,16 +374,17 @@ def _node_match_and_score(state: ScreeningState) -> ScreeningState:
 
     fact_audit = _audit_objective_candidate_facts(jd, resume, state["raw_jd_text"], raw_resume)
     major_fit_cn = {
-        "core": "核心强对口理工/数理专业（计算机/AI/软件/数学/统计/物理/电子自动化等，正面认可）",
-        "stem_adjacent": "其他理工科跨专业（认可一定数理/工程基础，客观给 5.2–6.0 基础分；但非核心 CS/AI 专业，严禁硬夸「对多模态有加成」）",
-        "non_stem": "非理工跨专业（无明显专业加成，客观按实际学历和硬核实绩给分）",
-        "unknown": "专业未注明",
+        "core": "与当前岗位 JD 要求的学科直接核心对口（正面认可）",
+        "adjacent": "与当前岗位属于相近可迁移学科（客观认可一定基础训练，但非本岗核心对口专业，严禁牵强胡编专业加成）",
+        "unrelated": "与当前岗位 JD 要求的学科方向跨度较大（客观反映，不硬夸专业优势）",
+        "not_restricted": "本岗位 JD 未限定特定专业（或简历未注明专业），按学历达标度与综合素质客观评估即可",
     }[fact_audit["major_fit"]]
     fact_audit_xml = (
         "<objective_fact_audit>\n"
         f"- 院校层次判定：{fact_audit['school_tier']}（学校：{fact_audit['school_name'] or '未注明'}）\n"
-        f"- 学历与专业对口度：{fact_audit['education_level']} · 专业：{'、'.join(fact_audit['majors']) or '未注明'}（{major_fit_cn}）\n"
-        f"- 硬核背书核查（顶会论文/专利/ACM/Kaggle/高星开源）：{'有明确佐证' if fact_audit['has_hard_credentials'] else '未检测到客观硬核背书（严禁把「跟踪前沿技术」等空话当加分项）'}\n"
+        f"- 学历与专业对照本岗 JD（JD 要求：{fact_audit['jd_education_requirement']}）："
+        f"候选人 {fact_audit['education_level']} · 专业：{'、'.join(fact_audit['majors']) or '未注明'} → {major_fit_cn}\n"
+        f"- 硬核背书核查（论文/专利/竞赛/开源/CPA·司考·作品集等客观资质）：{'有明确佐证' if fact_audit['has_hard_credentials'] else '未检测到客观硬核背书（严禁把「跟踪前沿/学习能力强」等空泛自述当加分项）'}\n"
         "</objective_fact_audit>\n\n"
     )
 
