@@ -190,3 +190,20 @@ class PendingResumeUpload(Base):
     selected_jd_id: Mapped[str] = mapped_column(String(32), default="")
     created_candidate_id: Mapped[str] = mapped_column(String(32), default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class FeishuChatMemory(Base):
+    """Persistent 24-hour rolling conversation history + working entity pointers per Feishu chat_id."""
+
+    __tablename__ = "feishu_chat_memories"
+
+    chat_key: Mapped[str] = mapped_column(String(160), primary_key=True)
+    messages_json: Mapped[str] = mapped_column(Text, default="[]")
+    last_candidate_id: Mapped[str] = mapped_column(String(32), default="")
+    last_candidate_name: Mapped[str] = mapped_column(String(120), default="")
+    last_jd_id: Mapped[str] = mapped_column(String(32), default="")
+    last_jd_title: Mapped[str] = mapped_column(String(160), default="")
+    last_event_id: Mapped[str] = mapped_column(String(128), default="")
+    last_pending_id: Mapped[str] = mapped_column(String(32), default="")
+    last_card_type: Mapped[str] = mapped_column(String(40), default="")
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)

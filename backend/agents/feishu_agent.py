@@ -34,6 +34,7 @@ from backend.harness.llm_gateway import llm_gateway
 from backend.models.orm import (
     AgentMemory,
     Candidate,
+    FeishuChatMemory,
     FeishuEventLog,
     HiringFeedback,
     InterviewSession,
@@ -88,13 +89,14 @@ from backend.services.lifecycle import (
 logger = logging.getLogger("hirepilot.feishu_agent")
 
 # ============================================================
-# 1. Per-Chat Multi-Turn Memory Store (TTL 4h, Thread-Safe)
+# 1. Per-Chat Multi-Turn Memory Store (TTL 24h, SQLite-Persisted + Thread-Safe)
 # ============================================================
 
 _MEMORY_LOCK = threading.Lock()
 _CHAT_MEMORY: dict[str, dict[str, Any]] = {}
-_MEMORY_TTL_SECONDS = 4 * 3600
-_MAX_HISTORY_MESSAGES = 12
+_MEMORY_TTL_SECONDS = 24 * 3600
+_MAX_HISTORY_MESSAGES = 30
+_LLM_CONTEXT_HISTORY_MESSAGES = 16
 
 # ============================================================
 # 1b. Inbound Attachment & Long-Text Store (Lossless Tool Handoff)
@@ -206,24 +208,102 @@ def _normalize_pipeline_status(raw: str) -> str | None:
     return None
 
 
+def _empty_memory_bucket(now: float) -> dict[str, Any]:
+    return {
+        "messages": [],
+        "last_candidate_id": "",
+        "last_candidate_name": "",
+        "last_jd_id": "",
+        "last_jd_title": "",
+        "last_event_id": "",
+        "last_pending_id": "",
+        "last_card_type": "",
+        "updated_at": now,
+    }
+
+
+def _load_memory_bucket_from_db(chat_key: str, now: float) -> dict[str, Any] | None:
+    """Hydrate a chat's 24-hour rolling memory from SQLite so server restarts never cause amnesia."""
+    try:
+        from backend.core import database as db_module
+
+        with db_module.SessionLocal() as mem_db:
+            row = mem_db.query(FeishuChatMemory).filter(FeishuChatMemory.chat_key == chat_key).first()
+            if not row:
+                return None
+            upd = row.updated_at
+            upd_ts = (
+                upd.replace(tzinfo=timezone.utc).timestamp()
+                if upd and upd.tzinfo is None
+                else (upd.timestamp() if upd else 0.0)
+            )
+            if now - upd_ts > _MEMORY_TTL_SECONDS:
+                mem_db.delete(row)
+                mem_db.commit()
+                return None
+            msgs = json.loads(row.messages_json or "[]")
+            if not isinstance(msgs, list):
+                msgs = []
+            return {
+                "messages": msgs[-_MAX_HISTORY_MESSAGES:],
+                "last_candidate_id": row.last_candidate_id or "",
+                "last_candidate_name": row.last_candidate_name or "",
+                "last_jd_id": row.last_jd_id or "",
+                "last_jd_title": row.last_jd_title or "",
+                "last_event_id": row.last_event_id or "",
+                "last_pending_id": row.last_pending_id or "",
+                "last_card_type": row.last_card_type or "",
+                "updated_at": upd_ts or now,
+            }
+    except Exception:
+        return None
+
+
+def _persist_memory_bucket_to_db(chat_key: str, snapshot: dict[str, Any]) -> None:
+    """Write-through 24-hour chat memory to SQLite (non-fatal if DB unavailable)."""
+    try:
+        from backend.core import database as db_module
+
+        with db_module.SessionLocal() as mem_db:
+            row = mem_db.query(FeishuChatMemory).filter(FeishuChatMemory.chat_key == chat_key).first()
+            if not row:
+                row = FeishuChatMemory(chat_key=chat_key)
+                mem_db.add(row)
+            row.messages_json = json.dumps(
+                (snapshot.get("messages") or [])[-_MAX_HISTORY_MESSAGES:], ensure_ascii=False
+            )
+            row.last_candidate_id = str(snapshot.get("last_candidate_id") or "")
+            row.last_candidate_name = str(snapshot.get("last_candidate_name") or "")
+            row.last_jd_id = str(snapshot.get("last_jd_id") or "")
+            row.last_jd_title = str(snapshot.get("last_jd_title") or "")
+            row.last_event_id = str(snapshot.get("last_event_id") or "")
+            row.last_pending_id = str(snapshot.get("last_pending_id") or "")
+            row.last_card_type = str(snapshot.get("last_card_type") or "")
+            row.updated_at = datetime.now(timezone.utc)
+            mem_db.commit()
+    except Exception:
+        pass
+
+
 def _get_memory_bucket(chat_key: str) -> dict[str, Any]:
     now = time.time()
+    need_db_load = False
     with _MEMORY_LOCK:
         # Opportunistic expiry cleanup
         expired = [k for k, v in _CHAT_MEMORY.items() if now - float(v.get("updated_at", 0)) > _MEMORY_TTL_SECONDS]
         for k in expired:
             _CHAT_MEMORY.pop(k, None)
         bucket = _CHAT_MEMORY.get(chat_key)
-        if not bucket:
-            bucket = {
-                "messages": [],
-                "last_candidate_id": "",
-                "last_candidate_name": "",
-                "last_jd_id": "",
-                "last_event_id": "",
-                "last_pending_id": "",
-                "updated_at": now,
-            }
+        if bucket is not None:
+            bucket["updated_at"] = now
+            return bucket
+        need_db_load = True
+
+    hydrated = _load_memory_bucket_from_db(chat_key, now) if need_db_load else None
+    with _MEMORY_LOCK:
+        bucket = _CHAT_MEMORY.get(chat_key)
+        if bucket is None:
+            bucket = hydrated if hydrated is not None else _empty_memory_bucket(now)
             _CHAT_MEMORY[chat_key] = bucket
         bucket["updated_at"] = now
         return bucket
@@ -235,14 +315,17 @@ def remember_chat_context(
     candidate_id: str = "",
     candidate_name: str = "",
     jd_id: str = "",
+    jd_title: str = "",
     event_id: str = "",
     pending_id: str = "",
+    card_type: str = "",
     system_note: str = "",
 ) -> None:
-    """Record contextual entity references (e.g., right after a PDF resume/JD drop in DM)."""
-    if not chat_key.strip():
+    """Record contextual entity references (persisted for 24h in SQLite across restarts)."""
+    clean_key = (chat_key or "").strip()
+    if not clean_key:
         return
-    bucket = _get_memory_bucket(chat_key.strip())
+    bucket = _get_memory_bucket(clean_key)
     with _MEMORY_LOCK:
         if candidate_id:
             bucket["last_candidate_id"] = candidate_id
@@ -250,14 +333,23 @@ def remember_chat_context(
             bucket["last_candidate_name"] = candidate_name
         if jd_id:
             bucket["last_jd_id"] = jd_id
+        if jd_title:
+            bucket["last_jd_title"] = jd_title
         if event_id:
             bucket["last_event_id"] = event_id
         if pending_id:
             bucket["last_pending_id"] = pending_id
+        if card_type:
+            bucket["last_card_type"] = card_type
         if system_note:
             bucket["messages"].append({"role": "assistant", "content": system_note})
             bucket["messages"] = bucket["messages"][-_MAX_HISTORY_MESSAGES:]
         bucket["updated_at"] = time.time()
+        snapshot = {
+            **bucket,
+            "messages": list(bucket["messages"]),
+        }
+    _persist_memory_bucket_to_db(clean_key, snapshot)
 
 
 def clear_chat_memory(chat_key: str = "") -> None:
@@ -565,13 +657,27 @@ AGENT_TOOL_SPECS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "push_candidate_card",
-            "description": "向当前飞书私聊或招聘群推送候选人的交互式审批卡片（Card JSON 2.0，可直接点击推进/淘汰/生成题本）。",
+            "description": "向当前飞书私聊或招聘群推送候选人的交互式审批卡片（Card JSON 2.0，可直接点击推进/淘汰/发起AI初面/按需生成真人面试题本）。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "name": {"type": "string", "description": "候选人姓名"},
                     "candidate_id": {"type": "string", "description": "候选人 ID（可选）"},
                     "jd_keyword": {"type": "string", "description": "岗位关键词（可选）"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "push_jd_card",
+            "description": "向当前飞书私聊或招聘群重新推送指定岗位 JD 的建岗与硬性初筛门槛下拉表单卡片（Card JSON 2.0）。当用户说「没看到建岗卡片/门槛选项」「重新发一遍建岗/门槛卡片」时优先调用本工具！",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "jd_keyword": {"type": "string", "description": "岗位名称关键词（可选，不填则默认取最近建岗/操作的岗位）"},
+                    "jd_id": {"type": "string", "description": "岗位 ID（可选）"},
                 },
             },
         },
@@ -1917,13 +2023,53 @@ def _execute_tool(
             payload=card,
             chat_id=chat_id,
         )
-        remember_chat_context(chat_key, candidate_id=cand.id, candidate_name=cand.name, jd_id=jd.id)
+        remember_chat_context(
+            chat_key,
+            candidate_id=cand.id,
+            candidate_name=cand.name,
+            jd_id=jd.id,
+            jd_title=jd.title,
+            card_type="screening",
+        )
         return {
             "ok": log.status == "success",
             "mode": log.mode,
             "candidate_name": cand.name,
             "message_id": log.external_id,
             "message": f"已将「{cand.name}」的交互式审批卡片推送至当前会话。",
+        }
+
+    if tool_name == "push_jd_card":
+        jd_kw = str(args.get("jd_keyword") or "").strip()
+        jd_id_arg = str(args.get("jd_id") or "").strip() or ("" if jd_kw else str(bucket.get("last_jd_id") or ""))
+        jd = _resolve_jd_by_keyword(db, jd_kw, jd_id_arg)
+        if not jd:
+            return {"ok": False, "error": "未找到目标岗位 JD，请提供岗位名称关键词或先发送岗位 JD。"}
+        parsed_jd = json.loads(jd.parsed_json or "{}")
+        card = build_jd_created_card(
+            jd, parsed_jd, top_talent=None, is_active=(settings.feishu_active_jd_id == jd.id)
+        )
+        log = push_interactive_card(
+            db,
+            event_type="jd_created_card",
+            title=f"飞书 Agent 岗位门槛表单卡片 · {jd.title}",
+            candidate_id="",
+            payload=card,
+            chat_id=chat_id,
+        )
+        remember_chat_context(chat_key, jd_id=jd.id, jd_title=jd.title, card_type="jd_created")
+        return {
+            "ok": log.status == "success",
+            "mode": log.mode,
+            "jd_id": jd.id,
+            "jd_title": jd.title,
+            "card_pushed": log.status == "success",
+            "message_id": log.external_id,
+            "message": (
+                f"已将岗位「{jd.title}」的硬性初筛门槛下拉表单卡片重新推送到当前会话，你可以直接在卡片里逐项勾选保存！"
+                if log.status == "success"
+                else f"推送岗位「{jd.title}」卡片失败，请直接回复门槛要求（如：本科+、1年+、必备Python）由我帮你保存。"
+            ),
         }
 
     if tool_name == "check_calendar_freebusy":
@@ -2060,7 +2206,7 @@ def _execute_tool(
         card = build_jd_created_card(
             jd, parsed.model_dump(), top_talent=None, is_active=(settings.feishu_active_jd_id == jd.id)
         )
-        push_interactive_card(
+        jd_card_log = push_interactive_card(
             db,
             event_type="jd_created_card",
             title=f"飞书 Agent 建岗卡片 · {jd.title}",
@@ -2068,7 +2214,8 @@ def _execute_tool(
             payload=card,
             chat_id=chat_id,
         )
-        remember_chat_context(chat_key, jd_id=jd.id)
+        card_pushed_ok = jd_card_log.status == "success"
+        remember_chat_context(chat_key, jd_id=jd.id, jd_title=jd.title, card_type="jd_created")
         return {
             "ok": True,
             "jd_id": jd.id,
@@ -2085,12 +2232,17 @@ def _execute_tool(
             "hard_criteria_summary": hc_summary,
             "needs_hard_criteria_confirmation": not hc_has,
             "set_as_active": set_active,
+            "card_pushed": card_pushed_ok,
             "message": (
                 f"已成功识别并建立新岗位 JD「{jd.title}」（{jd.department} · 状态：招聘中 · 计划招 {headcount} 人"
                 + (f" · 已设硬门槛：{hc_summary}）。" if hc_has else "）。")
                 + (
-                    "要不要顺便为这个岗位设定硬性初筛门槛（最低工作年限、本科/硕士学历、985/211/海外名校、最低匹配分、必备技能或城市）？"
-                    "你可以直接在上方建岗卡片里按条件逐项下拉选择并保存，或直接回复告诉我要求（不需要的话以后随时也能再改）。"
+                    (
+                        "要不要顺便为这个岗位设定硬性初筛门槛（最低工作年限、本科/硕士学历、985/211/海外名校、最低匹配分、必备技能或城市）？"
+                        "你可以直接在上方建岗卡片里按条件逐项下拉选择并保存，或直接回复告诉我要求（不需要的话以后随时也能再改）。"
+                        if card_pushed_ok
+                        else "（提示：建岗卡片本次推送超时未送达，如需我重发卡片请说「重发建岗卡片」，或直接回复硬门槛要求由我保存。）"
+                    )
                     if not hc_has
                     else "后续随时可以在卡片、私聊或 Web 端调整该岗位硬性门槛。"
                 )
@@ -3239,10 +3391,26 @@ def _build_agent_system_prompt(db: Session, chat_key: str, operator_open_id: str
         f"- 飞书企业应用状态：{'Live 在线' if settings.is_feishu_app_configured else '演示沙盒模式'}",
         f"- 当前对话用户 open_id：{operator_open_id or '未知'}",
     ]
+    if bucket.get("last_jd_id"):
+        last_jd_lbl = bucket.get("last_jd_title") or ""
+        if not last_jd_lbl:
+            _lj = db.query(JobDescription).filter(JobDescription.id == bucket["last_jd_id"]).first()
+            last_jd_lbl = _lj.title if _lj else ""
+        ctx_lines.append(
+            f"- 上文最近创建/操作的岗位 JD：{last_jd_lbl}（ID: {bucket['last_jd_id']}）"
+        )
     if bucket.get("last_candidate_id"):
         ctx_lines.append(
             f"- 上文最近提及/刚上传的候选人：{bucket.get('last_candidate_name', '')}（ID: {bucket['last_candidate_id']}）"
         )
+    if bucket.get("last_card_type"):
+        card_type_cn = {
+            "jd_created": "岗位建岗与硬性初筛门槛下拉表单卡片（可用 push_jd_card 重发）",
+            "screening": "候选人简历初筛审批卡片（可用 push_candidate_card 重发）",
+            "jd_selection": "简历多岗匹配下拉选岗卡片",
+            "interview_report": "AI 初面评估报告卡片",
+        }.get(bucket["last_card_type"], bucket["last_card_type"])
+        ctx_lines.append(f"- 上一次涉及的交互卡片类型：{card_type_cn}")
     if bucket.get("last_event_id"):
         ctx_lines.append(f"- 上文最近提及的日程 event_id：{bucket['last_event_id']}")
     if latest_pending:
@@ -3259,7 +3427,7 @@ def _build_agent_system_prompt(db: Session, chat_key: str, operator_open_id: str
 
     return (
         "你是 **HirePilot AI 飞书自主招聘 Agent**，正在飞书私聊/群聊中直接为 HR 与面试官服务。\n"
-        "一切请求均由你自主理解语义与意图，并按需调用你的 31 个工具完成闭环：识别与建立岗位 JD、管理岗位活跃生命周期、"
+        "一切请求均由你自主理解语义与意图，并按需调用你的 37 个工具完成闭环：识别与建立岗位 JD、重发岗位门槛表单卡片、管理岗位活跃生命周期、"
         "分析候选人简历与多活跃岗反问选岗、发起独立候选人 AI 初面链接（完成后自动回推报告）、"
         "人才库时间淘汰巡检/重新激活/按需跨岗捞人、生成 3 类飞书云文档报告（题本/综合录用评审单/招聘汇总报告）、"
         "实时原地维护飞书多维表格、飞书日历忙闲查询/预约飞书视频会议/改期/取消、沉淀与检索长期组织记忆、"
@@ -3270,7 +3438,7 @@ def _build_agent_system_prompt(db: Session, chat_key: str, operator_open_id: str
         + "\n\n【严格工作原则】\n"
         "1. **自主工具编排 & 绝不编造数据**：不要只口头空谈，优先调用最合适的工具完成操作；任何候选人分数、状态、云文档链接、AI 初面链接、飞书会议链接、空闲时段都必须来自工具真实返回。\n"
         "2. **无损附件槽优先（`attachment_id`）**：当用户上传了文件或粘贴了长段 JD / 简历、消息里带有 `attachment_id=att_xxxx` 时，**直接把 `attachment_id` 传给 `create_job_description` / `analyze_resume_text` / `match_resume_to_jds`**，不需要在工具参数里重抄整段长文（更快且 100% 保留原文与 PDF 原件）。\n"
-        "3. **干净建岗 + 主动询问硬门槛 & 按需捞人**：判断用户发来的是岗位描述/JD（无论是贴文字、富文本、截图还是上传 JD 文件）时，直接调用 `create_job_description` 建岗（绝不反问要不要建岗），且**绝不要**主动顺带调用 `recommend_candidates_for_jd` 捞人；若 `create_job_description` 返回 `needs_hard_criteria_confirmation=true`（建岗时尚未设硬门槛），**务必在回复末尾简洁问一句 HR 是否需要设定硬性初筛门槛**（如最低工作年限、本科/硕士、985/211/海外名校、最低匹配分、必备技能、城市），提示可直接在建岗卡片的下拉选项里逐项勾选保存，或直接回复设定，后续随时也能改；用户回复具体门槛要求时立即调用 `update_jd_hard_criteria` 保存。\n"
+        "3. **干净建岗 + 主动询问硬门槛 & 卡片重发对齐上下文**：判断用户发来的是岗位描述/JD（无论是贴文字、富文本、截图还是上传 JD 文件）时，直接调用 `create_job_description` 建岗（绝不反问要不要建岗），且**绝不要**主动顺带调用 `recommend_candidates_for_jd` 捞人；若 `create_job_description` 返回 `needs_hard_criteria_confirmation=true`（建岗时尚未设硬门槛），**务必先看 `card_pushed`**：若 `card_pushed=true` 再提示可在上方建岗卡片下拉勾选或直接回复设定，若 `card_pushed=false` 则如实说明卡片未送达并可直接调用 `push_jd_card` 重发或让用户文字回复门槛。当用户说「选项呢 / 卡片没看到 / 重新发一遍卡片」时，**务必先核对上方历史对话与「上一次涉及的交互卡片类型」**：若刚在聊建岗或硬门槛则调用 `push_jd_card`，若刚在聊某位候选人则只对该候选人调用 `push_candidate_card`，严禁驴唇不对马嘴乱发无关卡片！用户回复具体门槛要求时立即调用 `update_jd_hard_criteria` 保存。\n"
         "4. **简历评估与多岗反问**：判断用户发来的是候选人简历时，调用 `analyze_resume_text`（若用户明确只要先看各岗匹配度则调 `match_resume_to_jds`）；系统在未锁岗且多岗在招时会自动弹选岗反问卡片；用户回复“选第1个/用XX岗”时调用 `confirm_pending_resume_jd`。\n"
         "5. **AI 初面、题本加题与文字稿闭环**：用户要给某候选人题本追加 HR/技术必问题时调用 `add_custom_interview_question`（后续 AI 面试将 100% 优先按题本问到）；用户要给候选人发 AI 初面/AI 面试链接时调用 `create_ai_interview_invite`；用户要看/导出 AI 面试完整文字稿时调用 `generate_report(report_type='interview_transcript')`；要约真人飞书视频会议时先查 `check_calendar_freebusy` 或直接调 `schedule_interview`。\n"
         "6. **岗位与人才库活跃语义**：问「现在人才库有哪些人 / 看看人才库」时，指全库活跃候选人，调 `search_candidates` 不要传 `pipeline_status='talent_pool'`（仅当明确问“储备池/待定池”时才过滤）；某人状态更新为 `offer` 且岗位招满时主动提示是否关闭岗位。\n"
@@ -3337,7 +3505,7 @@ def run_feishu_copilot_agent(
             client = llm_gateway._build_client()
             sys_prompt = _build_agent_system_prompt(db, chat_key, operator_open_id)
             with _MEMORY_LOCK:
-                history_msgs = list(bucket.get("messages") or [])[-8:]
+                history_msgs = list(bucket.get("messages") or [])[-_LLM_CONTEXT_HISTORY_MESSAGES:]
             messages: list[dict[str, Any]] = [{"role": "system", "content": sys_prompt}]
             messages.extend(history_msgs)
             messages.append({"role": "user", "content": llm_user_content})
@@ -3431,15 +3599,19 @@ def run_feishu_copilot_agent(
         )
         tools_trace.extend(fb_tools)
 
-    # Save rolling multi-turn memory for follow-up questions (never store base64 blobs in memory!)
+    # Save 24-hour rolling multi-turn memory to RAM + SQLite (never store base64 blobs in memory!)
+    mem_snapshot: dict[str, Any] | None = None
     with _MEMORY_LOCK:
         b = _CHAT_MEMORY.get(chat_key)
         if b is not None:
             mem_user = f"[发送了 {len(valid_images)} 张图片] {clean_text}" if valid_images else clean_text
-            b["messages"].append({"role": "user", "content": mem_user[:800]})
-            b["messages"].append({"role": "assistant", "content": reply_text[:1200]})
+            b["messages"].append({"role": "user", "content": mem_user[:1000]})
+            b["messages"].append({"role": "assistant", "content": reply_text[:1500]})
             b["messages"] = b["messages"][-_MAX_HISTORY_MESSAGES:]
             b["updated_at"] = time.time()
+            mem_snapshot = {**b, "messages": list(b["messages"])}
+    if mem_snapshot is not None:
+        _persist_memory_bucket_to_db(chat_key, mem_snapshot)
 
     clean_event_id = (event_id or "").strip()
     tool_names = [t["tool"] for t in tools_trace]

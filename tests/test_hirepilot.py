@@ -4790,6 +4790,70 @@ def test_second_round_questions_generated_from_round1_ai_interview(client: TestC
     assert regen.json()["question_count"] >= 10
 
 
+def test_feishu_chat_memory_24h_sqlite_persistence_and_push_jd_card(client: TestClient):
+    """Verify Feishu Agent chat memory persists 24h in SQLite across restarts and `push_jd_card` re-pushes JD cards."""
+    from backend.agents import feishu_agent as fa
+    from backend.core.database import SessionLocal
+    from backend.models.orm import JobDescription
+
+    assert fa._MEMORY_TTL_SECONDS == 24 * 3600
+    assert fa._MAX_HISTORY_MESSAGES >= 24
+    assert fa._LLM_CONTEXT_HISTORY_MESSAGES >= 16
+
+    chat_key = "oc_persist_mem_24h_test"
+    with SessionLocal() as db:
+        jd = JobDescription(
+            title="Agent 后端工程师",
+            department="研发中心",
+            status="active",
+            raw_text="岗位职责：开发 Agent 执行链路，Python/FastAPI/LangGraph，1-3年经验，本科及以上。",
+            parsed_json=json.dumps({"title": "Agent 后端工程师", "must_have_skills": ["Python", "LangGraph"]}, ensure_ascii=False),
+        )
+        db.add(jd)
+        db.commit()
+        db.refresh(jd)
+        jd_id = jd.id
+
+    fa.remember_chat_context(
+        chat_key,
+        jd_id=jd_id,
+        jd_title="Agent 后端工程师",
+        card_type="jd_created",
+        system_note="已建好岗位 Agent 后端工程师并推送门槛卡片",
+    )
+
+    # Simulate a full server restart by clearing the in-memory dict!
+    with fa._MEMORY_LOCK:
+        fa._CHAT_MEMORY.clear()
+
+    # Memory MUST hydrate cleanly from SQLite!
+    bucket = fa._get_memory_bucket(chat_key)
+    assert bucket["last_jd_id"] == jd_id
+    assert bucket["last_jd_title"] == "Agent 后端工程师"
+    assert bucket["last_card_type"] == "jd_created"
+    assert any("Agent 后端工程师" in m.get("content", "") for m in bucket["messages"])
+
+    # Verify system prompt surfaces last JD & last card type, and `push_jd_card` tool works with zero args (via memory)
+    with SessionLocal() as db:
+        sys_prompt = fa._build_agent_system_prompt(db, chat_key, "")
+        assert "Agent 后端工程师" in sys_prompt
+        assert "push_jd_card" in sys_prompt
+
+        res = fa._execute_tool(
+            db,
+            "push_jd_card",
+            {},
+            chat_key=chat_key,
+            chat_id=chat_key,
+            operator_open_id="",
+            mode="simulated",
+        )
+        assert res["ok"] is True
+        assert res["card_pushed"] is True
+        assert res["jd_id"] == jd_id
+
+
+
 
 
 
