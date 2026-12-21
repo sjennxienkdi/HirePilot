@@ -158,6 +158,10 @@ class InterviewQuestion(BaseModel):
     expected_good_answer: str = Field(..., description="高分回答要点参考")
     scoring_rubric: str = Field(..., description="可量化的评分标准（如 1-5 分或 优/良/差 界定）")
     follow_up_hint: str = Field(default="", description="面试官进阶追问方向")
+    stage: str = Field(default="", description="五段式初面所属阶段（intro/project_intro/project_probe/jd_skill/closing_fit）")
+    source: Literal["ai", "custom"] = Field(default="ai", description="题目来源：ai 生成或 custom（HR/技术补充）")
+    added_by: str = Field(default="", description="补充人角色（如 技术面试官 / HR）")
+    must_ask: bool = Field(default=False, description="是否标记为 AI 面试必问加题")
 
 
 class QuestionSetOutput(BaseModel):
@@ -223,6 +227,10 @@ class InterviewTurnResponse(BaseModel):
         default_factory=list,
         description="（仅演示辅助）可选的候选人快速示例回答思路",
     )
+    workbook_question_id: Optional[int] = Field(default=None, description="本轮关联执行的定制题本编号")
+    workbook_question_source: str = Field(default="", description="题本来源：ai 或 custom")
+    workbook_question_added_by: str = Field(default="", description="若为自定义加题，记录补充角色（技术面试官/HR）")
+    workbook_question_text: str = Field(default="", description="关联题本原题摘要")
 
 
 class InterviewCompetencyDimension(BaseModel):
@@ -329,6 +337,31 @@ class CandidateStatusUpdate(BaseModel):
 class CandidateBatchStatusUpdate(BaseModel):
     candidate_ids: list[str] = Field(..., min_length=1, max_length=100)
     pipeline_status: Literal["screened", "advance_interview", "interviewing", "talent_pool", "expired", "rejected", "offer"]
+
+
+class CustomQuestionCreateRequest(BaseModel):
+    question: str = Field(..., min_length=4, max_length=800)
+    stage: Literal["intro", "project_intro", "project_probe", "jd_skill", "closing_fit"] = "jd_skill"
+    added_by: str = Field(default="技术面试官", max_length=60)
+    difficulty: Literal["基础", "进阶", "专家"] = "进阶"
+    competency_focus: str = Field(default="", max_length=300)
+    expected_good_answer: str = Field(default="", max_length=600)
+    scoring_rubric: str = Field(default="", max_length=400)
+    resume_anchor: str = Field(default="", max_length=200)
+    must_ask: bool = True
+    sync_feishu_doc: bool = False
+
+
+class CustomQuestionUpdateRequest(BaseModel):
+    question: Optional[str] = Field(default=None, min_length=4, max_length=800)
+    stage: Optional[Literal["intro", "project_intro", "project_probe", "jd_skill", "closing_fit"]] = None
+    added_by: Optional[str] = Field(default=None, max_length=60)
+    difficulty: Optional[Literal["基础", "进阶", "专家"]] = None
+    competency_focus: Optional[str] = Field(default=None, max_length=300)
+    expected_good_answer: Optional[str] = Field(default=None, max_length=600)
+    scoring_rubric: Optional[str] = Field(default=None, max_length=400)
+    must_ask: Optional[bool] = None
+    sync_feishu_doc: bool = False
 
 
 class InterviewStartRequest(BaseModel):

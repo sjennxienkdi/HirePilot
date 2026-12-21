@@ -74,6 +74,7 @@ STANDARD_BITABLE_FIELDS: list[tuple[str, int]] = [
     ("核心风险提示", 1),
     ("AI模拟面试分(0-10)", 1),
     ("面试题本云文档", 1),
+    ("面试文字稿云文档", 1),
     ("联系方式", 1),
     ("候选人ID", 1),
     ("HR校准分(0-10)", 1),
@@ -238,22 +239,17 @@ def _extract_candidate_profile_lines(candidate: Candidate) -> list[str]:
 
 def _question_stage_bucket(q: dict[str, Any], idx: int, total: int) -> tuple[str, str]:
     """Map each question in the tailored set cleanly into our 5-stage first-round interview guide."""
-    q_text = str(q.get("question") or "")
-    anchor = str(q.get("resume_anchor") or "")
-    cat = str(q.get("category") or "")
-    combined = f"{q_text} {anchor}"
+    from backend.services.workbook import WORKBOOK_STAGE_SECTION_TITLES, classify_workbook_question_stage
 
-    if idx == 1 and ("自我介绍" in combined or "破冰" in combined or "个人背景" in combined):
-        return ("stage1", "阶段一：破冰开场 · 自我介绍（1 题）")
-    if idx == 2 and ("最近" in combined or "项目概述" in combined or cat == "项目核验"):
-        return ("stage2", "阶段二：最近项目概述（1 题）")
-    if idx == total and any(k in combined for k in ("协作", "求职", "意向", "团队", "期待", "沟通方式", "30 天")):
-        return ("stage5", "阶段五：收尾沟通 · 协作习惯与求职意向（1 题）")
-    if 3 <= idx <= 6 and any(k in combined for k in ("项目", "业务", "架构", "实现", "难点", "踩坑", "复盘", "优化", "分工")) or cat == "项目核验":
-        return ("stage3", "阶段三：项目递进追问（业务细节 → 技术方案 → 核心实现 → 难点优化）")
-    if any(k in combined for k in ("协作", "求职意向", "入职前 30 天", "沟通协作方式")):
-        return ("stage5", "阶段五：收尾沟通 · 协作习惯与求职意向（1 题）")
-    return ("stage4", "阶段四：岗位 JD 必备技能问答（按技能大类去重 · 温和摸底）")
+    stage_key = classify_workbook_question_stage(q, idx, total)
+    stage_map = {
+        "intro": ("stage1", WORKBOOK_STAGE_SECTION_TITLES["intro"]),
+        "project_intro": ("stage2", WORKBOOK_STAGE_SECTION_TITLES["project_intro"]),
+        "project_probe": ("stage3", WORKBOOK_STAGE_SECTION_TITLES["project_probe"]),
+        "jd_skill": ("stage4", WORKBOOK_STAGE_SECTION_TITLES["jd_skill"]),
+        "closing_fit": ("stage5", WORKBOOK_STAGE_SECTION_TITLES["closing_fit"]),
+    }
+    return stage_map.get(stage_key, ("stage4", WORKBOOK_STAGE_SECTION_TITLES["jd_skill"]))
 
 
 def _md_table_cell(text: str, max_len: int = 68) -> str:
@@ -373,15 +369,30 @@ def build_interview_guide_markdown(candidate: Candidate, jd: JobDescription) -> 
         stage_titles[key] = title
         grouped[key].append(q)
 
+    custom_qs = [q for q in questions if isinstance(q, dict) and (q.get("source") == "custom" or q.get("must_ask"))]
+    if custom_qs:
+        lines.extend(
+            [
+                f"> **★ HR / 技术面试官特别补充必问题（共 {len(custom_qs)} 题，AI 初面时将 100% 优先必问）**：",
+                *[
+                    f"> - **Q{cq.get('id')} [{cq.get('added_by') or '技术面试官'}必问]**：{cq.get('question')}"
+                    for cq in custom_qs
+                ],
+                "",
+            ]
+        )
+
     for skey in stage_order:
         bucket = grouped.get(skey) or []
         if not bucket:
             continue
         lines.extend([f"### {stage_titles[skey]}", ""])
         for q in bucket:
+            is_custom = bool(q.get("source") == "custom" or q.get("must_ask"))
+            custom_badge = f"★ {q.get('added_by') or '技术面试官'}必问 · " if is_custom else ""
             lines.extend(
                 [
-                    f"#### Q{q.get('id')}. [{q.get('category')} · {q.get('difficulty')}] {q.get('question')}",
+                    f"#### Q{q.get('id')}. [{custom_badge}{q.get('category')} · {q.get('difficulty')}] {q.get('question')}",
                     f"- **核心考察点**：{q.get('competency_focus')}",
                     f"- **简历/JD 锚点**：{q.get('resume_anchor', '')}",
                     f"- **理想回应要点**：{q.get('expected_good_answer')}",
@@ -408,6 +419,170 @@ def build_interview_guide_markdown(candidate: Candidate, jd: JobDescription) -> 
             "- **交接给二面/技术面试官的重点核验事项**：_（填写需深入考察的 1–2 个方向）_",
         ]
     )
+
+    return "\n".join(lines)
+
+
+def build_interview_transcript_markdown(
+    session: InterviewSession,
+    candidate: Candidate,
+    jd: JobDescription | None,
+) -> str:
+    """Compile a complete verbatim AI Interview Transcript + 5-Dimension Evaluation Markdown document."""
+    transcript: list[dict[str, Any]] = json.loads(session.transcript_json or "[]")
+    state: dict[str, Any] = json.loads(session.state_json or "{}")
+    report: dict[str, Any] = json.loads(session.report_json or "{}") if session.report_json else {}
+    turn_analyses: list[dict[str, Any]] = state.get("turn_analyses") or []
+
+    jd_title = jd.title if jd else session.jd_id
+    jd_dept = f"（{jd.department}）" if (jd and (jd.department or "").strip()) else ""
+    has_complete = report.get("coverage_status") == "complete"
+    score_str = f"**{session.overall_score:.1f} / 10**" if (report and has_complete) else "证据不足 / 进行中"
+    rec_str = report.get("hiring_recommendation") or session.recommendation or "待评定"
+    resume_url = (getattr(candidate, "feishu_resume_url", "") or "").strip()
+    doc_url = (candidate.feishu_doc_url or "").strip()
+    completed_str = (
+        session.completed_at.astimezone(CN_TZ).strftime("%Y-%m-%d %H:%M")
+        if session.completed_at
+        else _now_cn_str()
+    )
+
+    lines = [
+        f"# AI 初面完整面试文字稿与评估报告 · {candidate.name}",
+        "",
+        f"> **应聘岗位**：{jd_title}{jd_dept}",
+        f"> **AI 面试官**：{session.persona_name} ｜ **完成轮次**：{session.current_turn} / {session.max_turns} 轮 ｜ **完成时间**：{completed_str}",
+        f"> **AI 初面结论**：{score_str}（{rec_str}） ｜ **会话 ID**：`{session.id}`",
+    ]
+    if resume_url.startswith(("http://", "https://")):
+        lines.append(f"> **📎 简历原件**：[{candidate.source_filename or '点击预览简历原件'}]({resume_url})")
+    if doc_url.startswith(("http://", "https://")):
+        lines.append(f"> **📄 五段式初面题本**：[点击打开定制面试题本]({doc_url})")
+
+    # Section 1: 5-Dim Evaluation Summary
+    if report:
+        lines.extend(["", "## 一、AI 初面五维评估速览", ""])
+        if report.get("executive_summary"):
+            lines.append(f"> **🎯 核心总结**：{report['executive_summary']}")
+            lines.append("")
+        dims = report.get("dimensions") or []
+        if dims:
+            lines.extend(
+                [
+                    "| 初面评估维度 | 得分（0–10） | 对话证据轮次 | 评估评语 |",
+                    "| :--- | :---: | :---: | :--- |",
+                ]
+            )
+            for d in dims:
+                sc_cell = f"**{float(d.get('score', 0)):.1f}**" if has_complete else "待补充"
+                lines.append(
+                    f"| **{d.get('dimension', '')}** | {sc_cell} | {_md_table_cell(str(d.get('turn_reference') or '-'), 24)} "
+                    f"| {_md_table_cell(str(d.get('comment') or ''), 85)} |"
+                )
+            lines.append("")
+        if report.get("highlights"):
+            lines.append("### ✨ 对话亮点")
+            for h in report["highlights"]:
+                lines.append(f"- {h}")
+            lines.append("")
+        if report.get("potential_risks"):
+            lines.append("### ⚠️ 潜在风险与待核实点")
+            for r in report["potential_risks"]:
+                lines.append(f"- {r}")
+            lines.append("")
+        if report.get("next_round_suggestions"):
+            lines.append("### 🧭 下一轮复试定向考察建议")
+            for idx, s in enumerate(report["next_round_suggestions"], start=1):
+                lines.append(f"{idx}. {s}")
+
+    # Build chronological Q&A turn pairs from transcript
+    interviewer_by_turn: dict[int, dict[str, Any]] = {}
+    candidate_by_turn: dict[int, dict[str, Any]] = {}
+    for msg in transcript:
+        t = int(msg.get("turn", 0))
+        if msg.get("role") == "interviewer":
+            interviewer_by_turn[t] = msg
+        elif msg.get("role") == "candidate":
+            candidate_by_turn[t] = msg
+
+    max_candidate_turn = max(candidate_by_turn.keys(), default=0)
+
+    # Section 2: Workbook Execution Coverage Audit
+    wb_rows: list[str] = []
+    for k in range(1, max_candidate_turn + 1):
+        ask_msg = interviewer_by_turn.get(k - 1) or {}
+        wb_id = ask_msg.get("workbook_question_id")
+        if wb_id is not None:
+            wb_src = str(ask_msg.get("workbook_question_source") or "ai")
+            wb_author = str(ask_msg.get("workbook_question_added_by") or "")
+            src_label = f"★ {wb_author or '技术面试官'}必问" if wb_src == "custom" else "AI 定制题本"
+            stage_lbl = _md_table_cell(str(ask_msg.get("strategy_label") or f"第{k}轮"), 30)
+            wb_txt = _md_table_cell(str(ask_msg.get("workbook_question_text") or ask_msg.get("content") or ""), 66)
+            wb_rows.append(f"| 第 {k} 轮 | Q{wb_id} | {src_label} | {stage_lbl} | {wb_txt} |")
+
+    if wb_rows:
+        lines.extend(
+            [
+                "",
+                "## 二、定制题本执行与必问题覆盖记录",
+                "",
+                "| 对话轮次 | 题本编号 | 题目来源 | 所属阶段 | 题本原题摘要 |",
+                "| :---: | :---: | :---: | :--- | :--- |",
+                *wb_rows,
+            ]
+        )
+
+    # Section 3: Full Verbatim Transcript
+    sec_num = "三" if wb_rows else "二"
+    lines.extend(["", f"## {sec_num}、完整面试逐字文字稿（共 {max_candidate_turn} 轮问答）", ""])
+    if max_candidate_turn == 0:
+        opening = interviewer_by_turn.get(0)
+        if opening:
+            lines.append(f"**🎙️ 面试官（{session.persona_name}）**：{opening.get('content', '')}")
+        lines.append("")
+        lines.append("_（候选人尚未提交回答）_")
+    else:
+        for k in range(1, max_candidate_turn + 1):
+            ask_msg = interviewer_by_turn.get(k - 1) or {}
+            ans_msg = candidate_by_turn.get(k) or {}
+            next_ai = interviewer_by_turn.get(k) or {}
+            snap = next_ai.get("analysis_snapshot") or (turn_analyses[k - 1] if k - 1 < len(turn_analyses) else None)
+
+            stage_lbl = str(ask_msg.get("strategy_label") or f"第 {k} 轮交流").strip()
+            wb_id = ask_msg.get("workbook_question_id")
+            wb_src = str(ask_msg.get("workbook_question_source") or "")
+            wb_author = str(ask_msg.get("workbook_question_added_by") or "")
+            wb_badge = ""
+            if wb_id is not None:
+                wb_badge = (
+                    f" ｜ ★ {wb_author or '技术面试官'}必问 Q{wb_id}"
+                    if wb_src == "custom"
+                    else f" ｜ 依据题本 Q{wb_id}"
+                )
+
+            lines.append(f"### 第 {k} 轮 · {stage_lbl}{wb_badge}")
+            lines.append("")
+            if ask_msg.get("content"):
+                lines.append(f"**🎙️ 面试官（{session.persona_name}）**：{str(ask_msg['content']).strip()}")
+                lines.append("")
+            if ans_msg.get("content"):
+                lines.append(f"**💬 候选人（{candidate.name}）**：{str(ans_msg['content']).strip()}")
+                lines.append("")
+            if isinstance(snap, dict) and snap:
+                rel = snap.get("relevance_score", snap.get("star_completeness", "-"))
+                cla = snap.get("clarity_score", "-")
+                dep = snap.get("depth_score", "-")
+                takeaway = str(snap.get("key_takeaway") or "").strip()
+                note_tail = f" · {takeaway}" if takeaway else ""
+                lines.append(f"> **📊 AI 当轮记录**：回应质量 {rel}/10 ｜ 沟通表达 {cla}/10 ｜ 内容扎实 {dep}/10{note_tail}")
+                lines.append("")
+
+        closing_msg = interviewer_by_turn.get(max_candidate_turn)
+        if closing_msg and closing_msg.get("strategy_used") == "wrap_up" and closing_msg.get("content"):
+            lines.append("### 面试收尾致谢")
+            lines.append("")
+            lines.append(f"**🎙️ 面试官（{session.persona_name}）**：{str(closing_msg['content']).strip()}")
+            lines.append("")
 
     return "\n".join(lines)
 
@@ -1702,10 +1877,22 @@ def build_interview_report_card(
         decision_buttons = [review_btn]
 
     resource_buttons: list[dict[str, Any]] = []
+    transcript_doc_url = (getattr(session, "transcript_doc_url", "") or "").strip()
+    if transcript_doc_url.startswith(("http://", "https://")):
+        resource_buttons.append(_make_url_button("📝 打开完整面试文字稿", transcript_doc_url, btn_type="default"))
     if getattr(candidate, "feishu_resume_url", "") and str(candidate.feishu_resume_url).startswith(("http://", "https://")):
         resource_buttons.append(_make_url_button("📎 查看简历原件", candidate.feishu_resume_url, btn_type="default"))
     if candidate.feishu_doc_url:
         resource_buttons.append(_make_url_button("📄 打开题本云文档", candidate.feishu_doc_url, btn_type="default"))
+
+    doc_links_lines: list[str] = []
+    if transcript_doc_url.startswith(("http://", "https://")):
+        doc_links_lines.append(f"📝 **完整面试文字稿**：[点击打开飞书云文档逐字稿]({transcript_doc_url})")
+    if candidate.feishu_doc_url and str(candidate.feishu_doc_url).startswith(("http://", "https://")):
+        doc_links_lines.append(f"📄 **五段式面试题本**：[点击打开飞书云文档题本]({candidate.feishu_doc_url})")
+    if getattr(candidate, "feishu_resume_url", "") and str(candidate.feishu_resume_url).startswith(("http://", "https://")):
+        doc_links_lines.append(f"📎 **简历原件**：[{candidate.source_filename or '点击预览简历原件'}]({candidate.feishu_resume_url})")
+    doc_links_block = ("\n\n" + "\n".join(doc_links_lines)) if doc_links_lines else ""
 
     elements: list[dict[str, Any]] = [
         {
@@ -1749,6 +1936,7 @@ def build_interview_report_card(
                 f"**对话亮点**\n{highlights_md}\n\n"
                 f"**潜在风险**\n{risks_md}\n\n"
                 f"**下一轮考察建议**\n{next_md}"
+                f"{doc_links_block}"
             ),
         },
     ]
@@ -2919,6 +3107,46 @@ def create_feishu_doc_via_openapi(
     )
 
 
+def create_feishu_transcript_doc_via_openapi(
+    db: Session,
+    *,
+    session: InterviewSession,
+    candidate: Candidate,
+    jd: JobDescription | None,
+    folder_token: str = "",
+    sync_bitable: bool = True,
+    notify_chat: bool = False,
+    chat_id: str = "",
+) -> dict[str, Any]:
+    """Create a dedicated Feishu Cloud Doc containing the full verbatim AI interview transcript & report."""
+    ensure_candidate_feishu_resume_url(db, candidate)
+    jd_title = jd.title if jd else session.jd_id
+    score_tag = f"{session.overall_score:.1f}/10" if session.overall_score else "待复核"
+    title = f"AI初面完整文字稿 · {candidate.name}（{jd_title} · {score_tag}）"
+    markdown_content = build_interview_transcript_markdown(session, candidate, jd)
+    res = create_custom_feishu_doc_via_openapi(
+        db,
+        title=title,
+        markdown_content=markdown_content,
+        candidate=candidate,
+        jd=jd,
+        doc_kind="interview_transcript",
+        save_as_candidate_doc=False,
+        folder_token=folder_token,
+        sync_bitable=False,
+        notify_chat=notify_chat,
+        chat_id=chat_id,
+    )
+    if res.get("ok") and res.get("doc_url"):
+        session.transcript_doc_url = str(res["doc_url"])
+        session.transcript_doc_token = str(res.get("document_id") or "")
+        db.commit()
+        db.refresh(session)
+        if sync_bitable:
+            schedule_live_bitable_upsert([candidate.id], reason="生成面试文字稿云文档")
+    return res
+
+
 # ============================================================
 # 5. Feishu Bitable Auto-Bootstrap & Live In-Place ATS Maintenance
 # ============================================================
@@ -3094,6 +3322,12 @@ def _build_bitable_fields(
     hr_decision_text = (candidate.hr_decision or "").strip() or "待复核"
     hr_note_text = (candidate.hr_note or "").strip() or "—"
 
+    transcript_doc_text = (
+        sess.transcript_doc_url
+        if (sess is not None and (getattr(sess, "transcript_doc_url", "") or "").strip())
+        else ("待生成" if sess is not None else "待面试")
+    )
+
     row_fields: dict[str, Any] = {
         "候选人姓名": candidate.name,
         "应聘岗位": jd.title if jd else "",
@@ -3109,6 +3343,7 @@ def _build_bitable_fields(
         "核心风险提示": "；".join(r.get("category", "") for r in eval_data.get("red_flags", [])[:3]) or "无",
         "AI模拟面试分(0-10)": interview_score_text,
         "面试题本云文档": candidate.feishu_doc_url or "待生成",
+        "面试文字稿云文档": transcript_doc_text,
         "联系方式": f"{candidate.phone} / {candidate.email}".strip(" /"),
         "候选人ID": candidate.id,
         "HR校准分(0-10)": hr_score_text,

@@ -77,6 +77,10 @@ def init_db() -> None:
             int_cols = {row[1] for row in conn.execute(text("PRAGMA table_info(interview_sessions)")).fetchall()}
             if "invite_token" not in int_cols:
                 conn.execute(text("ALTER TABLE interview_sessions ADD COLUMN invite_token VARCHAR(96) DEFAULT ''"))
+            if "transcript_doc_url" not in int_cols:
+                conn.execute(text("ALTER TABLE interview_sessions ADD COLUMN transcript_doc_url VARCHAR(512) DEFAULT ''"))
+            if "transcript_doc_token" not in int_cols:
+                conn.execute(text("ALTER TABLE interview_sessions ADD COLUMN transcript_doc_token VARCHAR(128) DEFAULT ''"))
 
 
 def get_db() -> Generator[Session, None, None]:

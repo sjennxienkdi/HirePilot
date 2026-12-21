@@ -358,6 +358,18 @@ export function ScreeningView({
   const [weightDraft, setWeightDraft] = useState<Record<string, number>>({});
   const [ratingQId, setRatingQId] = useState<number | null>(null);
 
+  // HR / Tech Custom Must-Ask Question composer state
+  const [showCustomQForm, setShowCustomQForm] = useState(false);
+  const [customQText, setCustomQText] = useState('');
+  const [customQStage, setCustomQStage] = useState<'jd_skill' | 'project_probe' | 'closing_fit' | 'project_intro' | 'intro'>('jd_skill');
+  const [customQAddedBy, setCustomQAddedBy] = useState('技术面试官');
+  const [customQDifficulty, setCustomQDifficulty] = useState<'基础' | '进阶' | '专家'>('进阶');
+  const [customQFocus, setCustomQFocus] = useState('');
+  const [customQExpected, setCustomQExpected] = useState('');
+  const [customQSyncDoc, setCustomQSyncDoc] = useState(true);
+  const [savingCustomQ, setSavingCustomQ] = useState(false);
+  const [deletingQId, setDeletingQId] = useState<number | null>(null);
+
   const resumeInputRef = useRef<HTMLInputElement>(null);
   const jdFileInputRef = useRef<HTMLInputElement>(null);
 
@@ -944,6 +956,54 @@ export function ScreeningView({
       onToast(err.message || '生成定制面试题失败', 'error');
     } finally {
       setGeneratingQuestions(false);
+    }
+  };
+
+  const handleAddCustomQuestion = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeCandidate || !customQText.trim()) return;
+    setSavingCustomQ(true);
+    try {
+      const res = await api.addCustomCandidateQuestion(activeCandidate.id, {
+        question: customQText.trim(),
+        stage: customQStage,
+        added_by: customQAddedBy.trim() || '技术面试官',
+        difficulty: customQDifficulty,
+        competency_focus: customQFocus.trim(),
+        expected_good_answer: customQExpected.trim(),
+        must_ask: true,
+        sync_feishu_doc: Boolean(customQSyncDoc && activeCandidate.feishu_doc_url),
+      });
+      setCustomQText('');
+      setCustomQFocus('');
+      setCustomQExpected('');
+      setShowCustomQForm(false);
+      await onRefresh();
+      onToast(
+        res.doc_refreshed
+          ? `已加入必问题 Q${res.question.id}，AI 面试官将 100% 优先发问，并已同步刷新飞书云文档题本！`
+          : `已加入必问题 Q${res.question.id}，后续发起 AI 初面时面试官将 100% 优先问到该题！`,
+        'success',
+      );
+    } catch (err: any) {
+      onToast(err.message || '添加自定义必问题失败', 'error');
+    } finally {
+      setSavingCustomQ(false);
+    }
+  };
+
+  const handleDeleteCustomQuestion = async (e: React.MouseEvent, questionId: number) => {
+    e.stopPropagation();
+    if (!activeCandidate || deletingQId !== null) return;
+    setDeletingQId(questionId);
+    try {
+      await api.deleteCandidateQuestion(activeCandidate.id, questionId);
+      await onRefresh();
+      onToast(`已从题本移除 Q${questionId}`, 'info');
+    } catch (err: any) {
+      onToast(err.message || '删除题目失败', 'error');
+    } finally {
+      setDeletingQId(null);
     }
   };
 
@@ -2563,6 +2623,133 @@ export function ScreeningView({
 
                 {detailTab === 'questions' && (
                   <div className="space-y-4">
+                    {/* HR / Tech Interviewer Custom Must-Ask Question Bar */}
+                    <div className="rounded-xl border border-amber-200/80 bg-gradient-to-r from-amber-50/70 via-white to-violet-50/50 p-3.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-xs font-bold text-slate-900">
+                              ★ 技术面试官 / HR 补充必问题（与 AI 初面实时联动）
+                            </span>
+                            <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-semibold text-amber-800">
+                              AI 面试官开面时严格按此题本出题，自定义加题 100% 优先必问
+                            </span>
+                          </div>
+                          <p className="mt-0.5 text-[11px] text-slate-500">
+                            自我介绍、最近项目概述、岗位技术题与开放问题均可直接在此增补，也可在飞书私聊告诉机器人自动加题。
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setShowCustomQForm((v) => !v)}
+                          className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-semibold text-white shadow-xs transition hover:bg-amber-600"
+                        >
+                          {showCustomQForm ? <X className="h-3.5 w-3.5" /> : <Plus className="h-3.5 w-3.5" />}
+                          {showCustomQForm ? '收起表单' : '添加 HR / 技术必问题'}
+                        </button>
+                      </div>
+
+                      {showCustomQForm && (
+                        <form onSubmit={handleAddCustomQuestion} className="mt-3 space-y-3 border-t border-amber-200/70 pt-3">
+                          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+                            <label className="space-y-1 text-[11px] font-medium text-slate-700">
+                              <span>归属初面阶段</span>
+                              <select
+                                value={customQStage}
+                                onChange={(e) => setCustomQStage(e.target.value as any)}
+                                className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-800"
+                              >
+                                <option value="jd_skill">阶段四 · 岗位技术问题（确定必考）</option>
+                                <option value="project_probe">阶段三 · 项目递进追问（定向核验）</option>
+                                <option value="closing_fit">阶段五 · 开放问题 / 协作与意向</option>
+                                <option value="project_intro">阶段二 · 最近项目概述</option>
+                                <option value="intro">阶段一 · 自我介绍</option>
+                              </select>
+                            </label>
+                            <label className="space-y-1 text-[11px] font-medium text-slate-700">
+                              <span>出题身份</span>
+                              <select
+                                value={customQAddedBy}
+                                onChange={(e) => setCustomQAddedBy(e.target.value)}
+                                className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-800"
+                              >
+                                <option value="技术面试官">技术面试官</option>
+                                <option value="HR">HR</option>
+                                <option value="业务负责人">业务负责人</option>
+                              </select>
+                            </label>
+                            <label className="space-y-1 text-[11px] font-medium text-slate-700">
+                              <span>难度层级</span>
+                              <select
+                                value={customQDifficulty}
+                                onChange={(e) => setCustomQDifficulty(e.target.value as any)}
+                                className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-800"
+                              >
+                                <option value="基础">基础</option>
+                                <option value="进阶">进阶</option>
+                                <option value="专家">专家</option>
+                              </select>
+                            </label>
+                          </div>
+
+                          <div className="space-y-1">
+                            <label className="text-[11px] font-medium text-slate-700">必问问题正文 *</label>
+                            <textarea
+                              rows={2}
+                              required
+                              value={customQText}
+                              onChange={(e) => setCustomQText(e.target.value)}
+                              placeholder="例如：请结合你最近做的 Agent 系统，谈谈在工具调用超时或返回异常时，你怎么设计重试、幂等与兜底降级？"
+                              className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-800 focus:border-amber-400 focus:outline-none focus:ring-2 focus:ring-amber-100"
+                            />
+                          </div>
+
+                          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                            <input
+                              type="text"
+                              value={customQFocus}
+                              onChange={(e) => setCustomQFocus(e.target.value)}
+                              placeholder="选填：希望重点考察什么能力？（如：工程稳定性与故障兜底思路）"
+                              className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-800 focus:border-amber-400 focus:outline-none"
+                            />
+                            <input
+                              type="text"
+                              value={customQExpected}
+                              onChange={(e) => setCustomQExpected(e.target.value)}
+                              placeholder="选填：理想回答要点参考（供 AI 面试官评分对齐）"
+                              className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-800 focus:border-amber-400 focus:outline-none"
+                            />
+                          </div>
+
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            {activeCandidate.feishu_doc_url ? (
+                              <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-600">
+                                <input
+                                  type="checkbox"
+                                  checked={customQSyncDoc}
+                                  onChange={(e) => setCustomQSyncDoc(e.target.checked)}
+                                  className="rounded border-slate-300 text-amber-500 focus:ring-amber-400"
+                                />
+                                保存后同步生成最新飞书云文档题本
+                              </label>
+                            ) : (
+                              <span className="text-[11px] text-slate-400">
+                                保存后发起 AI 初面或生成云文档题本时将自动带入本题
+                              </span>
+                            )}
+                            <button
+                              type="submit"
+                              disabled={savingCustomQ || customQText.trim().length < 4}
+                              className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-1.5 text-xs font-semibold text-white transition hover:bg-slate-800 disabled:opacity-50"
+                            >
+                              {savingCustomQ ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <CheckCircle2 className="h-3.5 w-3.5" />}
+                              确认加入必问题本
+                            </button>
+                          </div>
+                        </form>
+                      )}
+                    </div>
+
                     {activeCandidate.questions.length === 0 ? (
                       <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-brand-200 bg-brand-50/30 p-8 text-center">
                         <Sparkles className="h-9 w-9 text-brand-500" />
@@ -2636,10 +2823,15 @@ export function ScreeningView({
                                 : q.difficulty === '进阶'
                                 ? 'bg-amber-50 text-amber-700'
                                 : 'bg-emerald-50 text-emerald-700';
+                            const isCustomQ = q.source === 'custom' || Boolean(q.must_ask);
                             return (
                               <div
                                 key={q.id}
-                                className="overflow-hidden rounded-xl border border-slate-200/80 bg-white"
+                                className={`overflow-hidden rounded-xl border bg-white ${
+                                  isCustomQ
+                                    ? 'border-amber-300/90 ring-1 ring-amber-100'
+                                    : 'border-slate-200/80'
+                                }`}
                               >
                                 <div className="flex items-start gap-2 p-4">
                                   <button
@@ -2650,9 +2842,19 @@ export function ScreeningView({
                                   >
                                     <div className="space-y-1.5">
                                       <div className="flex flex-wrap items-center gap-2">
-                                        <span className="rounded bg-slate-900 px-1.5 py-0.5 text-[11px] font-bold text-white">
+                                        <span className={`rounded px-1.5 py-0.5 text-[11px] font-bold text-white ${isCustomQ ? 'bg-amber-600' : 'bg-slate-900'}`}>
                                           Q{q.id}
                                         </span>
+                                        {isCustomQ && (
+                                          <span className="rounded-md bg-amber-100 px-2 py-0.5 text-[11px] font-bold text-amber-900">
+                                            ★ {q.added_by || '技术面试官'}必问
+                                          </span>
+                                        )}
+                                        {q.stage_label && (
+                                          <span className="rounded-md bg-violet-50 px-2 py-0.5 text-[11px] font-semibold text-violet-700">
+                                            {q.stage_label}
+                                          </span>
+                                        )}
                                         <span className="rounded-md bg-brand-50 px-2 py-0.5 text-[11px] font-semibold text-brand-700">
                                           {q.category}
                                         </span>
@@ -2672,6 +2874,17 @@ export function ScreeningView({
                                     )}
                                   </button>
                                   <div className="flex shrink-0 items-center gap-1.5">
+                                    {isCustomQ && (
+                                      <button
+                                        type="button"
+                                        title="移除这道自定义加题"
+                                        disabled={deletingQId === q.id}
+                                        onClick={(e) => handleDeleteCustomQuestion(e, q.id)}
+                                        className="inline-flex items-center gap-1 rounded-md bg-slate-100 px-2 py-1 text-[11px] font-semibold text-slate-500 transition hover:bg-rose-50 hover:text-rose-700 disabled:opacity-50"
+                                      >
+                                        {deletingQId === q.id ? <Loader2 className="h-3 w-3 animate-spin" /> : <Trash2 className="h-3 w-3" />}
+                                      </button>
+                                    )}
                                     <button
                                       type="button"
                                       title="标记为高价值好题（喂入飞轮延续此类风格）"

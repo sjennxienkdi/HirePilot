@@ -2741,13 +2741,15 @@ def test_jd_lifecycle_close_and_talent_pool_time_expiry_mechanism(client: TestCl
         assert refreshed is not None
         assert refreshed.pipeline_status == "expired"
         assert "自动淘汰" in (refreshed.archived_reason or "")
-        # Verify 21-column Bitable payload carries "活跃状态" and ends with ("简历附件", 17)
+        # Verify 22-column Bitable payload carries "活跃状态", "面试文字稿云文档" and ends with ("简历附件", 17)
         other_jd_row = db.query(JobDescription).filter(JobDescription.id == other_jd["id"]).first()
         bt_fields = feishu_service._build_bitable_fields(
             db, refreshed, other_jd_row, attachment_file_token="boxcnMockResume01"
         )
-        assert len(feishu_service.STANDARD_BITABLE_FIELDS) == 21
+        assert len(feishu_service.STANDARD_BITABLE_FIELDS) == 22
+        assert ("面试文字稿云文档", 1) in feishu_service.STANDARD_BITABLE_FIELDS
         assert feishu_service.STANDARD_BITABLE_FIELDS[-1] == ("简历附件", 17)
+        assert "面试文字稿云文档" in bt_fields
         assert bt_fields["当前流程状态"] == "超时失效归档"
         assert "超时失效" in bt_fields["活跃状态"]
         assert bt_fields["简历附件"] == [{"file_token": "boxcnMockResume01"}]
@@ -4134,6 +4136,153 @@ def test_feishu_cards_split_button_rows_without_crowding():
         )
     )
     assert [len(r) for r in inv_rows] == [1, 2]
+
+    # 4. Interview Report Card WITH transcript_doc_url: 3 decisions + 2+1 resource rows (never crowded!)
+    sess_with_tx = SimpleNamespace(**vars(sess), transcript_doc_url="https://feishu.cn/docx/doxcn_transcript")
+    rep_tx_card = build_interview_report_card(sess_with_tx, cand, jd, report)
+    rep_tx_rows = _collect_button_rows(rep_tx_card)
+    assert [len(r) for r in rep_tx_rows] == [3, 2, 1]
+    assert "打开完整面试文字稿" in json.dumps(rep_tx_card, ensure_ascii=False)
+
+
+def test_workbook_driven_ai_interview_custom_questions_and_full_transcript(client: TestClient):
+    """End-to-end test:
+    1. HR / Tech interviewer appends custom must-ask tech & open questions to candidate's workbook via API & Feishu Agent.
+    2. AI Interviewer strictly follows the candidate's workbook across deterministic stages (intro, project_intro,
+       jd_skill with custom must-ask first, closing_fit with custom open question!).
+    3. Upon completion, full verbatim transcript Markdown & Feishu Cloud Doc export include every Q&A turn
+       plus workbook execution audit without overwriting the candidate's workbook Cloud Doc.
+    """
+    from backend.agents.feishu_agent import _execute_tool
+    from backend.core.database import SessionLocal
+    from backend.models.orm import Candidate, InterviewSession
+
+    client.post("/api/demo/load-samples")
+    cands = client.get("/api/candidates").json()["items"]
+    assert cands
+    cand = cands[0]
+    cid = cand["id"]
+    jd_id = cand["jd_id"]
+
+    # 1. Add a custom Tech Interviewer must-ask technical question via REST API
+    custom_tech_q = "请结合你过往的 Agent 项目，谈谈工具调用发生超时或半失败时你是如何设计幂等与重试兜底的？"
+    r_add = client.post(
+        f"/api/candidates/{cid}/questions/custom",
+        json={
+            "question": custom_tech_q,
+            "stage": "jd_skill",
+            "added_by": "技术面试官",
+            "difficulty": "进阶",
+            "competency_focus": "工具调用幂等与容错设计",
+            "must_ask": True,
+        },
+    )
+    assert r_add.status_code == 200
+    add_data = r_add.json()
+    assert add_data["ok"] is True
+    tech_qid = add_data["question"]["id"]
+    assert add_data["question"]["source"] == "custom"
+    assert add_data["question"]["must_ask"] is True
+    assert add_data["question"]["stage"] == "jd_skill"
+
+    # 2. Add a custom HR open-ended closing question via Feishu Agent tool!
+    custom_open_q = "如果入职可控核聚变研发数字化团队，前 90 天你最想先解决哪一类工程痛点？"
+    with SessionLocal() as db:
+        agent_res = _execute_tool(
+            db,
+            "add_custom_interview_question",
+            {
+                "candidate_id": cid,
+                "question": custom_open_q,
+                "stage": "closing_fit",
+                "added_by": "HR",
+                "refresh_feishu_doc": False,
+            },
+            chat_key="test_wb_chat",
+            chat_id="",
+            operator_open_id="",
+            mode="simulated",
+        )
+        assert agent_res["ok"] is True
+        open_qid = agent_res["question_id"]
+
+        # Verify Edit & Delete on a temporary custom question
+        tmp_r = client.post(
+            f"/api/candidates/{cid}/questions/custom",
+            json={"question": "临时测试问题用于编辑与删除验证？", "stage": "project_probe", "added_by": "HR"},
+        )
+        tmp_qid = tmp_r.json()["question"]["id"]
+        upd_r = client.put(
+            f"/api/candidates/{cid}/questions/{tmp_qid}",
+            json={"question": "更新后的临时测试问题？"},
+        )
+        assert upd_r.status_code == 200
+        assert upd_r.json()["question"]["question"] == "更新后的临时测试问题？"
+        del_r = client.delete(f"/api/candidates/{cid}/questions/{tmp_qid}")
+        assert del_r.status_code == 200
+
+    # 3. Run a complete 5-turn workbook-driven AI interview (1 intro + 1 proj_intro + 1 proj_probe + 1 jd_skill + 1 closing_fit)
+    start_r = client.post(
+        "/api/interview/sessions",
+        json={"jd_id": jd_id, "candidate_id": cid, "persona_id": "warm_hr", "max_turns": 5},
+    )
+    assert start_r.status_code == 200
+    sess = start_r.json()["session"]
+    sid = sess["id"]
+    opening_msg = sess["transcript"][0]
+    assert opening_msg["workbook_question_id"] is not None
+
+    answers = [
+        "你好林婉，我有四年后端与大模型 Agent 开发经验，主要负责 LangGraph 多智能体编排与工具调用平台落地。",
+        "我最近主导了企业级智能助手平台，负责把文档解析、多 Agent 编排和飞书审批流串成稳定闭环。",
+        "架构上我把推理层、确定性校验层和外部工具执行层解耦，用 Pydantic 约束输出并记录全链路 Trace。",
+        "在工具调用超时或半失败时，我们会给每次调用分配业务幂等键，用指数退避重试并在三次失败后自动降级人工介入。",
+        "前 90 天我会先贴近核聚变研发和职能一线梳理高频手工流程，优先交付一个稳定可度量的 Agent MVP。",
+    ]
+    for ans in answers:
+        turn_r = client.post(f"/api/interview/sessions/{sid}/message", json={"message": ans})
+        assert turn_r.status_code == 200
+        sess = turn_r.json()["session"]
+
+    assert sess["status"] == "completed"
+    ai_msgs = [m for m in sess["transcript"] if m["role"] == "interviewer"]
+
+    # Verify the custom tech must-ask question AND custom HR open question were BOTH actually asked!
+    asked_wb_ids = {m.get("workbook_question_id") for m in ai_msgs}
+    assert tech_qid in asked_wb_ids, f"Expected custom tech Q{tech_qid} in {asked_wb_ids}"
+    assert open_qid in asked_wb_ids, f"Expected custom open Q{open_qid} in {asked_wb_ids}"
+    all_ai_text = "\n".join(m["content"] for m in ai_msgs)
+    assert "幂等与重试兜底" in all_ai_text
+    assert "前 90 天" in all_ai_text
+
+    # 4. Export full verbatim Markdown transcript & verify every turn + custom audit table is present
+    tx_r = client.get(f"/api/interview/sessions/{sid}/transcript.md")
+    assert tx_r.status_code == 200
+    tx_md = tx_r.text
+    assert "AI 初面完整面试文字稿与评估报告" in tx_md
+    assert "定制题本执行与必问题覆盖记录" in tx_md
+    assert f"Q{tech_qid}" in tx_md
+    assert "技术面试官必问" in tx_md
+    assert "幂等键" in tx_md
+    assert "前 90 天我会先贴近核聚变" in tx_md
+    assert "完整面试逐字文字稿（共 5 轮问答）" in tx_md
+
+    # 5. Generate transcript doc (simulated mode) and ensure it NEVER overwrites candidate's workbook doc
+    with SessionLocal() as db:
+        cand_row = db.query(Candidate).filter(Candidate.id == cid).first()
+        cand_row.feishu_doc_url = "https://feishu.cn/docx/original_workbook_doc"
+        db.commit()
+
+    doc_r = client.post(f"/api/interview/sessions/{sid}/transcript-doc")
+    assert doc_r.status_code == 200
+    assert doc_r.json()["ok"] is True
+
+    with SessionLocal() as db:
+        cand_after = db.query(Candidate).filter(Candidate.id == cid).first()
+        sess_after = db.query(InterviewSession).filter(InterviewSession.id == sid).first()
+        assert cand_after.feishu_doc_url == "https://feishu.cn/docx/original_workbook_doc"
+        assert sess_after.id == sid
+
 
 
 

@@ -396,6 +396,71 @@ export const api = {
       { method: 'POST' },
     ),
 
+  addCustomCandidateQuestion: (
+    candidateId: string,
+    payload: {
+      question: string;
+      stage: 'intro' | 'project_intro' | 'project_probe' | 'jd_skill' | 'closing_fit';
+      added_by: string;
+      difficulty: '基础' | '进阶' | '专家';
+      competency_focus?: string;
+      expected_good_answer?: string;
+      must_ask?: boolean;
+      sync_feishu_doc?: boolean;
+    },
+  ) =>
+    request<{
+      ok: boolean;
+      question: any;
+      candidate: CandidateItem;
+      doc_refreshed: boolean;
+      feishu_doc_url: string;
+    }>(`/api/candidates/${encodeURIComponent(candidateId)}/questions/custom`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
+  deleteCandidateQuestion: (candidateId: string, questionId: number) =>
+    request<{ ok: boolean; deleted_question_id: number; candidate: CandidateItem }>(
+      `/api/candidates/${encodeURIComponent(candidateId)}/questions/${questionId}`,
+      { method: 'DELETE' },
+    ),
+
+  exportInterviewTranscriptMarkdown: async (sessionId: string, candidateName: string): Promise<void> => {
+    const token = getStoredApiToken();
+    const headers = new Headers();
+    if (token) headers.set('X-API-Key', token);
+    const res = await fetch(
+      `/api/interview/sessions/${encodeURIComponent(sessionId)}/transcript.md?download=1`,
+      { headers },
+    );
+    if (!res.ok) {
+      throw new Error(localizeHttpError(res.status, '导出面试完整文字稿失败'));
+    }
+    const blob = await res.blob();
+    const safeName = `${(candidateName || '候选人').replace(/[\\/:*?"<>|]/g, '_')}_AI初面完整文字稿.md`;
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = safeName;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1500);
+  },
+
+  createInterviewTranscriptFeishuDoc: (sessionId: string) =>
+    request<{
+      ok: boolean;
+      doc_url: string;
+      mode: string;
+      detail: string;
+      session: InterviewSessionItem;
+    }>(`/api/interview/sessions/${encodeURIComponent(sessionId)}/transcript-doc`, {
+      method: 'POST',
+    }),
+
   batchUpdateCandidateStatus: (candidate_ids: string[], pipeline_status: string) =>
     request<{ ok: boolean; updated_count: number; pipeline_status: string; pipeline_status_label: string }>(
       '/api/candidates/batch-status',

@@ -1062,7 +1062,7 @@ PROJECT_PROBE_FACETS: list[tuple[str, str]] = [
 ]
 
 
-def compute_interview_blueprint(max_turns: int) -> dict[str, int]:
+def compute_interview_blueprint(max_turns: int, *, custom_closing_count: int = 0) -> dict[str, int]:
     """Compute exact 5-stage turn counts for the first-round screening interview.
 
     Default (11 turns):
@@ -1071,38 +1071,54 @@ def compute_interview_blueprint(max_turns: int) -> dict[str, int]:
     """
     n = max(3, int(max_turns))
     if n == 11:
-        return {"intro": 1, "project_intro": 1, "project_probes": 4, "jd_skills": 4, "closing_fit": 1}
-    if n == 10:
-        return {"intro": 1, "project_intro": 1, "project_probes": 3, "jd_skills": 4, "closing_fit": 1}
-    if n == 12:
-        return {"intro": 1, "project_intro": 1, "project_probes": 4, "jd_skills": 5, "closing_fit": 1}
-    if n >= 13:
+        bp = {"intro": 1, "project_intro": 1, "project_probes": 4, "jd_skills": 4, "closing_fit": 1}
+    elif n == 10:
+        bp = {"intro": 1, "project_intro": 1, "project_probes": 3, "jd_skills": 4, "closing_fit": 1}
+    elif n == 12:
+        bp = {"intro": 1, "project_intro": 1, "project_probes": 4, "jd_skills": 5, "closing_fit": 1}
+    elif n >= 13:
         extra = n - 12
-        return {
+        bp = {
             "intro": 1,
             "project_intro": 1,
             "project_probes": 4 + (extra // 2),
             "jd_skills": 5 + (extra - extra // 2),
             "closing_fit": 1,
         }
-    if n == 9:
-        return {"intro": 1, "project_intro": 1, "project_probes": 3, "jd_skills": 3, "closing_fit": 1}
-    if n == 8:
-        return {"intro": 1, "project_intro": 1, "project_probes": 2, "jd_skills": 3, "closing_fit": 1}
-    if n == 7:
-        return {"intro": 1, "project_intro": 1, "project_probes": 2, "jd_skills": 2, "closing_fit": 1}
-    if n == 6:
-        return {"intro": 1, "project_intro": 1, "project_probes": 2, "jd_skills": 1, "closing_fit": 1}
-    if n == 5:
-        return {"intro": 1, "project_intro": 1, "project_probes": 1, "jd_skills": 1, "closing_fit": 1}
-    if n == 4:
-        return {"intro": 1, "project_intro": 1, "project_probes": 1, "jd_skills": 1, "closing_fit": 0}
-    return {"intro": 1, "project_intro": 1, "project_probes": 0, "jd_skills": 1, "closing_fit": 0}
+    elif n == 9:
+        bp = {"intro": 1, "project_intro": 1, "project_probes": 3, "jd_skills": 3, "closing_fit": 1}
+    elif n == 8:
+        bp = {"intro": 1, "project_intro": 1, "project_probes": 2, "jd_skills": 3, "closing_fit": 1}
+    elif n == 7:
+        bp = {"intro": 1, "project_intro": 1, "project_probes": 2, "jd_skills": 2, "closing_fit": 1}
+    elif n == 6:
+        bp = {"intro": 1, "project_intro": 1, "project_probes": 2, "jd_skills": 1, "closing_fit": 1}
+    elif n == 5:
+        bp = {"intro": 1, "project_intro": 1, "project_probes": 1, "jd_skills": 1, "closing_fit": 1}
+    elif n == 4:
+        bp = {"intro": 1, "project_intro": 1, "project_probes": 1, "jd_skills": 1, "closing_fit": 0}
+    else:
+        bp = {"intro": 1, "project_intro": 1, "project_probes": 0, "jd_skills": 1, "closing_fit": 0}
+
+    # If HR/Tech explicitly added >=2 custom open-ended closing questions and total turns permit,
+    # re-allocate extra closing slots cleanly while keeping total turns exact.
+    if custom_closing_count >= 2 and bp["closing_fit"] >= 1:
+        extra_close = min(2, custom_closing_count - 1)
+        while extra_close > 0 and bp["jd_skills"] > 2:
+            bp["jd_skills"] -= 1
+            bp["closing_fit"] += 1
+            extra_close -= 1
+    return bp
 
 
-def plan_next_question_stage(turn_index: int, max_turns: int) -> dict[str, Any]:
+def plan_next_question_stage(
+    turn_index: int,
+    max_turns: int,
+    *,
+    custom_closing_count: int = 0,
+) -> dict[str, Any]:
     """Determine the exact next question stage after candidate submits Answer `turn_index` (1-based)."""
-    bp = compute_interview_blueprint(max_turns)
+    bp = compute_interview_blueprint(max_turns, custom_closing_count=custom_closing_count)
     n = max(3, int(max_turns))
     if turn_index >= n:
         return {
@@ -1167,14 +1183,21 @@ def plan_next_question_stage(turn_index: int, max_turns: int) -> dict[str, Any]:
             "blueprint": bp,
         }
 
+    close_idx = max(1, next_q - c_jd_skills)
+    close_total = max(1, bp["closing_fit"])
+    close_lbl = (
+        f"🤝 开放问题 ({close_idx}/{close_total}) · 协作与意向"
+        if close_total > 1
+        else "🤝 收尾沟通 · 协作习惯与求职意向"
+    )
     return {
         "stage": "closing_fit",
         "question_num": next_q,
-        "stage_idx": 1,
-        "stage_total": max(1, bp["closing_fit"]),
+        "stage_idx": close_idx,
+        "stage_total": close_total,
         "facet_name": "协作习惯与求职意向",
         "facet_guidance": "轻松聊聊平时团队沟通与协作风格，以及为什么关注这个岗位、对下一份机会最看重什么。",
-        "strategy_label": "🤝 收尾沟通 · 协作习惯与求职意向",
+        "strategy_label": close_lbl,
         "default_action": "next_topic",
         "blueprint": bp,
     }
@@ -1194,10 +1217,37 @@ def demo_opening_turn(
     jd: ParsedJD,
     resume: ParsedResume,
     persona_id: str,
+    workbook_question: dict[str, Any] | None = None,
 ) -> InterviewTurnResponse:
     persona = INTERVIEWER_PERSONAS[persona_id]
     proj_name = resume.projects[0].name if resume.projects else "近期核心项目"
     core_skills = "、".join((resume.skills or [])[:3]) or "AI 应用与后端工程"
+
+    if workbook_question and str(workbook_question.get("question") or "").strip():
+        wb_q = str(workbook_question["question"]).strip()
+        wb_id = workbook_question.get("id")
+        greeting_map = {
+            "strict_cto": f"{resume.name}你好，我是技术总监陈锋，很高兴和你交流「{jd.title}」。",
+            "warm_hr": f"{resume.name}你好呀，欢迎来聊「{jd.title}」，我是 HRBP 林婉，今天轻松聊就好～",
+            "sharp_architect": f"{resume.name}你好，我是 AI 架构师周明远，很高兴认识你。",
+            "product_vp": f"{resume.name}你好，我是产品与解决方案负责人沈知行，很高兴和你交流「{jd.title}」。",
+            "fusion_lead": f"{resume.name}你好，我是可控核聚变研发线负责人周承宇，欢迎参加「{jd.title}」初面。",
+        }
+        return InterviewTurnResponse(
+            reply_text=f"{greeting_map.get(persona_id, greeting_map['warm_hr'])}{wb_q}",
+            strategy_used="opening",
+            strategy_label=STRATEGY_LABELS["opening"],
+            strategy_reason=f"已载入「{persona.name}」人设，依据定制题本 Q{wb_id} 开启自我介绍",
+            topic_covered=f"题本 Q{wb_id}：自我介绍与背景破冰",
+            suggested_candidate_hints=[
+                f"你好！我叫{resume.name}，有{resume.years_experience or 3}年相关经验，主要深耕 {core_skills} 方向。最近重点负责过「{proj_name}」的方案设计与落地。",
+                f"你好，我是{resume.name}，平时主要做 {core_skills} 相关开发和工程落地。对咱们「{jd.title}」的方向特别感兴趣，期待今天能和您多交流。",
+            ],
+            workbook_question_id=int(wb_id) if wb_id is not None else None,
+            workbook_question_source=str(workbook_question.get("source") or "ai"),
+            workbook_question_added_by=str(workbook_question.get("added_by") or ""),
+            workbook_question_text=wb_q,
+        )
 
     openings = {
         "strict_cto": (
@@ -1488,14 +1538,22 @@ def demo_interviewer_reply(
     turn_index: int,
     max_turns: int = 11,
     already_asked: list[str] | None = None,
+    workbook_question: dict[str, Any] | None = None,
+    custom_closing_count: int = 0,
 ) -> InterviewTurnResponse:
     action = analysis.recommended_action
-    plan = plan_next_question_stage(turn_index, max_turns)
+    plan = plan_next_question_stage(turn_index, max_turns, custom_closing_count=custom_closing_count)
     stage = plan["stage"]
     stage_label = plan["strategy_label"]
     echo_terms = _extract_skills(candidate_message)[:2]
     echo_phrase = f"你刚才提到的「{' / '.join(echo_terms)}」" if echo_terms else "你刚才的分享"
     recent_proj = resume.projects[0].name if resume.projects else "你最近做的一个核心项目"
+    wb_text = str((workbook_question or {}).get("question") or "").strip()
+    wb_id = (workbook_question or {}).get("id")
+    wb_source = str((workbook_question or {}).get("source") or "")
+    wb_author = str((workbook_question or {}).get("added_by") or "")
+    wb_focus = str((workbook_question or {}).get("competency_focus") or "")
+    wb_is_custom = bool(workbook_question and (wb_source == "custom" or workbook_question.get("must_ask")))
 
     if stage == "wrap_up" or action == "wrap_up":
         closing_map = {
@@ -1515,26 +1573,55 @@ def demo_interviewer_reply(
         )
 
     if stage == "project_intro":
-        reply = (
-            f"谢谢你的自我介绍，背景挺清晰的！"
-            f"那我们直接切入项目经历吧——看你简历里最近做过「{recent_proj}」，能先大概介绍一下这个项目是做什么的、背景是什么，以及你在里面主要负责哪一块吗？"
-        )
+        if wb_text:
+            reply = f"谢谢你的自我介绍，背景挺清晰的！那我们直接切入项目经历吧——{wb_text}"
+        else:
+            reply = (
+                f"谢谢你的自我介绍，背景挺清晰的！"
+                f"那我们直接切入项目经历吧——看你简历里最近做过「{recent_proj}」，能先大概介绍一下这个项目是做什么的、背景是什么，以及你在里面主要负责哪一块吗？"
+            )
         return InterviewTurnResponse(
             reply_text=reply,
             strategy_used=action,
             strategy_label=stage_label,
             strategy_reason=analysis.strategy_reason,
-            topic_covered=f"第2题：最近项目概述（{recent_proj}）",
+            topic_covered=f"题本 Q{wb_id} · 最近项目概述" if wb_id else f"第2题：最近项目概述（{recent_proj}）",
             suggested_candidate_hints=[
                 f"「{recent_proj}」主要是为了解决团队人工处理流程耗时长、容易出错的痛点。我在里面担任核心开发，负责整体方案设计、关键模块落地和上线联调。",
                 f"这个项目是我最近主导落地的，业务方希望用 AI 提效，我先从高频痛点切入跑通了最小闭环，再逐步补齐稳定性和办公流集成。",
             ],
+            workbook_question_id=int(wb_id) if wb_id is not None else None,
+            workbook_question_source=wb_source,
+            workbook_question_added_by=wb_author,
+            workbook_question_text=wb_text,
         )
 
     if stage == "project_probe":
         probe_idx = plan["stage_idx"]
         probe_total = plan["stage_total"]
         facet_name = plan["facet_name"]
+        if wb_text:
+            if wb_is_custom:
+                prefix = f"明白，{echo_phrase}聊得很实在。这边{wb_author or '技术同事'}特别想针对项目请教一个问题："
+                topic = f"★ {wb_author or '面试官'}必问 Q{wb_id} · 项目追问"
+            else:
+                prefix = f"明白，{echo_phrase}挺清晰的。顺着这个项目再请教一个细节："
+                topic = f"题本 Q{wb_id} · 项目追问（{facet_name}）"
+            return InterviewTurnResponse(
+                reply_text=f"{prefix}{wb_text}",
+                strategy_used=action,
+                strategy_label=stage_label,
+                strategy_reason=analysis.strategy_reason,
+                topic_covered=topic,
+                suggested_candidate_hints=[
+                    "针对这块我们在项目里先明确了核心边界与指标，然后把关键链路拆成可观测、可重试的模块逐步落地。",
+                    "当时最大的权衡在于开发效率与线上稳定性，最终我们通过确定性校验与降级兜底把问题稳住了。",
+                ],
+                workbook_question_id=int(wb_id) if wb_id is not None else None,
+                workbook_question_source=wb_source,
+                workbook_question_added_by=wb_author,
+                workbook_question_text=wb_text,
+            )
         probe_bank = [
             (
                 f"明白，{echo_phrase}听起来背景挺有意思的。顺着这个项目多了解一下业务细节——当时使用这个系统的核心用户是谁，业务上最想解决的痛点和你本人的具体职责边界是怎么划分的？",
@@ -1578,6 +1665,37 @@ def demo_interviewer_reply(
     if stage == "jd_skill":
         skill_idx = plan["stage_idx"]
         skill_total = plan["stage_total"]
+        if wb_text:
+            if skill_idx == 1:
+                intro = (
+                    "好呀，这个项目的业务和技术细节我了解得很清楚了！接下来进入岗位技术问答环节——"
+                    if persona_id == "warm_hr"
+                    else "项目这块我了解得很透彻了，接下来围绕岗位核心技术问题轻松聊几道——"
+                )
+            else:
+                intro = f"嗯，{echo_phrase}说得挺清楚的。那我们接着聊下一道技术题："
+            if wb_is_custom:
+                intro = f"{intro}（{wb_author or '技术同事'}这边特别想了解）"
+            return InterviewTurnResponse(
+                reply_text=f"{intro}{wb_text}",
+                strategy_used="tech_basics",
+                strategy_label=stage_label,
+                strategy_reason=analysis.strategy_reason,
+                topic_covered=(
+                    f"★ {wb_author or '技术面试官'}必问 Q{wb_id} · {wb_focus or '岗位技术问答'}"
+                    if wb_is_custom
+                    else f"题本 Q{wb_id} · {wb_focus or '岗位技术问答'}"
+                ),
+                suggested_candidate_hints=[
+                    "结合我在项目里的实践，我会先从核心原理和典型适用场景讲起，再补充我们在工程落地时怎么处理稳定性和性能边界。",
+                    "这个知识点我在实际业务中用过，核心思路是先保证主链路可控和可观测，再按业务量级做针对性优化。",
+                ],
+                workbook_question_id=int(wb_id) if wb_id is not None else None,
+                workbook_question_source=wb_source,
+                workbook_question_added_by=wb_author,
+                workbook_question_text=wb_text,
+            )
+
         jd_skill_qs = _build_jd_skill_questions(
             jd,
             resume,
@@ -1604,6 +1722,29 @@ def demo_interviewer_reply(
         )
 
     # stage == "closing_fit"
+    if wb_text:
+        if wb_is_custom:
+            reply = f"专业技能这块聊得挺顺畅的！最后还有一道{wb_author or '招聘团队'}特别想和你聊的开放问题：{wb_text}"
+            topic = f"★ {wb_author or 'HR'}必问 Q{wb_id} · 开放问题"
+        else:
+            reply = f"专业技能这块聊得挺顺畅的！最后轻松聊一个收尾开放问题：{wb_text}"
+            topic = f"题本 Q{wb_id} · 开放问题"
+        return InterviewTurnResponse(
+            reply_text=reply,
+            strategy_used="next_topic",
+            strategy_label=stage_label,
+            strategy_reason=analysis.strategy_reason,
+            topic_covered=topic,
+            suggested_candidate_hints=[
+                "平时协作我习惯先把目标和边界对齐清楚，有卡点早同步、不闷头硬扛；看咱们这个岗位主要是业务场景真实、团队工程氛围好。",
+                "我比较喜欢跨团队直接沟通需求，先快速出可演示的小版本收集反馈再迭代；这次看机会最看重能把 AI 能力真正落到业务里产生价值。",
+            ],
+            workbook_question_id=int(wb_id) if wb_id is not None else None,
+            workbook_question_source=wb_source,
+            workbook_question_added_by=wb_author,
+            workbook_question_text=wb_text,
+        )
+
     reply = (
         f"专业技能这块聊得挺顺畅的！最后轻松问一个收尾问题——平时在团队里和业务、产品或其他研发同事配合时，"
         f"你比较习惯什么样的沟通协作方式？以及看机会时为什么对我们「{jd.title}」比较感兴趣？"

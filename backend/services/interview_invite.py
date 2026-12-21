@@ -29,6 +29,7 @@ from backend.models.orm import Candidate, InterviewSession, JobDescription
 from backend.models.schemas import HarnessStepTrace, ParsedJD, ParsedResume
 from backend.prompts.templates import INTERVIEWER_PERSONAS
 from backend.services.flywheel import build_calibration_memory_xml
+from backend.services.workbook import compute_effective_max_turns, normalize_workbook_questions
 
 
 def _resolve_invite_base_url(override_base: str = "") -> str:
@@ -149,11 +150,14 @@ def create_candidate_ai_invite(
         parsed_jd = ParsedJD.model_validate(json.loads(jd.parsed_json or "{}"))
         parsed_resume = ParsedResume.model_validate(json.loads(cand.parsed_json or "{}"))
         calibration_memory, _, flywheel_meta = build_calibration_memory_xml(db, jd.id)
+        workbook_questions = normalize_workbook_questions(cand.questions_json)
+        eff_max_turns = compute_effective_max_turns(workbook_questions, max_turns)
         opening, trace = generate_opening_turn(
             jd=parsed_jd,
             resume=parsed_resume,
             persona_id=eff_persona_id,
             calibration_memory=calibration_memory,
+            workbook_questions=workbook_questions,
         )
         init_traces = [trace.model_dump()]
         if flywheel_meta.get("active"):
@@ -178,6 +182,10 @@ def create_candidate_ai_invite(
                 "strategy_reason": opening.strategy_reason,
                 "topic_covered": opening.topic_covered,
                 "suggested_candidate_hints": opening.suggested_candidate_hints,
+                "workbook_question_id": opening.workbook_question_id,
+                "workbook_question_source": opening.workbook_question_source,
+                "workbook_question_added_by": opening.workbook_question_added_by,
+                "workbook_question_text": opening.workbook_question_text,
                 "timestamp": datetime.now(timezone.utc).isoformat(),
             }
         ]
@@ -187,6 +195,7 @@ def create_candidate_ai_invite(
             "turn_analyses": [],
             "flywheel_active": bool(flywheel_meta.get("active")),
             "flywheel_signals": int(flywheel_meta.get("signal_count", 0)),
+            "workbook_loaded_count": len(workbook_questions),
             "channel": "candidate_portal",
         }
         session = InterviewSession(
@@ -198,7 +207,7 @@ def create_candidate_ai_invite(
             persona_name=persona.name,
             status="active",
             current_turn=0,
-            max_turns=max(3, min(14, int(max_turns or 11))),
+            max_turns=eff_max_turns,
             transcript_json=json.dumps(transcript, ensure_ascii=False),
             state_json=json.dumps(state, ensure_ascii=False),
             harness_trace_json=json.dumps(init_traces, ensure_ascii=False),
@@ -266,24 +275,44 @@ def _auto_deliver_completed_interview_to_hr(
     jd: JobDescription,
     report_dict: dict[str, Any],
 ) -> None:
-    """When candidate completes standalone AI interview, auto-push 5-dim report card to HR's Feishu DM & sync Bitable."""
+    """When candidate completes standalone AI interview, auto-create full transcript Cloud Doc, push 5-dim card to HR DM & sync Bitable."""
     from backend.services.feishu import (
         build_interview_report_card,
+        create_feishu_transcript_doc_via_openapi,
         ensure_candidate_feishu_resume_url,
         push_interactive_card,
         schedule_live_bitable_upsert,
     )
 
+    if settings.is_feishu_app_configured:
+        try:
+            ensure_candidate_feishu_resume_url(db, cand)
+            if not (getattr(session, "transcript_doc_url", "") or "").strip():
+                create_feishu_transcript_doc_via_openapi(
+                    db,
+                    session=session,
+                    candidate=cand,
+                    jd=jd,
+                    sync_bitable=False,
+                )
+        except Exception:
+            pass
+
     schedule_live_bitable_upsert([cand.id], reason="候选人完成AI初面")
     if settings.is_feishu_app_configured and settings.feishu_default_chat_id.strip():
         try:
-            ensure_candidate_feishu_resume_url(db, cand)
+            has_tx_doc = bool((getattr(session, "transcript_doc_url", "") or "").strip())
+            note = (
+                "🎉 **候选人已完成独立 AI 初面并自动提交**，已自动生成 **5 维评估报告** 与 **完整面试逐字文字稿云文档**，可直接查阅文字稿或一键推进复试约面。"
+                if has_tx_doc
+                else "🎉 **候选人已完成独立 AI 初面并自动提交**，下方已生成 5 维评估报告，可直接推进复试并一键预约飞书视频会议。"
+            )
             card_payload = build_interview_report_card(
                 session,
                 cand,
                 jd,
                 report_dict,
-                operator_note="🎉 **候选人已完成独立 AI 初面并自动提交**，下方已生成 5 维评估报告，可直接推进复试并一键预约飞书视频会议。",
+                operator_note=note,
             )
             is_complete = report_dict.get("coverage_status") == "complete"
             title = (
@@ -342,6 +371,7 @@ def process_public_candidate_turn(
         parsed_jd=json.loads(jd.parsed_json or "{}"),
         parsed_resume=json.loads(cand.parsed_json or "{}"),
         screening_red_flags=eval_data.get("red_flags", []),
+        workbook_questions=normalize_workbook_questions(cand.questions_json),
         transcript=transcript,
         candidate_message=message.strip(),
         turn_index=next_turn,
@@ -366,6 +396,10 @@ def process_public_candidate_turn(
             "strategy_reason": reply.get("strategy_reason", ""),
             "topic_covered": reply.get("topic_covered", ""),
             "suggested_candidate_hints": reply.get("suggested_candidate_hints", []),
+            "workbook_question_id": reply.get("workbook_question_id"),
+            "workbook_question_source": reply.get("workbook_question_source", ""),
+            "workbook_question_added_by": reply.get("workbook_question_added_by", ""),
+            "workbook_question_text": reply.get("workbook_question_text", ""),
             "analysis_snapshot": analysis,
             "timestamp": datetime.now(timezone.utc).isoformat(),
         }

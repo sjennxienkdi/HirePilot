@@ -106,6 +106,8 @@ class InterviewSession(Base):
 
     overall_score: Mapped[float] = mapped_column(Float, default=0.0)
     recommendation: Mapped[str] = mapped_column(String(64), default="")
+    transcript_doc_url: Mapped[str] = mapped_column(String(512), default="")
+    transcript_doc_token: Mapped[str] = mapped_column(String(128), default="")
 
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

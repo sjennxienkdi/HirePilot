@@ -57,6 +57,13 @@ from backend.core.security import (
 )
 from backend.core.talent_index import talent_index
 from backend.services.question_bank import get_question_bank_stats
+from backend.services.workbook import (
+    add_custom_question_to_candidate,
+    compute_effective_max_turns,
+    delete_candidate_workbook_question,
+    normalize_workbook_questions,
+    update_candidate_workbook_question,
+)
 from backend.harness.grounding import recalculate_evaluation_with_weights
 from backend.harness.llm_gateway import llm_gateway
 from backend.models.orm import Candidate, FeishuEventLog, HiringFeedback, InterviewSession, JobDescription
@@ -65,6 +72,8 @@ from backend.models.schemas import (
     CandidateCalibrationRequest,
     CandidateReactivateRequest,
     CandidateStatusUpdate,
+    CustomQuestionCreateRequest,
+    CustomQuestionUpdateRequest,
     FeishuActiveJDRequest,
     FeishuAgentChatRequest,
     FeishuBitableBootstrapRequest,
@@ -104,9 +113,11 @@ from backend.services.feishu import (
     bootstrap_bitable_table,
     build_interview_booked_card,
     build_interview_report_card,
+    build_interview_transcript_markdown,
     build_screening_card,
     create_feishu_doc_via_openapi,
     create_feishu_interview_event,
+    create_feishu_transcript_doc_via_openapi,
     ensure_candidate_feishu_resume_url,
     handle_card_callback,
     handle_chatops_command,
@@ -363,7 +374,7 @@ def _serialize_candidate(c: Candidate, include_raw: bool = False) -> dict[str, A
         "has_original_file": _resolve_resume_file(c) is not None,
         "parsed": parsed_obj,
         "evaluation": json.loads(c.evaluation_json or "{}"),
-        "questions": json.loads(c.questions_json or "[]"),
+        "questions": normalize_workbook_questions(c.questions_json),
         "harness_trace": json.loads(c.harness_trace_json or "[]"),
         "overall_score": c.overall_score,
         "hr_calibrated_score": c.hr_calibrated_score,
@@ -423,6 +434,8 @@ def _serialize_session(s: InterviewSession, jd_title: str = "") -> dict[str, Any
         "overall_score": s.overall_score,
         "score_scale": "0-10",
         "recommendation": s.recommendation,
+        "transcript_doc_url": getattr(s, "transcript_doc_url", "") or "",
+        "transcript_doc_token": getattr(s, "transcript_doc_token", "") or "",
         "created_at": _iso_utc(s.created_at),
         "completed_at": _iso_utc(s.completed_at) if s.completed_at else None,
     }
@@ -1394,6 +1407,118 @@ def generate_candidate_questions_on_demand(candidate_id: str, db: Session = Depe
     }
 
 
+@app.post("/api/candidates/{candidate_id}/questions/custom", dependencies=[Depends(require_api_auth)])
+def add_custom_candidate_question(
+    candidate_id: str,
+    req: CustomQuestionCreateRequest,
+    db: Session = Depends(get_db),
+):
+    """Allow HR or technical interviewers to append a custom must-ask question to a candidate's workbook."""
+    cand = db.query(Candidate).filter(Candidate.id == candidate_id).first()
+    if not cand:
+        raise HTTPException(status_code=404, detail="未找到该候选人")
+    jd = db.query(JobDescription).filter(JobDescription.id == cand.jd_id).first()
+    try:
+        new_q = add_custom_question_to_candidate(
+            db,
+            cand,
+            question=req.question,
+            stage=req.stage,
+            added_by=req.added_by,
+            competency_focus=req.competency_focus,
+            expected_good_answer=req.expected_good_answer,
+            scoring_rubric=req.scoring_rubric,
+            difficulty=req.difficulty,
+            resume_anchor=req.resume_anchor,
+            must_ask=req.must_ask,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    doc_refreshed = False
+    feishu_doc_url = cand.feishu_doc_url or ""
+    if req.sync_feishu_doc and jd is not None and settings.is_feishu_app_configured:
+        try:
+            doc_res = create_feishu_doc_via_openapi(db, candidate=cand, jd=jd, sync_bitable=True)
+            if doc_res.get("ok") and doc_res.get("doc_url"):
+                doc_refreshed = True
+                feishu_doc_url = str(doc_res["doc_url"])
+        except Exception:
+            pass
+
+    return {
+        "ok": True,
+        "question": new_q,
+        "candidate": _serialize_candidate(cand),
+        "doc_refreshed": doc_refreshed,
+        "feishu_doc_url": feishu_doc_url,
+    }
+
+
+@app.put("/api/candidates/{candidate_id}/questions/{question_id}", dependencies=[Depends(require_api_auth)])
+def update_custom_candidate_question(
+    candidate_id: str,
+    question_id: int,
+    req: CustomQuestionUpdateRequest,
+    db: Session = Depends(get_db),
+):
+    """Edit an existing question in a candidate's interview workbook."""
+    cand = db.query(Candidate).filter(Candidate.id == candidate_id).first()
+    if not cand:
+        raise HTTPException(status_code=404, detail="未找到该候选人")
+    jd = db.query(JobDescription).filter(JobDescription.id == cand.jd_id).first()
+    updated = update_candidate_workbook_question(
+        db,
+        cand,
+        question_id,
+        question=req.question,
+        stage=req.stage,
+        added_by=req.added_by,
+        competency_focus=req.competency_focus,
+        expected_good_answer=req.expected_good_answer,
+        scoring_rubric=req.scoring_rubric,
+        difficulty=req.difficulty,
+        must_ask=req.must_ask,
+    )
+    if updated is None:
+        raise HTTPException(status_code=404, detail=f"未找到编号为 Q{question_id} 的面试题")
+
+    doc_refreshed = False
+    if req.sync_feishu_doc and jd is not None and settings.is_feishu_app_configured:
+        try:
+            doc_res = create_feishu_doc_via_openapi(db, candidate=cand, jd=jd, sync_bitable=True)
+            doc_refreshed = bool(doc_res.get("ok"))
+        except Exception:
+            pass
+
+    return {
+        "ok": True,
+        "question": updated,
+        "candidate": _serialize_candidate(cand),
+        "doc_refreshed": doc_refreshed,
+    }
+
+
+@app.delete("/api/candidates/{candidate_id}/questions/{question_id}", dependencies=[Depends(require_api_auth)])
+def delete_custom_candidate_question(
+    candidate_id: str,
+    question_id: int,
+    db: Session = Depends(get_db),
+):
+    """Delete a question from a candidate's interview workbook."""
+    cand = db.query(Candidate).filter(Candidate.id == candidate_id).first()
+    if not cand:
+        raise HTTPException(status_code=404, detail="未找到该候选人")
+    deleted = delete_candidate_workbook_question(db, cand, question_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail=f"未找到编号为 Q{question_id} 的面试题")
+    return {
+        "ok": True,
+        "deleted_question_id": question_id,
+        "candidate": _serialize_candidate(cand),
+    }
+
+
 @app.get("/api/candidates/{candidate_id}/decision-packet", dependencies=[Depends(require_api_auth)])
 def export_hiring_decision_packet(candidate_id: str, db: Session = Depends(get_db)):
     """Export a one-page comprehensive Hiring Decision Packet combining screening, HR calibration & AI interview."""
@@ -1703,12 +1828,15 @@ def start_interview(req: InterviewStartRequest, db: Session = Depends(get_db)):
     parsed_jd = ParsedJD.model_validate(json.loads(jd.parsed_json or "{}"))
     parsed_resume = ParsedResume.model_validate(json.loads(cand.parsed_json or "{}"))
     calibration_memory, _, flywheel_meta = build_calibration_memory_xml(db, jd.id)
+    workbook_questions = normalize_workbook_questions(cand.questions_json)
+    eff_max_turns = compute_effective_max_turns(workbook_questions, req.max_turns)
 
     opening, trace = generate_opening_turn(
         jd=parsed_jd,
         resume=parsed_resume,
         persona_id=req.persona_id,
         calibration_memory=calibration_memory,
+        workbook_questions=workbook_questions,
     )
 
     init_traces = [trace.model_dump()]
@@ -1739,6 +1867,10 @@ def start_interview(req: InterviewStartRequest, db: Session = Depends(get_db)):
             "strategy_reason": opening.strategy_reason,
             "topic_covered": opening.topic_covered,
             "suggested_candidate_hints": opening.suggested_candidate_hints,
+            "workbook_question_id": opening.workbook_question_id,
+            "workbook_question_source": opening.workbook_question_source,
+            "workbook_question_added_by": opening.workbook_question_added_by,
+            "workbook_question_text": opening.workbook_question_text,
             "timestamp": datetime.now(timezone.utc).isoformat(),
         }
     ]
@@ -1748,6 +1880,7 @@ def start_interview(req: InterviewStartRequest, db: Session = Depends(get_db)):
         "turn_analyses": [],
         "flywheel_active": bool(flywheel_meta.get("active")),
         "flywheel_signals": int(flywheel_meta.get("signal_count", 0)),
+        "workbook_loaded_count": len(workbook_questions),
     }
 
     session = InterviewSession(
@@ -1758,7 +1891,7 @@ def start_interview(req: InterviewStartRequest, db: Session = Depends(get_db)):
         persona_name=persona.name,
         status="active",
         current_turn=0,
-        max_turns=req.max_turns,
+        max_turns=eff_max_turns,
         transcript_json=json.dumps(transcript, ensure_ascii=False),
         state_json=json.dumps(state, ensure_ascii=False),
         harness_trace_json=json.dumps(init_traces, ensure_ascii=False),
@@ -1882,6 +2015,7 @@ def send_interview_message(
         parsed_jd=json.loads(jd.parsed_json or "{}"),
         parsed_resume=json.loads(cand.parsed_json or "{}"),
         screening_red_flags=eval_data.get("red_flags", []),
+        workbook_questions=normalize_workbook_questions(cand.questions_json),
         transcript=transcript,
         candidate_message=req.message.strip(),
         turn_index=next_turn,
@@ -1906,6 +2040,10 @@ def send_interview_message(
             "strategy_reason": reply.get("strategy_reason", ""),
             "topic_covered": reply.get("topic_covered", ""),
             "suggested_candidate_hints": reply.get("suggested_candidate_hints", []),
+            "workbook_question_id": reply.get("workbook_question_id"),
+            "workbook_question_source": reply.get("workbook_question_source", ""),
+            "workbook_question_added_by": reply.get("workbook_question_added_by", ""),
+            "workbook_question_text": reply.get("workbook_question_text", ""),
             "analysis_snapshot": analysis,
             "timestamp": datetime.now(timezone.utc).isoformat(),
         }
@@ -1943,6 +2081,17 @@ def send_interview_message(
     db.commit()
     db.refresh(session)
     if reply["strategy_used"] == "wrap_up":
+        if settings.is_feishu_app_configured and not (session.transcript_doc_url or "").strip():
+            try:
+                create_feishu_transcript_doc_via_openapi(
+                    db,
+                    session=session,
+                    candidate=cand,
+                    jd=jd,
+                    sync_bitable=False,
+                )
+            except Exception:
+                pass
         schedule_live_bitable_upsert([cand.id], reason="AI模拟面试出分")
     return {"session": _serialize_session(session, jd_title=jd.title), "latest_analysis": analysis}
 
@@ -1987,6 +2136,17 @@ def end_interview_and_generate_report(session_id: str, db: Session = Depends(get
     session.harness_trace_json = json.dumps(traces, ensure_ascii=False)
     db.commit()
     db.refresh(session)
+    if settings.is_feishu_app_configured and not (session.transcript_doc_url or "").strip():
+        try:
+            create_feishu_transcript_doc_via_openapi(
+                db,
+                session=session,
+                candidate=cand,
+                jd=jd,
+                sync_bitable=False,
+            )
+        except Exception:
+            pass
     schedule_live_bitable_upsert([cand.id], reason="AI模拟面试报告生成")
     return {"session": _serialize_session(session, jd_title=jd.title)}
 
@@ -2014,6 +2174,58 @@ def resume_incomplete_interview(session_id: str, db: Session = Depends(get_db)):
     db.refresh(session)
     schedule_live_bitable_upsert([session.candidate_id], reason="模拟面试续面中")
     return {"ok": True, "session": _serialize_session(session, jd_title=jd.title if jd else "")}
+
+
+@app.get("/api/interview/sessions/{session_id}/transcript.md", dependencies=[Depends(require_api_auth)])
+def export_interview_transcript_markdown(
+    session_id: str,
+    download: bool = Query(False),
+    db: Session = Depends(get_db),
+):
+    """Return or download the complete verbatim AI interview transcript & evaluation report in Markdown."""
+    session = db.query(InterviewSession).filter(InterviewSession.id == session_id).first()
+    if not session:
+        raise HTTPException(status_code=404, detail="面试会话不存在")
+    cand = db.query(Candidate).filter(Candidate.id == session.candidate_id).first()
+    if not cand:
+        raise HTTPException(status_code=404, detail="关联候选人不存在")
+    jd = db.query(JobDescription).filter(JobDescription.id == session.jd_id).first()
+    md = build_interview_transcript_markdown(session, cand, jd)
+    headers: dict[str, str] = {}
+    if download:
+        safe_name = re.sub(r'[\\/:*?"<>|\s]+', "_", cand.name or "候选人").strip("_") or "候选人"
+        fname = f"{safe_name}_AI初面完整文字稿.md"
+        headers["Content-Disposition"] = f"attachment; filename*=UTF-8''{quote(fname)}"
+    return PlainTextResponse(md, media_type="text/markdown; charset=utf-8", headers=headers)
+
+
+@app.post("/api/interview/sessions/{session_id}/transcript-doc", dependencies=[Depends(require_api_auth)])
+def create_interview_transcript_feishu_doc(
+    session_id: str,
+    db: Session = Depends(get_db),
+):
+    """Create or refresh a dedicated Feishu Cloud Doc for this interview session's full verbatim transcript."""
+    session = db.query(InterviewSession).filter(InterviewSession.id == session_id).first()
+    if not session:
+        raise HTTPException(status_code=404, detail="面试会话不存在")
+    cand = db.query(Candidate).filter(Candidate.id == session.candidate_id).first()
+    if not cand:
+        raise HTTPException(status_code=404, detail="关联候选人不存在")
+    jd = db.query(JobDescription).filter(JobDescription.id == session.jd_id).first()
+    res = create_feishu_transcript_doc_via_openapi(
+        db,
+        session=session,
+        candidate=cand,
+        jd=jd,
+        sync_bitable=True,
+    )
+    return {
+        "ok": bool(res.get("ok")),
+        "doc_url": session.transcript_doc_url or res.get("doc_url", ""),
+        "mode": res.get("mode", "simulated"),
+        "detail": res.get("detail") or res.get("error") or "",
+        "session": _serialize_session(session, jd_title=jd.title if jd else ""),
+    }
 
 
 @app.post("/api/tts/synthesize", dependencies=[Depends(require_api_auth)])

@@ -86,6 +86,11 @@ export interface InterviewQuestion {
   expected_good_answer: string;
   scoring_rubric: string;
   follow_up_hint: string;
+  stage?: string;
+  stage_label?: string;
+  source?: 'ai' | 'custom' | string;
+  added_by?: string;
+  must_ask?: boolean;
   hr_rating?: 'up' | 'down';
   hr_feedback_note?: string;
 }
@@ -183,6 +188,10 @@ export interface TranscriptMessage {
   strategy_reason?: string;
   topic_covered?: string;
   suggested_candidate_hints?: string[];
+  workbook_question_id?: number | null;
+  workbook_question_source?: string;
+  workbook_question_added_by?: string;
+  workbook_question_text?: string;
   analysis_snapshot?: {
     relevance_score?: number;
     clarity_score: number;
@@ -236,6 +245,8 @@ export interface InterviewSessionItem {
   harness_trace: HarnessStepTrace[];
   overall_score: number;
   recommendation: string;
+  transcript_doc_url?: string;
+  transcript_doc_token?: string;
   created_at: string;
   completed_at: string | null;
 }

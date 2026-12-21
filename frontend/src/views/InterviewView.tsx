@@ -16,6 +16,11 @@ import {
   Brain,
   ArrowRight,
   MessageSquare,
+  Download,
+  ExternalLink,
+  FileText,
+  ChevronDown,
+  ChevronUp,
 } from 'lucide-react';
 import { api } from '../api';
 import { startWavMicRecording, type WavRecorderHandle } from '../utils/audioRecorder';
@@ -68,6 +73,9 @@ export function InterviewView({
   const [ending, setEnding] = useState(false);
   const [resuming, setResuming] = useState(false);
   const [pushingFeishu, setPushingFeishu] = useState(false);
+  const [exportingTranscript, setExportingTranscript] = useState(false);
+  const [creatingTranscriptDoc, setCreatingTranscriptDoc] = useState(false);
+  const [showFullTranscript, setShowFullTranscript] = useState(false);
   const [inputMsg, setInputMsg] = useState('');
   const hasCompleteInterviewReport =
     !activeSession?.report?.coverage_status || activeSession.report.coverage_status === 'complete';
@@ -393,6 +401,39 @@ export function InterviewView({
       onToast(err.message, 'error');
     } finally {
       setPushingFeishu(false);
+    }
+  };
+
+  const handleExportTranscriptMd = async () => {
+    if (!activeSession || exportingTranscript) return;
+    setExportingTranscript(true);
+    try {
+      await api.exportInterviewTranscriptMarkdown(activeSession.id, activeSession.candidate_name);
+      onToast(`已导出「${activeSession.candidate_name}_AI初面完整文字稿.md」`, 'success');
+    } catch (err: any) {
+      onToast(err.message || '导出面试文字稿失败', 'error');
+    } finally {
+      setExportingTranscript(false);
+    }
+  };
+
+  const handleCreateTranscriptDoc = async () => {
+    if (!activeSession || creatingTranscriptDoc) return;
+    setCreatingTranscriptDoc(true);
+    try {
+      const res = await api.createInterviewTranscriptFeishuDoc(activeSession.id);
+      if (res.session) setActiveSession(res.session);
+      await onRefresh();
+      onToast(
+        res.doc_url
+          ? '已生成飞书云文档《AI初面完整文字稿》并同步多维表格！'
+          : res.detail || '已生成完整面试文字稿记录',
+        res.ok ? 'success' : 'error',
+      );
+    } catch (err: any) {
+      onToast(err.message || '生成飞书文字稿云文档失败', 'error');
+    } finally {
+      setCreatingTranscriptDoc(false);
     }
   };
 
@@ -809,7 +850,23 @@ export function InterviewView({
                       >
                         {isInterviewer && m.strategy_label && (
                           <div className="mb-2 flex flex-wrap items-center justify-between gap-2 border-b border-slate-200/70 pb-1.5 text-[11px]">
-                            <span className="font-semibold text-brand-700">{m.strategy_label}</span>
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="font-semibold text-brand-700">{m.strategy_label}</span>
+                              {m.workbook_question_id != null && (
+                                <span
+                                  className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                                    m.workbook_question_source === 'custom'
+                                      ? 'bg-amber-100 text-amber-800'
+                                      : 'bg-slate-200/70 text-slate-600'
+                                  }`}
+                                  title={m.workbook_question_text || ''}
+                                >
+                                  {m.workbook_question_source === 'custom'
+                                    ? `★ ${m.workbook_question_added_by || '技术面试官'}必问 Q${m.workbook_question_id}`
+                                    : `📖 题本 Q${m.workbook_question_id}`}
+                                </span>
+                              )}
+                            </div>
                             <button
                               onClick={() => speakText(m.content, activeSession.persona_id)}
                               className="inline-flex items-center gap-1 text-slate-400 hover:text-brand-600"
@@ -1023,6 +1080,36 @@ export function InterviewView({
                         继续补充问答（补足有效轮次）
                       </button>
                     )}
+                    {activeSession.transcript_doc_url ? (
+                      <a
+                        href={activeSession.transcript_doc_url}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white shadow-sm transition hover:bg-emerald-700"
+                      >
+                        <ExternalLink className="h-3.5 w-3.5" />
+                        打开飞书面试文字稿
+                      </a>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={handleCreateTranscriptDoc}
+                        disabled={creatingTranscriptDoc}
+                        className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2 text-xs font-semibold text-emerald-800 transition hover:bg-emerald-100 disabled:opacity-50"
+                      >
+                        {creatingTranscriptDoc ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <FileText className="h-3.5 w-3.5" />}
+                        生成飞书文字稿云文档
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={handleExportTranscriptMd}
+                      disabled={exportingTranscript}
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 transition hover:bg-slate-50 disabled:opacity-50"
+                    >
+                      {exportingTranscript ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Download className="h-3.5 w-3.5" />}
+                      导出完整文字稿 (.md)
+                    </button>
                     <button
                       onClick={handlePushReportToFeishu}
                       disabled={pushingFeishu}
@@ -1147,6 +1234,79 @@ export function InterviewView({
                       </ol>
                     </div>
                   </div>
+                </div>
+
+                {/* Complete Verbatim Interview Transcript Accordion */}
+                <div className="mt-5 overflow-hidden rounded-xl border border-slate-200/80 bg-slate-50/50">
+                  <button
+                    type="button"
+                    onClick={() => setShowFullTranscript((v) => !v)}
+                    className="flex w-full items-center justify-between gap-3 px-4 py-3 text-left transition hover:bg-slate-100/60"
+                  >
+                    <div className="flex flex-wrap items-center gap-2">
+                      <FileText className="h-4 w-4 text-brand-600" />
+                      <span className="text-xs font-bold text-slate-900">
+                        完整面试逐字文字稿（共 {activeSession.current_turn} 轮问答）
+                      </span>
+                      <span className="rounded-full bg-white px-2 py-0.5 text-[10px] font-medium text-slate-500 ring-1 ring-slate-200">
+                        含题本关联与 AI 当轮记录
+                      </span>
+                    </div>
+                    <span className="inline-flex items-center gap-1 text-xs font-semibold text-brand-700">
+                      {showFullTranscript ? '收起文字稿' : '展开全文'}
+                      {showFullTranscript ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+                    </span>
+                  </button>
+                  {showFullTranscript && (
+                    <div className="max-h-[460px] space-y-3 overflow-y-auto border-t border-slate-200/70 bg-white p-4 text-xs">
+                      {activeSession.transcript.map((m, i) => {
+                        const isAi = m.role === 'interviewer';
+                        return (
+                          <div
+                            key={i}
+                            className={`rounded-xl border p-3 ${
+                              isAi
+                                ? 'border-slate-200/80 bg-slate-50/70'
+                                : 'border-brand-100 bg-brand-50/30'
+                            }`}
+                          >
+                            <div className="mb-1 flex flex-wrap items-center gap-2">
+                              <span className={`font-bold ${isAi ? 'text-slate-800' : 'text-brand-700'}`}>
+                                {isAi
+                                  ? `🎙️ 面试官（${activeSession.persona_name}）· 第 ${m.turn === 0 ? 1 : m.turn + (m.strategy_used === 'wrap_up' ? 0 : 1)} 轮`
+                                  : `💬 候选人（${activeSession.candidate_name}）· 第 ${m.turn} 轮回答`}
+                              </span>
+                              {isAi && m.strategy_label && (
+                                <span className="rounded bg-white px-1.5 py-0.5 text-[10px] font-medium text-slate-600 ring-1 ring-slate-200">
+                                  {m.strategy_label}
+                                </span>
+                              )}
+                              {isAi && m.workbook_question_id != null && (
+                                <span
+                                  className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                                    m.workbook_question_source === 'custom'
+                                      ? 'bg-amber-100 text-amber-800'
+                                      : 'bg-indigo-50 text-indigo-700'
+                                  }`}
+                                >
+                                  {m.workbook_question_source === 'custom'
+                                    ? `★ ${m.workbook_question_added_by || '技术面试官'}必问 Q${m.workbook_question_id}`
+                                    : `题本 Q${m.workbook_question_id}`}
+                                </span>
+                              )}
+                            </div>
+                            <p className="whitespace-pre-wrap leading-relaxed text-slate-700">{m.content}</p>
+                            {isAi && m.analysis_snapshot && (
+                              <p className="mt-1.5 text-[11px] text-slate-500">
+                                📊 AI 记录：回应质量 {m.analysis_snapshot.relevance_score ?? m.analysis_snapshot.clarity_score}/10 · 沟通清晰 {m.analysis_snapshot.clarity_score}/10 · 内容扎实 {m.analysis_snapshot.depth_score}/10
+                                {m.analysis_snapshot.key_takeaway ? ` · ${m.analysis_snapshot.key_takeaway}` : ''}
+                              </p>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
               </div>
             )}
