@@ -1,7 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
-  Mic,
-  MicOff,
   Volume2,
   VolumeX,
   Send,
@@ -13,7 +11,6 @@ import {
   CheckCircle2,
   Upload,
   Loader2,
-  Brain,
   ArrowRight,
   MessageSquare,
   Download,
@@ -21,9 +18,13 @@ import {
   FileText,
   ChevronDown,
   ChevronUp,
+  Link2,
+  Copy,
+  Check,
+  RefreshCw,
+  Eye,
 } from 'lucide-react';
 import { api } from '../api';
-import { startWavMicRecording, type WavRecorderHandle } from '../utils/audioRecorder';
 import type {
   CandidateItem,
   InterviewSessionItem,
@@ -41,6 +42,17 @@ interface Props {
   onRefresh: () => Promise<void>;
   onGoFeishu: () => void;
   onToast: (msg: string, type?: 'success' | 'error' | 'info') => void;
+}
+
+function buildEffectiveInviteUrl(session: InterviewSessionItem | null): string {
+  if (!session) return '';
+  if (session.invite_url && session.invite_url.startsWith('http')) {
+    return session.invite_url;
+  }
+  if (session.invite_token && typeof window !== 'undefined') {
+    return `${window.location.origin}/?invite=${session.invite_token}`;
+  }
+  return '';
 }
 
 export function InterviewView({
@@ -68,62 +80,35 @@ export function InterviewView({
   const [activeSession, setActiveSession] = useState<InterviewSessionItem | null>(
     sessions[0] || null,
   );
+  const [justCreatedId, setJustCreatedId] = useState<string>('');
   const [starting, setStarting] = useState(false);
-  const [sending, setSending] = useState(false);
+  const [refreshingSession, setRefreshingSession] = useState(false);
   const [ending, setEnding] = useState(false);
   const [resuming, setResuming] = useState(false);
   const [pushingFeishu, setPushingFeishu] = useState(false);
   const [exportingTranscript, setExportingTranscript] = useState(false);
   const [creatingTranscriptDoc, setCreatingTranscriptDoc] = useState(false);
   const [showFullTranscript, setShowFullTranscript] = useState(false);
-  const [inputMsg, setInputMsg] = useState('');
+  const [copiedField, setCopiedField] = useState<'' | 'url' | 'script'>('');
+
   const hasCompleteInterviewReport =
     !activeSession?.report?.coverage_status || activeSession.report.coverage_status === 'complete';
   const interviewReportNeedsEvidence =
     Boolean(activeSession?.report?.coverage_status) && !hasCompleteInterviewReport;
 
-  // Voice & TTS states
+  // Read-only TTS playback for HR review
   const [ttsEnabled, setTtsEnabled] = useState(true);
   const [isSpeaking, setIsSpeaking] = useState(false);
-  const [isListening, setIsListening] = useState(false);
-  const [transcribing, setTranscribing] = useState(false);
-  const [micLevel, setMicLevel] = useState(0);
-  const [recordSec, setRecordSec] = useState(0);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const ttsAbortRef = useRef<AbortController | null>(null);
   const speakTimerRef = useRef<number | null>(null);
-  const recorderRef = useRef<WavRecorderHandle | null>(null);
-  const chatEndRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    if (!isListening) {
-      setRecordSec(0);
-      return;
-    }
-    const timer = window.setInterval(() => setRecordSec((s) => s + 1), 1000);
-    return () => window.clearInterval(timer);
-  }, [isListening]);
-
-  useEffect(() => {
-    return () => {
-      recorderRef.current?.cancel();
-      recorderRef.current = null;
-    };
-  }, []);
 
   useEffect(() => {
     if (preselectedCandidate) {
       setSelectedCandidateId(preselectedCandidate.id);
       setSetupMode('existing');
-      // If no active session matches this candidate, show setup screen ready to start
-      const existing = sessions.find(
-        (s) => s.candidate_id === preselectedCandidate.id && s.status === 'active',
-      );
-      if (existing) {
-        setActiveSession(existing);
-      } else {
-        setActiveSession(null);
-      }
+      setActiveSession(null);
+      setJustCreatedId('');
     }
   }, [preselectedCandidate]);
 
@@ -133,9 +118,14 @@ export function InterviewView({
     }
   }, [candidates, selectedCandidateId]);
 
+  // Keep activeSession synced with latest sessions list when parent refreshes
   useEffect(() => {
-    chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [activeSession?.transcript.length]);
+    if (!activeSession) return;
+    const latest = sessions.find((s) => s.id === activeSession.id);
+    if (latest && (latest.current_turn !== activeSession.current_turn || latest.status !== activeSession.status || latest.transcript.length !== activeSession.transcript.length)) {
+      setActiveSession(latest);
+    }
+  }, [sessions]);
 
   const stopSpeaking = () => {
     if (speakTimerRef.current !== null) {
@@ -168,7 +158,6 @@ export function InterviewView({
     stopSpeaking();
     setIsSpeaking(true);
 
-    // Safety watchdog so headless/muted browsers never leave "语音播报中..." stuck forever
     const estimatedMs = Math.min(35000, Math.max(8000, text.length * 260));
     speakTimerRef.current = window.setTimeout(() => {
       setIsSpeaking(false);
@@ -178,11 +167,8 @@ export function InterviewView({
     const controller = new AbortController();
     ttsAbortRef.current = controller;
 
-    // 1. Try Edge Neural TTS MP3 from backend
     const blob = await api.synthesizeTTS(text, personaId, controller.signal);
-    if (controller.signal.aborted) {
-      return;
-    }
+    if (controller.signal.aborted) return;
     if (blob) {
       const url = URL.createObjectURL(blob);
       const audio = new Audio(url);
@@ -202,11 +188,9 @@ export function InterviewView({
         return;
       } catch {
         URL.revokeObjectURL(url);
-        // Fallback to browser synthesis if autoplay blocked
       }
     }
 
-    // 2. Browser Web Speech API fallback
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
       const utter = new SpeechSynthesisUtterance(text);
       utter.lang = 'zh-CN';
@@ -219,74 +203,26 @@ export function InterviewView({
     }
   };
 
-  const stopAndTranscribeVoice = async () => {
-    const rec = recorderRef.current;
-    if (!rec) {
-      setIsListening(false);
-      return;
-    }
-    recorderRef.current = null;
-    setIsListening(false);
-    setMicLevel(0);
-    setTranscribing(true);
+  const copyToClipboard = async (text: string, field: 'url' | 'script', label: string) => {
+    if (!text) return;
     try {
-      const wav = await rec.stop();
-      if (wav.durationSec < 0.35) {
-        onToast('录音时间太短，请说完再点击停止', 'info');
-        return;
-      }
-      if (wav.peakLevel < 0.002) {
-        onToast('未检测到麦克风声音输入，请确认麦克风未静音', 'error');
-        return;
-      }
-      const res = await api.transcribeAudio(wav.blob);
-      const text = (res.text || '').trim();
-      if (text) {
-        setInputMsg((prev) => (prev ? `${prev} ${text}` : text));
-      } else {
-        onToast('未识别到清晰语音，请重试或改用文字输入', 'info');
-      }
-    } catch (err: any) {
-      onToast(err?.message || '语音识别失败，请重试或改用文字输入', 'error');
-    } finally {
-      setTranscribing(false);
+      await navigator.clipboard.writeText(text);
+      setCopiedField(field);
+      onToast(`已复制${label}`, 'success');
+      window.setTimeout(() => setCopiedField(''), 2000);
+    } catch {
+      onToast('复制失败，请手动选中文本复制', 'error');
     }
   };
 
-  const cancelVoiceInput = () => {
-    recorderRef.current?.cancel();
-    recorderRef.current = null;
-    setIsListening(false);
-    setMicLevel(0);
-  };
-
-  const toggleVoiceInput = async () => {
-    if (transcribing) return;
-    if (isListening) {
-      await stopAndTranscribeVoice();
-      return;
-    }
-    stopSpeaking();
-    try {
-      const handle = await startWavMicRecording({
-        onLevel: (lvl) => setMicLevel(lvl),
-      });
-      recorderRef.current = handle;
-      setIsListening(true);
-    } catch (err: any) {
-      setIsListening(false);
-      onToast(err?.message || '无法启动麦克风录音，请检查浏览器权限', 'error');
-    }
-  };
-
-  const handleStartSession = async () => {
+  const handleCreateInterviewLink = async () => {
     setStarting(true);
     try {
       let res;
       if (setupMode === 'existing') {
         const cand = candidates.find((c) => c.id === selectedCandidateId);
         if (!cand) {
-          onToast('请先选择一位候选人（或切换到「直接上传 JD + 简历」）', 'error');
+          onToast('请先选择一位候选人（或切换到「独立上传 JD + 简历」）', 'error');
           return;
         }
         res = await api.startInterview({
@@ -314,43 +250,28 @@ export function InterviewView({
       }
 
       setActiveSession(res.session);
+      setJustCreatedId(res.session.id);
       await onRefresh();
-      const firstMsg = res.session.transcript[0]?.content;
-      if (firstMsg && ttsEnabled) {
-        speakText(firstMsg, res.session.persona_id);
-      }
-      onToast(`已初始化面试官「${res.session.persona_name}」，模拟面试开始！`, 'success');
+      onToast(`已为「${res.session.candidate_name}」生成专属 AI 面试链接，可直接发给候选人！`, 'success');
     } catch (err: any) {
-      onToast(err.message || '启动模拟面试失败', 'error');
+      onToast(err.message || '生成 AI 面试链接失败', 'error');
     } finally {
       setStarting(false);
     }
   };
 
-  const handleSend = async (e?: React.FormEvent) => {
-    if (e) e.preventDefault();
-    if (!activeSession || !inputMsg.trim() || sending) return;
-    const text = inputMsg.trim();
-    setInputMsg('');
-    setSending(true);
-    stopSpeaking();
-
+  const handleRefreshActiveSession = async () => {
+    if (!activeSession || refreshingSession) return;
+    setRefreshingSession(true);
     try {
-      const res = await api.sendInterviewMessage(activeSession.id, text);
+      const res = await api.getInterviewSession(activeSession.id);
       setActiveSession(res.session);
       await onRefresh();
-      const last = res.session.transcript[res.session.transcript.length - 1];
-      if (last?.role === 'interviewer' && ttsEnabled) {
-        speakText(last.content, res.session.persona_id);
-      }
-      if (res.session.status === 'completed') {
-        onToast('面试已完成，已自动生成多维实时评估报告！', 'success');
-      }
+      onToast('已同步最新面试进度与对话记录', 'info');
     } catch (err: any) {
-      setInputMsg(text);
-      onToast(err.message || '发送回答失败', 'error');
+      onToast(err.message || '刷新面试记录失败', 'error');
     } finally {
-      setSending(false);
+      setRefreshingSession(false);
     }
   };
 
@@ -377,9 +298,9 @@ export function InterviewView({
       const res = await api.resumeInterview(activeSession.id);
       setActiveSession(res.session);
       await onRefresh();
-      onToast('已恢复本次模拟面试，可继续补充问答以形成完整评估报告！', 'success');
+      onToast('已重新开放本场 AI 面试链接，候选人可继续打开链接补充问答！', 'success');
     } catch (err: any) {
-      onToast(err.message || '恢复面试失败', 'error');
+      onToast(err.message || '重新开放面试失败', 'error');
     } finally {
       setResuming(false);
     }
@@ -393,7 +314,7 @@ export function InterviewView({
       await onRefresh();
       onToast(
         res.mode === 'live'
-          ? '面试评估报告卡片已真实推送至飞书群，并同步多维表格！'
+          ? '面试评估报告卡片已真实推送至飞书，并同步多维表格！'
           : '面试评估报告卡片已推送至飞书审批中心并同步多维表格！',
         'success',
       );
@@ -439,24 +360,27 @@ export function InterviewView({
 
   const currentPersona =
     personas.find((p) => p.id === (activeSession?.persona_id || selectedPersonaId)) || personas[0];
-
-  const latestInterviewerMsg = activeSession
-    ? [...activeSession.transcript].reverse().find((m) => m.role === 'interviewer')
-    : null;
+  const activeInviteUrl = buildEffectiveInviteUrl(activeSession);
+  const activeInviteScript =
+    activeSession?.invitation_text ||
+    (activeInviteUrl && activeSession
+      ? `【AI 初面邀请】${activeSession.candidate_name} 您好！诚邀您参加线上 AI 初面（由 ${activeSession.persona_name} 主持，共 ${activeSession.max_turns} 轮，支持语音或文字作答）。专属链接：${activeInviteUrl}`
+      : '');
 
   return (
     <div className="grid grid-cols-1 gap-5 xl:grid-cols-12">
-      {/* Left Rail: Sessions History & New Interview Launcher */}
+      {/* Left Rail: Sessions History & New Interview Link Launcher */}
       <div className="space-y-4 xl:col-span-3">
         <button
           onClick={() => {
             stopSpeaking();
             setActiveSession(null);
+            setJustCreatedId('');
           }}
           className="flex w-full items-center justify-center gap-2 rounded-2xl bg-brand-500 px-4 py-3 text-sm font-semibold text-white shadow-sm transition hover:bg-brand-600"
         >
-          <Play className="h-4 w-4" />
-          开启新一场 AI 模拟面试
+          <Link2 className="h-4 w-4" />
+          开启新一场 AI 面试（生成链接）
         </button>
 
         <div className="rounded-2xl border border-slate-200/80 bg-white p-4 shadow-soft">
@@ -464,7 +388,7 @@ export function InterviewView({
             历史面试记录（{sessions.length}）
           </h3>
           {sessions.length === 0 ? (
-            <p className="mt-4 text-center text-xs text-slate-400">暂无面试记录，配置右侧人设即可开聊</p>
+            <p className="mt-4 text-center text-xs text-slate-400">暂无面试记录，点击上方按钮即可生成候选人专属 AI 面试链接</p>
           ) : (
             <div className="mt-3 space-y-2">
               {sessions.map((s) => {
@@ -475,6 +399,7 @@ export function InterviewView({
                     onClick={() => {
                       stopSpeaking();
                       setActiveSession(s);
+                      if (s.id !== justCreatedId) setJustCreatedId('');
                     }}
                     className={`w-full rounded-xl border p-3 text-left transition ${
                       selected
@@ -523,15 +448,15 @@ export function InterviewView({
         </div>
       </div>
 
-      {/* Main Stage: Either Setup Studio OR Live Interview + Report */}
+      {/* Main Stage: Either Setup Studio (Generate Invite Link) OR Read-Only History & Report Viewer */}
       <div className="xl:col-span-9">
         {!activeSession ? (
           <div className="rounded-2xl border border-slate-200/80 bg-white p-6 shadow-soft">
             <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-4">
               <div>
-                <h2 className="text-lg font-bold text-slate-900">配置 AI 模拟面试官 Agent</h2>
+                <h2 className="text-lg font-bold text-slate-900">发起新一场 AI 初面 · 生成候选人专属链接</h2>
                 <p className="mt-0.5 text-xs text-slate-500">
-                  支持选定特定性格面试官，基于简历与岗位 JD 动态记忆追问，并自动产出多维评估报告
+                  选定候选人与面试官人设后，系统自动结合其定制题本与必问题生成免登录 AI 面试链接，发给候选人即可独立语音/文字作答
                 </p>
               </div>
               <div className="flex rounded-xl bg-slate-100 p-1 text-xs font-medium">
@@ -559,7 +484,7 @@ export function InterviewView({
               {setupMode === 'existing' ? (
                 <div>
                   <label className="mb-1.5 block text-xs font-semibold text-slate-700">
-                    1. 选择要面试的候选人（已关联对应岗位 JD 与初筛风险点）
+                    1. 选择要发起 AI 初面的候选人（自动载入专属题本与 HR/技术必问题）
                   </label>
                   <select
                     value={selectedCandidateId}
@@ -603,7 +528,7 @@ export function InterviewView({
                         上传候选人简历（PDF / Word）
                       </label>
                       <p className="mt-1 text-[11px] text-slate-500">
-                        系统将自动解析简历结构化信息与短板，并实时注入面试官 Agent 记忆上下文。
+                        系统将自动解析简历并生成五段式题本，随后直接返回候选人专属免登录 AI 初面链接。
                       </p>
                     </div>
                     <label className="mt-4 flex cursor-pointer items-center justify-center gap-2 rounded-xl border border-brand-200 bg-white py-6 text-xs font-semibold text-brand-700 hover:bg-brand-50">
@@ -623,7 +548,7 @@ export function InterviewView({
               {/* Step 2: Persona Selector */}
               <div>
                 <label className="mb-2 block text-xs font-semibold text-slate-700">
-                  2. 选择面试官性格人设与音色（Edge Neural TTS）
+                  2. 选择 AI 面试官性格人设与音色（Edge Neural TTS）
                 </label>
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                   {personas.map((p, idx) => {
@@ -673,7 +598,7 @@ export function InterviewView({
                 </div>
               </div>
 
-              {/* Step 3: Turn depth + Launch */}
+              {/* Step 3: Turn depth + Generate Link */}
               <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl bg-slate-50 p-4">
                 <div className="flex flex-wrap items-center gap-4">
                   <label className="text-xs font-semibold text-slate-700">
@@ -716,31 +641,22 @@ export function InterviewView({
                     onChange={(e) => setMaxTurns(Number(e.target.value))}
                     className="w-32 accent-brand-500"
                   />
-                  <label className="inline-flex cursor-pointer items-center gap-1.5 text-xs text-slate-600">
-                    <input
-                      type="checkbox"
-                      checked={ttsEnabled}
-                      onChange={(e) => setTtsEnabled(e.target.checked)}
-                      className="rounded border-slate-300 text-brand-600"
-                    />
-                    开启拟人语音播报 (TTS)
-                  </label>
                 </div>
 
                 <button
-                  onClick={handleStartSession}
+                  onClick={handleCreateInterviewLink}
                   disabled={starting}
                   className="inline-flex items-center gap-2 rounded-xl bg-brand-500 px-5 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:bg-brand-600 disabled:opacity-50"
                 >
                   {starting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Sparkles className="h-4 w-4" />}
-                  进入模拟面试间
+                  生成 AI 面试专属链接
                 </button>
               </div>
             </div>
           </div>
         ) : (
           <div className="space-y-5">
-            {/* Live Interview Studio Header with Dynamic Avatar & Voice Waveform */}
+            {/* Read-Only HR Session Header */}
             <div className="rounded-2xl border border-slate-200/80 bg-white p-4 shadow-soft">
               <div className="flex flex-wrap items-center justify-between gap-4">
                 <div className="flex items-center gap-3.5">
@@ -768,6 +684,10 @@ export function InterviewView({
                       <span className="rounded-full bg-brand-50 px-2 py-0.5 text-[11px] font-semibold text-brand-700">
                         进度 {activeSession.current_turn} / {activeSession.max_turns} 轮
                       </span>
+                      <span className="inline-flex items-center gap-1 rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-semibold text-slate-600">
+                        <Eye className="h-3 w-3" />
+                        HR 只读记录视角
+                      </span>
                       {activeSession.state?.flywheel_active && (
                         <span className="rounded-full bg-violet-50 px-2 py-0.5 text-[11px] font-semibold text-violet-700 ring-1 ring-violet-200/70">
                           已融入本岗位团队偏好记忆
@@ -782,27 +702,33 @@ export function InterviewView({
                               <span key={i} className="wave-bar h-full w-0.5 rounded-full bg-brand-500" />
                             ))}
                           </span>
-                          面试官语音播报中...
-                        </span>
-                      ) : sending ? (
-                        <span className="inline-flex items-center gap-1.5 text-violet-600">
-                          <Brain className="h-3.5 w-3.5 animate-pulse" />
-                          LangGraph 分析回答深度并规划动态追问中...
+                          正在回放面试官语音...
                         </span>
                       ) : (
                         <span>
                           {activeSession.status === 'completed'
                             ? (hasCompleteInterviewReport
-                                ? '面试已结束 · 下方已生成完整评估报告'
+                                ? '面试已结束 · 下方已生成完整评估报告与逐字文字稿'
                                 : '面试已结束 · 当前为待补充证据的初步记录')
-                            : '就绪 · 支持文字或点击麦克风语音回答'}
+                            : activeSession.current_turn === 0
+                              ? '面试链接已就绪 · 等待候选人通过下方专属链接进入作答'
+                              : '候选人正在独立面试间作答 · 点击右侧「刷新记录」可同步最新问答'}
                         </span>
                       )}
                     </div>
                   </div>
                 </div>
 
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={handleRefreshActiveSession}
+                    disabled={refreshingSession}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition hover:bg-slate-50 disabled:opacity-50"
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 ${refreshingSession ? 'animate-spin' : ''}`} />
+                    刷新记录
+                  </button>
                   <button
                     onClick={() => {
                       if (ttsEnabled) stopSpeaking();
@@ -815,25 +741,98 @@ export function InterviewView({
                     }`}
                   >
                     {ttsEnabled ? <Volume2 className="h-3.5 w-3.5" /> : <VolumeX className="h-3.5 w-3.5" />}
-                    {ttsEnabled ? '语音播报开' : '已静音'}
+                    {ttsEnabled ? '回放语音开' : '已静音'}
                   </button>
-                  {activeSession.status === 'active' && (
+                  {activeSession.status === 'active' && activeSession.current_turn > 0 && (
                     <button
                       onClick={handleEndEarly}
-                      disabled={ending || activeSession.current_turn === 0}
+                      disabled={ending}
                       className="inline-flex items-center gap-1.5 rounded-xl bg-slate-900 px-3.5 py-1.5 text-xs font-semibold text-white transition hover:bg-slate-800 disabled:opacity-50"
                     >
                       {ending ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <StopCircle className="h-3.5 w-3.5" />}
-                      {activeSession.current_turn === 0 ? '先回答 1 轮再结束' : '结束并生成评估报告'}
+                      结束并生成评估报告
                     </button>
                   )}
                 </div>
               </div>
             </div>
 
-            {/* Chat Transcript Stream */}
+            {/* Candidate Exclusive AI Interview Link Card (Active Sessions) */}
+            {activeSession.status === 'active' && activeInviteUrl && (
+              <div
+                className={`rounded-2xl border p-4 shadow-soft ${
+                  justCreatedId === activeSession.id
+                    ? 'border-emerald-300 bg-emerald-50/70'
+                    : 'border-brand-200/80 bg-brand-50/40'
+                }`}
+              >
+                <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span
+                        className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-bold ${
+                          justCreatedId === activeSession.id
+                            ? 'bg-emerald-600 text-white'
+                            : 'bg-brand-600 text-white'
+                        }`}
+                      >
+                        <Link2 className="h-3 w-3" />
+                        {justCreatedId === activeSession.id ? '新一场 AI 面试链接已生成' : '候选人专属 AI 初面链接'}
+                      </span>
+                      <span className="text-[11px] text-slate-600">
+                        免登录直达候选人独立面试间（支持语音转文字 / 文字作答，严格隔离 HR 内部评分）
+                      </span>
+                    </div>
+                    <div className="mt-2 flex items-center gap-2 rounded-xl border border-slate-200/90 bg-white px-3 py-2 font-mono text-xs text-slate-800">
+                      <span className="min-w-0 flex-1 truncate select-all">{activeInviteUrl}</span>
+                    </div>
+                  </div>
+                  <div className="flex shrink-0 flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => copyToClipboard(activeInviteUrl, 'url', 'AI 面试专属链接')}
+                      className="inline-flex items-center gap-1.5 rounded-xl bg-brand-600 px-3.5 py-2 text-xs font-semibold text-white shadow-sm transition hover:bg-brand-700"
+                    >
+                      {copiedField === 'url' ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                      复制面试链接
+                    </button>
+                    {activeInviteScript && (
+                      <button
+                        type="button"
+                        onClick={() => copyToClipboard(activeInviteScript, 'script', '完整邀请话术')}
+                        className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 transition hover:bg-slate-50"
+                      >
+                        {copiedField === 'script' ? <Check className="h-3.5 w-3.5 text-emerald-600" /> : <FileText className="h-3.5 w-3.5" />}
+                        复制邀请话术
+                      </button>
+                    )}
+                    <a
+                      href={activeInviteUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-brand-200 bg-white px-3.5 py-2 text-xs font-semibold text-brand-700 transition hover:bg-brand-50"
+                    >
+                      <ExternalLink className="h-3.5 w-3.5" />
+                      打开候选人面试间
+                    </a>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* Read-Only Interview Conversation History */}
             <div className="flex flex-col rounded-2xl border border-slate-200/80 bg-white shadow-soft">
-              <div className="max-h-[440px] space-y-4 overflow-y-auto p-5">
+              <div className="flex items-center justify-between border-b border-slate-100 px-5 py-3">
+                <div className="flex items-center gap-2 text-xs font-semibold text-slate-700">
+                  <MessageSquare className="h-3.5 w-3.5 text-brand-600" />
+                  面试历史对话记录（只读回放 · 共 {activeSession.current_turn} 轮候选人作答）
+                </div>
+                <span className="text-[11px] text-slate-400">
+                  含题本关联、明显异常核实标记与 AI 实时路由记录
+                </span>
+              </div>
+
+              <div className="max-h-[480px] space-y-4 overflow-y-auto p-5">
                 {activeSession.transcript.map((m, idx) => {
                   const isInterviewer = m.role === 'interviewer';
                   return (
@@ -930,131 +929,26 @@ export function InterviewView({
                     </div>
                   );
                 })}
-                <div ref={chatEndRef} />
               </div>
 
-              {/* Candidate Input Dock */}
               {activeSession.status === 'active' && (
-                <div className="border-t border-slate-100 bg-slate-50/60 p-4">
-                  {/* Demo Quick-Reply Hints */}
-                  {latestInterviewerMsg?.suggested_candidate_hints &&
-                    latestInterviewerMsg.suggested_candidate_hints.length > 0 && (
-                      <div className="mb-3 space-y-1.5">
-                        <p className="text-[11px] font-medium text-slate-500">
-                          💡 演示快捷回答示例（点击一键填入）：
-                        </p>
-                        <div className="flex flex-wrap gap-2">
-                          {latestInterviewerMsg.suggested_candidate_hints.map((hint, i) => (
-                            <button
-                              key={i}
-                              type="button"
-                              onClick={() => setInputMsg(hint)}
-                              className="max-w-full truncate rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-left text-[11px] text-slate-600 transition hover:border-brand-300 hover:text-brand-700"
-                            >
-                              示例 {i + 1}：{hint.slice(0, 62)}...
-                            </button>
-                          ))}
-                          <button
-                            type="button"
-                            onClick={() => setInputMsg('我主要参与了这个系统的开发，效果还不错。')}
-                            className="rounded-lg border border-amber-200 bg-amber-50/70 px-2.5 py-1.5 text-[11px] font-medium text-amber-800 hover:bg-amber-100"
-                          >
-                            🧪 测试简略回答（触发温和追问）
-                          </button>
-                        </div>
-                      </div>
-                    )}
-
-                  {(isListening || transcribing) && (
-                    <div className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-200 bg-rose-50/70 px-3 py-1.5 text-xs">
-                      {isListening ? (
-                        <>
-                          <div className="flex items-center gap-2 text-rose-700">
-                            <span className="h-2 w-2 animate-pulse rounded-full bg-rose-500" />
-                            <span className="font-semibold">
-                              录音中 {String(Math.floor(recordSec / 60)).padStart(2, '0')}:
-                              {String(recordSec % 60).padStart(2, '0')}
-                            </span>
-                            <div className="flex h-3.5 items-end gap-0.5">
-                              {[0.35, 0.65, 1, 0.75, 0.45].map((scale, i) => {
-                                const h = Math.max(3, Math.min(14, Math.round((micLevel / 100) * 14 * scale + 2)));
-                                return (
-                                  <span
-                                    key={i}
-                                    style={{ height: `${h}px` }}
-                                    className="w-1 rounded-full bg-rose-500 transition-all duration-75"
-                                  />
-                                );
-                              })}
-                            </div>
-                          </div>
-                          <div className="flex items-center gap-1.5">
-                            <button
-                              type="button"
-                              onClick={cancelVoiceInput}
-                              className="rounded-md border border-slate-200 bg-white px-2 py-0.5 text-[11px] text-slate-600 hover:bg-slate-50"
-                            >
-                              取消
-                            </button>
-                            <button
-                              type="button"
-                              onClick={stopAndTranscribeVoice}
-                              className="rounded-md bg-rose-600 px-2.5 py-0.5 text-[11px] font-semibold text-white hover:bg-rose-700"
-                            >
-                              说完 · 转文字
-                            </button>
-                          </div>
-                        </>
-                      ) : (
-                        <div className="flex items-center gap-1.5 text-brand-700">
-                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                          <span>正在识别语音…</span>
-                        </div>
-                      )}
-                    </div>
+                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 bg-slate-50/70 px-5 py-3 text-xs text-slate-500">
+                  <span>
+                    {activeSession.current_turn === 0
+                      ? '候选人尚未开始作答；请将上方专属链接发给候选人，或在独立标签页打开体验。'
+                      : '候选人作答中，面试完成后将自动生成五维评估报告与完整逐字文字稿并推送至飞书。'}
+                  </span>
+                  {activeInviteUrl && (
+                    <a
+                      href={activeInviteUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1 font-semibold text-brand-600 hover:underline"
+                    >
+                      前往候选人面试间
+                      <ExternalLink className="h-3 w-3" />
+                    </a>
                   )}
-                  <form onSubmit={handleSend} className="flex items-end gap-2">
-                    <button
-                      type="button"
-                      disabled={transcribing || sending}
-                      onClick={toggleVoiceInput}
-                      title={isListening ? '点击停止并转成文字' : '点击麦克风语音作答（服务端 ASR）'}
-                      className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border transition disabled:opacity-50 ${
-                        isListening
-                          ? 'border-rose-400 bg-rose-50 text-rose-600 ring-2 ring-rose-200'
-                          : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-100'
-                      }`}
-                    >
-                      {transcribing ? (
-                        <Loader2 className="h-4 w-4 animate-spin text-brand-600" />
-                      ) : isListening ? (
-                        <MicOff className="h-4 w-4" />
-                      ) : (
-                        <Mic className="h-4 w-4" />
-                      )}
-                    </button>
-                    <textarea
-                      rows={2}
-                      value={inputMsg}
-                      onChange={(e) => setInputMsg(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter' && !e.shiftKey) {
-                          e.preventDefault();
-                          handleSend();
-                        }
-                      }}
-                      placeholder="输入候选人回答（Enter 发送，Shift+Enter 换行，或点击左侧麦克风语音输入）..."
-                      className="flex-1 resize-none rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-sm text-slate-800 outline-none focus:border-brand-400 focus:ring-2 focus:ring-brand-100"
-                    />
-                    <button
-                      type="submit"
-                      disabled={sending || !inputMsg.trim()}
-                      className="inline-flex h-11 items-center gap-1.5 rounded-xl bg-brand-500 px-4 text-sm font-semibold text-white shadow-sm transition hover:bg-brand-600 disabled:opacity-50"
-                    >
-                      {sending ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
-                      发送
-                    </button>
-                  </form>
                 </div>
               )}
             </div>
@@ -1099,7 +993,7 @@ export function InterviewView({
                         className="inline-flex items-center gap-1.5 rounded-xl bg-amber-500 px-4 py-2 text-xs font-semibold text-white shadow-sm transition hover:bg-amber-600 disabled:opacity-50"
                       >
                         {resuming ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5" />}
-                        继续补充问答（补足有效轮次）
+                        重新开放面试链接（补足轮次）
                       </button>
                     )}
                     {activeSession.transcript_doc_url ? (
@@ -1150,12 +1044,12 @@ export function InterviewView({
                   </div>
                 </div>
 
-                  {interviewReportNeedsEvidence && (
-                    <div className="mt-4 flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50/80 px-3.5 py-3 text-xs text-amber-900">
-                      <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
-                      <span>{activeSession.report.evidence_note || '当前对话证据不足，请完成后续追问后再作推进决定。'}</span>
-                    </div>
-                  )}
+                {interviewReportNeedsEvidence && (
+                  <div className="mt-4 flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50/80 px-3.5 py-3 text-xs text-amber-900">
+                    <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+                    <span>{activeSession.report.evidence_note || '当前对话证据不足，请完成后续追问后再作推进决定。'}</span>
+                  </div>
+                )}
 
                 {/* Radar & Dimensions */}
                 <div className="mt-5 grid grid-cols-1 gap-6 lg:grid-cols-12">

@@ -262,6 +262,9 @@ export interface InterviewSessionItem {
   status: 'active' | 'completed';
   current_turn: number;
   max_turns: number;
+  invite_token?: string;
+  invite_url?: string;
+  invitation_text?: string;
   transcript: TranscriptMessage[];
   state?: {
     flywheel_active?: boolean;

@@ -418,6 +418,24 @@ def _candidate_should_advance(c: Candidate) -> bool:
 
 
 def _serialize_session(s: InterviewSession, jd_title: str = "") -> dict[str, Any]:
+    from backend.services.interview_invite import (
+        _resolve_invite_base_url,
+        build_candidate_ai_invitation_text,
+    )
+
+    token = (getattr(s, "invite_token", "") or "").strip()
+    invite_url = f"{_resolve_invite_base_url()}/?invite={token}" if token else ""
+    invitation_text = (
+        build_candidate_ai_invitation_text(
+            candidate_name=s.candidate_name,
+            jd_title=jd_title or s.jd_id,
+            invite_url=invite_url,
+            persona_name=s.persona_name,
+            max_turns=s.max_turns,
+        )
+        if invite_url
+        else ""
+    )
     return {
         "id": s.id,
         "jd_id": s.jd_id,
@@ -429,6 +447,9 @@ def _serialize_session(s: InterviewSession, jd_title: str = "") -> dict[str, Any
         "status": s.status,
         "current_turn": s.current_turn,
         "max_turns": s.max_turns,
+        "invite_token": token,
+        "invite_url": invite_url,
+        "invitation_text": invitation_text,
         "transcript": json.loads(s.transcript_json or "[]"),
         "state": json.loads(s.state_json or "{}"),
         "report": json.loads(s.report_json or "{}") if s.report_json and s.report_json != "{}" else None,
@@ -1826,6 +1847,14 @@ def start_interview(req: InterviewStartRequest, db: Session = Depends(get_db)):
     if not jd or not cand:
         raise HTTPException(status_code=404, detail="岗位 JD 或候选人不存在")
 
+    try:
+        from backend.services.feishu_ws import ensure_candidate_questions_ready
+
+        ensure_candidate_questions_ready(db, cand.id)
+        db.refresh(cand)
+    except Exception:
+        pass
+
     persona = INTERVIEWER_PERSONAS[req.persona_id]
     parsed_jd = ParsedJD.model_validate(json.loads(jd.parsed_json or "{}"))
     parsed_resume = ParsedResume.model_validate(json.loads(cand.parsed_json or "{}"))
@@ -1894,6 +1923,7 @@ def start_interview(req: InterviewStartRequest, db: Session = Depends(get_db)):
         status="active",
         current_turn=0,
         max_turns=eff_max_turns,
+        invite_token=f"inv_{uuid.uuid4().hex[:16]}",
         transcript_json=json.dumps(transcript, ensure_ascii=False),
         state_json=json.dumps(state, ensure_ascii=False),
         harness_trace_json=json.dumps(init_traces, ensure_ascii=False),
@@ -1904,7 +1934,13 @@ def start_interview(req: InterviewStartRequest, db: Session = Depends(get_db)):
     db.commit()
     db.refresh(session)
     schedule_live_bitable_upsert([cand.id], reason="进入AI模拟面试")
-    return {"session": _serialize_session(session, jd_title=jd.title)}
+    serialized = _serialize_session(session, jd_title=jd.title)
+    return {
+        "session": serialized,
+        "invite_token": serialized["invite_token"],
+        "invite_url": serialized["invite_url"],
+        "invitation_text": serialized["invitation_text"],
+    }
 
 
 @app.post("/api/interview/sessions/quick-upload", dependencies=[Depends(require_api_auth)])
@@ -1966,6 +2002,13 @@ async def quick_upload_and_start_interview(
 @app.get("/api/interview/sessions", dependencies=[Depends(require_api_auth)])
 def list_interview_sessions(db: Session = Depends(get_db)):
     rows = db.query(InterviewSession).order_by(InterviewSession.created_at.desc()).all()
+    backfilled = False
+    for s in rows:
+        if s.status == "active" and not (getattr(s, "invite_token", "") or "").strip():
+            s.invite_token = f"inv_{uuid.uuid4().hex[:16]}"
+            backfilled = True
+    if backfilled:
+        db.commit()
     jd_map = {j.id: j.title for j in db.query(JobDescription).all()}
     return {"items": [_serialize_session(s, jd_title=jd_map.get(s.jd_id, "")) for s in rows]}
 
@@ -1975,6 +2018,10 @@ def get_interview_session(session_id: str, db: Session = Depends(get_db)):
     session = db.query(InterviewSession).filter(InterviewSession.id == session_id).first()
     if not session:
         raise HTTPException(status_code=404, detail="面试会话不存在")
+    if session.status == "active" and not (getattr(session, "invite_token", "") or "").strip():
+        session.invite_token = f"inv_{uuid.uuid4().hex[:16]}"
+        db.commit()
+        db.refresh(session)
     jd = db.query(JobDescription).filter(JobDescription.id == session.jd_id).first()
     return {"session": _serialize_session(session, jd_title=jd.title if jd else "")}
 

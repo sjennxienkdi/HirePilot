@@ -546,11 +546,19 @@ export const api = {
   listInterviewSessions: () => request<{ items: InterviewSessionItem[] }>('/api/interview/sessions'),
 
   startInterview: (payload: { jd_id: string; candidate_id: string; persona_id: string; max_turns: number }) =>
-    request<{ session: InterviewSessionItem }>('/api/interview/sessions', {
+    request<{
+      session: InterviewSessionItem;
+      invite_token?: string;
+      invite_url?: string;
+      invitation_text?: string;
+    }>('/api/interview/sessions', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     }),
+
+  getInterviewSession: (sessionId: string) =>
+    request<{ session: InterviewSessionItem }>(`/api/interview/sessions/${encodeURIComponent(sessionId)}`),
 
   quickUploadStartInterview: (payload: {
     jdText: string;
@@ -565,7 +573,12 @@ export const api = {
     fd.append('resume_file', payload.resumeFile);
     fd.append('persona_id', payload.personaId);
     fd.append('max_turns', String(payload.maxTurns));
-    return request<{ session: InterviewSessionItem }>('/api/interview/sessions/quick-upload', {
+    return request<{
+      session: InterviewSessionItem;
+      invite_token?: string;
+      invite_url?: string;
+      invitation_text?: string;
+    }>('/api/interview/sessions/quick-upload', {
       method: 'POST',
       body: fd,
     });
