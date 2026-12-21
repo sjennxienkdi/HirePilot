@@ -677,6 +677,7 @@ def build_jd_selection_card(
                         "name": "submit_select_jd_btn",
                         "text": {"tag": "plain_text", "content": "🎯 确认岗位并启动深度评估"},
                         "type": "primary",
+                        "width": "fill",
                         "form_action_type": "submit",
                         "behaviors": [
                             {
@@ -953,6 +954,7 @@ def build_jd_created_card(
                     "name": "submit_jd_hard_criteria_btn",
                     "text": {"tag": "plain_text", "content": "💾 保存本岗硬性初筛门槛"},
                     "type": "primary",
+                    "width": "fill",
                     "form_action_type": "submit",
                     "behaviors": [
                         {
@@ -969,37 +971,22 @@ def build_jd_created_card(
         }
     )
     elements.append(
-        {
-            "tag": "column_set",
-            "flex_mode": "none",
-            "horizontal_spacing": "small",
-            "columns": [
-                {
-                    "tag": "column",
-                    "width": "auto",
-                    "elements": [
-                        _make_callback_button(
-                            "✅ 已设为默认筛岗 JD" if is_active else "📌 设为默认筛岗岗位",
-                            btn_type="default",
-                            disabled=is_active or ((jd.status or "active") != "active"),
-                            value={"action": "set_active_jd", "jd_id": jd.id, "jd_title": jd.title},
-                        )
-                    ],
-                },
-                {
-                    "tag": "column",
-                    "width": "auto",
-                    "elements": [
-                        _make_callback_button(
-                            "🔓 清空硬性门槛",
-                            btn_type="default",
-                            disabled=not has_hc,
-                            value={"action": "set_jd_hard_criteria", "jd_id": jd.id, "clear": True},
-                        )
-                    ],
-                },
-            ],
-        }
+        _wrap_buttons_row(
+            [
+                _make_callback_button(
+                    "✅ 已设为默认筛岗 JD" if is_active else "📌 设为默认筛岗岗位",
+                    btn_type="default",
+                    disabled=is_active or ((jd.status or "active") != "active"),
+                    value={"action": "set_active_jd", "jd_id": jd.id, "jd_title": jd.title},
+                ),
+                _make_callback_button(
+                    "🔓 清空硬性门槛",
+                    btn_type="default",
+                    disabled=not has_hc,
+                    value={"action": "set_jd_hard_criteria", "jd_id": jd.id, "clear": True},
+                ),
+            ]
+        )
     )
     elements.append(
         {
@@ -1253,11 +1240,13 @@ def _make_callback_button(
     btn_type: str,
     value: dict[str, Any],
     disabled: bool = False,
+    width: str = "fill",
 ) -> dict[str, Any]:
     btn: dict[str, Any] = {
         "tag": "button",
         "text": {"tag": "plain_text", "content": text},
         "type": btn_type,
+        "width": width,
         "behaviors": [{"type": "callback", "value": value}],
     }
     if disabled:
@@ -1265,29 +1254,90 @@ def _make_callback_button(
     return btn
 
 
-def _make_url_button(text: str, url: str, *, btn_type: str = "default") -> dict[str, Any]:
+def _make_url_button(
+    text: str,
+    url: str,
+    *,
+    btn_type: str = "default",
+    width: str = "fill",
+) -> dict[str, Any]:
     return {
         "tag": "button",
         "text": {"tag": "plain_text", "content": text},
         "type": btn_type,
+        "width": width,
         "behaviors": [{"type": "open_url", "default_url": url}],
     }
 
 
+def _button_display_units(btn: dict[str, Any]) -> float:
+    """Estimate visual width units of a button label (CJK ≈ 2, emoji ≈ 2.4, ASCII ≈ 1)."""
+    text = str((btn.get("text") or {}).get("content") or "")
+    units = 0.0
+    for ch in text:
+        code = ord(ch)
+        if code >= 0x1F000 or 0x2600 <= code <= 0x27BF:
+            units += 2.4
+        elif code > 0x2E7F:
+            units += 2.0
+        else:
+            units += 1.0
+    return units
+
+
 def _wrap_buttons_row(buttons: list[dict[str, Any]]) -> dict[str, Any]:
-    """Place Card JSON 2.0 buttons cleanly in a horizontal column_set."""
-    return {
-        "tag": "column_set",
-        "flex_mode": "none",
-        "columns": [
+    """Place 1–3 Card JSON 2.0 buttons cleanly in an evenly weighted full-width column_set."""
+    count = len(buttons)
+    if count <= 1:
+        flex_mode = "none"
+    elif count == 2:
+        flex_mode = "bisect"
+    elif count == 3:
+        flex_mode = "trisect"
+    else:
+        flex_mode = "flow"
+
+    columns: list[dict[str, Any]] = []
+    for btn in buttons:
+        btn_copy = dict(btn)
+        btn_copy.setdefault("width", "fill")
+        columns.append(
             {
                 "tag": "column",
-                "width": "auto",
-                "elements": [btn],
+                "width": "weighted",
+                "weight": 1,
+                "elements": [btn_copy],
             }
-            for btn in buttons
-        ],
+        )
+    return {
+        "tag": "column_set",
+        "flex_mode": flex_mode,
+        "horizontal_spacing": "small",
+        "columns": columns,
     }
+
+
+def _wrap_buttons_rows(
+    buttons: list[dict[str, Any]],
+    *,
+    max_per_row: int = 2,
+) -> list[dict[str, Any]]:
+    """Arrange buttons into clean 1–3 column rows so button text never truncates in Feishu."""
+    if not buttons:
+        return []
+    # Only allow 3 buttons in a single row when explicitly requested AND every label is concise (~<= 7.5 CJK chars).
+    if (
+        len(buttons) == 3
+        and max_per_row >= 3
+        and max(_button_display_units(b) for b in buttons) <= 18.0
+    ):
+        return [_wrap_buttons_row(buttons)]
+
+    per_row = max(1, min(max_per_row, 2))
+    if len(buttons) <= per_row:
+        return [_wrap_buttons_row(buttons)]
+
+    return [_wrap_buttons_row(buttons[i : i + per_row]) for i in range(0, len(buttons), per_row)]
 
 
 def extract_card_callback_buttons(card: dict[str, Any]) -> list[dict[str, Any]]:
@@ -1414,7 +1464,7 @@ def build_screening_card(
         ),
     ]
 
-    resource_buttons: list[dict[str, Any]] = [
+    interview_buttons: list[dict[str, Any]] = [
         _make_callback_button(
             "🤖 发起 AI 初面",
             btn_type="default",
@@ -1427,7 +1477,7 @@ def build_screening_card(
         )
     ]
     if candidate.pipeline_status == "advance_interview":
-        resource_buttons.append(
+        interview_buttons.append(
             _make_callback_button(
                 "📅 预约飞书会议",
                 btn_type="default",
@@ -1439,12 +1489,14 @@ def build_screening_card(
                 },
             )
         )
+
+    doc_buttons: list[dict[str, Any]] = []
     if resume_url.startswith(("http://", "https://")):
-        resource_buttons.append(_make_url_button("📎 查看简历原件", resume_url, btn_type="default"))
+        doc_buttons.append(_make_url_button("📎 查看简历原件", resume_url, btn_type="default"))
     if doc_url:
-        resource_buttons.append(_make_url_button("📄 打开飞书云文档题本", doc_url, btn_type="default"))
+        doc_buttons.append(_make_url_button("📄 打开飞书云文档题本", doc_url, btn_type="default"))
     else:
-        resource_buttons.append(
+        doc_buttons.append(
             _make_callback_button(
                 "📄 生成五段式云文档题本",
                 btn_type="default",
@@ -1549,9 +1601,12 @@ def build_screening_card(
         )
 
     elements.append({"tag": "hr"})
-    elements.append(_wrap_buttons_row(decision_buttons))
-    if resource_buttons:
-        elements.append(_wrap_buttons_row(resource_buttons))
+    elements.extend(_wrap_buttons_rows(decision_buttons, max_per_row=3))
+    if len(interview_buttons) + len(doc_buttons) <= 2:
+        elements.extend(_wrap_buttons_rows(interview_buttons + doc_buttons, max_per_row=2))
+    else:
+        elements.extend(_wrap_buttons_rows(interview_buttons, max_per_row=2))
+        elements.extend(_wrap_buttons_rows(doc_buttons, max_per_row=2))
     elements.append(
         {
             "tag": "markdown",
@@ -1605,7 +1660,7 @@ def build_interview_report_card(
     status_label = PIPELINE_STATUS_LABELS.get(candidate.pipeline_status, candidate.pipeline_status)
 
     review_btn = _make_callback_button(
-        "📅 推进复试 / 约飞书会议" if has_complete_evidence else "📅 安排加面复核",
+        "📅 推进复试/约面" if has_complete_evidence else "📅 安排加面复核",
         btn_type="default",
         value={
             "action": "advance_interview",
@@ -1616,9 +1671,9 @@ def build_interview_report_card(
         },
     )
     if has_complete_evidence:
-        buttons = [
+        decision_buttons = [
             _make_callback_button(
-                "🏆 已推进终面/录用" if candidate.pipeline_status == "offer" else "🏆 推进终面 / 录用",
+                "🏆 已推进终面" if candidate.pipeline_status == "offer" else "🏆 推进终面/录用",
                 btn_type="primary",
                 value={
                     "action": "offer",
@@ -1644,12 +1699,13 @@ def build_interview_report_card(
             ),
         ]
     else:
-        buttons = [review_btn]
+        decision_buttons = [review_btn]
 
+    resource_buttons: list[dict[str, Any]] = []
     if getattr(candidate, "feishu_resume_url", "") and str(candidate.feishu_resume_url).startswith(("http://", "https://")):
-        buttons.append(_make_url_button("📎 查看简历原件", candidate.feishu_resume_url, btn_type="default"))
+        resource_buttons.append(_make_url_button("📎 查看简历原件", candidate.feishu_resume_url, btn_type="default"))
     if candidate.feishu_doc_url:
-        buttons.append(_make_url_button("📄 打开题本云文档", candidate.feishu_doc_url, btn_type="default"))
+        resource_buttons.append(_make_url_button("📄 打开题本云文档", candidate.feishu_doc_url, btn_type="default"))
 
     elements: list[dict[str, Any]] = [
         {
@@ -1700,15 +1756,18 @@ def build_interview_report_card(
     if operator_note:
         elements.extend([{"tag": "hr"}, {"tag": "markdown", "content": operator_note}])
 
-    elements.extend(
-        [
-            {"tag": "hr"},
-            _wrap_buttons_row(buttons),
-            {
-                "tag": "markdown",
-                "content": f"<font color='grey'>由 HirePilot AI 模拟面试官推送（Card JSON 2.0） · 会话ID: {session.id}</font>",
-            },
-        ]
+    elements.append({"tag": "hr"})
+    if len(decision_buttons) == 1 and len(resource_buttons) <= 1:
+        elements.extend(_wrap_buttons_rows(decision_buttons + resource_buttons, max_per_row=2))
+    else:
+        elements.extend(_wrap_buttons_rows(decision_buttons, max_per_row=3))
+        if resource_buttons:
+            elements.extend(_wrap_buttons_rows(resource_buttons, max_per_row=2))
+    elements.append(
+        {
+            "tag": "markdown",
+            "content": f"<font color='grey'>由 HirePilot AI 模拟面试官推送（Card JSON 2.0） · 会话ID: {session.id}</font>",
+        }
     )
 
     card = {
@@ -1942,6 +2001,7 @@ def build_interview_schedule_card(
                             "name": "submit_schedule_btn",
                             "text": {"tag": "plain_text", "content": "🎥 确认时间并预定飞书会议"},
                             "type": "primary",
+                            "width": "fill",
                             "form_action_type": "submit",
                             "behaviors": [
                                 {
@@ -2111,13 +2171,14 @@ def build_ai_interview_invite_card(
     invitation_text: str,
 ) -> dict[str, Any]:
     """Build Feishu Card JSON 2.0 delivering an isolated candidate AI First-Round Interview invite link."""
-    buttons: list[dict[str, Any]] = []
+    primary_buttons: list[dict[str, Any]] = []
     if invite_url.startswith(("http://", "https://")):
-        buttons.append(_make_url_button("🔗 预览候选人 AI 面试间", invite_url, btn_type="primary"))
+        primary_buttons.append(_make_url_button("🔗 预览候选人 AI 面试间", invite_url, btn_type="primary"))
+    doc_buttons: list[dict[str, Any]] = []
     if getattr(candidate, "feishu_resume_url", "") and str(candidate.feishu_resume_url).startswith(("http://", "https://")):
-        buttons.append(_make_url_button("📎 查看简历原件", candidate.feishu_resume_url, btn_type="default"))
+        doc_buttons.append(_make_url_button("📎 查看简历原件", candidate.feishu_resume_url, btn_type="default"))
     if candidate.feishu_doc_url:
-        buttons.append(_make_url_button("📄 打开五段式题本", candidate.feishu_doc_url, btn_type="default"))
+        doc_buttons.append(_make_url_button("📄 打开五段式题本", candidate.feishu_doc_url, btn_type="default"))
 
     elements: list[dict[str, Any]] = [
         {
@@ -2138,8 +2199,12 @@ def build_ai_interview_invite_card(
             ),
         },
     ]
-    if buttons:
-        elements.extend([{"tag": "hr"}, _wrap_buttons_row(buttons)])
+    if primary_buttons or doc_buttons:
+        elements.append({"tag": "hr"})
+    if primary_buttons:
+        elements.extend(_wrap_buttons_rows(primary_buttons, max_per_row=1))
+    if doc_buttons:
+        elements.extend(_wrap_buttons_rows(doc_buttons, max_per_row=2))
     elements.append(
         {
             "tag": "markdown",

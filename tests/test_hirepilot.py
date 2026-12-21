@@ -4034,6 +4034,109 @@ def test_server_side_asr_endpoints_and_token_isolation(client: TestClient, monke
     assert "多智能体编排" in r_pub.json()["text"]
 
 
+def test_feishu_cards_split_button_rows_without_crowding():
+    """Verify Feishu cards never cram 4-5 buttons onto one column_set row, preventing label truncation."""
+    from types import SimpleNamespace
+    from backend.services.feishu import (
+        _button_display_units,
+        build_ai_interview_invite_card,
+        build_interview_report_card,
+        build_screening_card,
+    )
+
+    jd = SimpleNamespace(
+        id="jd_btn_test",
+        title="AI Agent 算法工程师",
+        department="研发部",
+        hard_criteria_json="{}",
+    )
+    cand = SimpleNamespace(
+        id="cand_btn_test",
+        name="张测试",
+        jd_id=jd.id,
+        overall_score=8.5,
+        recommendation="强烈推荐",
+        grounding_rate=1.0,
+        pipeline_status="advance_interview",
+        years_experience=4.0,
+        education_level="硕士",
+        location="杭州",
+        phone="13800138000",
+        email="test@example.com",
+        source_filename="张测试简历.pdf",
+        parsed_json="{}",
+        feishu_resume_url="https://feishu.cn/file/boxcn_resume",
+        feishu_doc_url="https://feishu.cn/docx/doxcn_workbook",
+    )
+    sess = SimpleNamespace(
+        id="int_btn_test",
+        persona_name="林婉 · 亲和力 HRBP",
+        current_turn=11,
+        max_turns=11,
+        overall_score=8.8,
+        recommendation="建议推进终面",
+    )
+    report = {
+        "coverage_status": "complete",
+        "overall_score": 8.8,
+        "hiring_recommendation": "建议推进终面",
+        "dimensions": [{"dimension": "问题回应质量", "score": 9.0}],
+        "executive_summary": "表现优异。",
+        "highlights": ["回答清晰"],
+        "potential_risks": ["缺少游戏业务经验"],
+        "next_round_suggestions": ["考察业务迁移能力"],
+    }
+    evaluation = {
+        "overall_score": 8.5,
+        "recommendation": "强烈推荐",
+        "grounding_rate": 1.0,
+        "matched_skills": ["Python", "LangGraph"],
+        "missing_skills": [],
+        "strengths": ["工程能力扎实"],
+        "red_flags": [],
+        "dimensions": [],
+    }
+
+    def _collect_button_rows(card_payload: dict) -> list[list[dict]]:
+        rows: list[list[dict]] = []
+        for el in card_payload["card"]["body"]["elements"]:
+            if el.get("tag") != "column_set":
+                continue
+            row_btns: list[dict] = []
+            for col in el.get("columns") or []:
+                for child in col.get("elements") or []:
+                    if child.get("tag") == "button":
+                        assert col.get("width") == "weighted"
+                        assert child.get("width") == "fill"
+                        row_btns.append(child)
+            if row_btns:
+                rows.append(row_btns)
+        return rows
+
+    # 1. Interview Report Card: 5 total buttons MUST split into 3 (decisions) + 2 (docs), NOT 5 in 1 row!
+    rep_rows = _collect_button_rows(build_interview_report_card(sess, cand, jd, report))
+    assert [len(r) for r in rep_rows] == [3, 2]
+    assert all(_button_display_units(b) <= 18.0 for b in rep_rows[0])
+
+    # 2. Screening Card (with advance_interview + resume + doc): 3 decisions + 2 interview actions + 2 doc buttons
+    scr_rows = _collect_button_rows(build_screening_card(cand, jd, evaluation, 12))
+    assert [len(r) for r in scr_rows] == [3, 2, 2]
+    assert all(_button_display_units(b) <= 18.0 for b in scr_rows[0])
+
+    # 3. AI Invite Card: 1 full-width preview CTA + 2 doc buttons
+    inv_rows = _collect_button_rows(
+        build_ai_interview_invite_card(
+            cand,
+            jd,
+            session=sess,
+            invite_url="http://127.0.0.1:8000/?invite=tok123",
+            invitation_text="邀请话术",
+        )
+    )
+    assert [len(r) for r in inv_rows] == [1, 2]
+
+
+
 
 
 
