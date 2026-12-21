@@ -354,8 +354,10 @@ def _serialize_jd(jd: JobDescription, candidate_count: int = 0, hired_count: int
 
 
 def _serialize_candidate(c: Candidate, include_raw: bool = False) -> dict[str, Any]:
+    from backend.agents.local_intelligence import enrich_parsed_resume_dict
+
     act = compute_candidate_activity(c)
-    parsed_obj = json.loads(c.parsed_json or "{}")
+    parsed_obj = enrich_parsed_resume_dict(json.loads(c.parsed_json or "{}"), c.raw_text or "")
     uni_info = detect_university_info(parsed_obj, c.raw_text or "")
     edu_rank = parse_education_rank(c.education_level or str(parsed_obj.get("education_level") or ""))
     data: dict[str, Any] = {

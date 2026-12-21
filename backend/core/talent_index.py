@@ -548,15 +548,25 @@ class StructuredTalentIndexService:
             )
             work_list = parsed.get("work_experience", []) or []
             work_text = " ".join(
-                f"{w.get('company', '')} {w.get('role', '')} {' '.join(w.get('highlights', []))}"
+                f"{w.get('company', '')} {w.get('department', '')} {w.get('role', '')} "
+                f"{' '.join(w.get('tech_stack', []) or [])} {' '.join(w.get('highlights', []) or [])}"
                 for w in work_list
+            )
+            edu_list = parsed.get("education", []) or []
+            edu_text = " ".join(
+                f"{e.get('school', '')} {e.get('degree', '')} {e.get('major', '')} "
+                f"{e.get('degree_type', '')} {e.get('gpa_or_honors', '')}"
+                for e in edu_list
             )
             meta_text = " ".join(
                 [
                     cand.name or "",
                     parsed.get("current_title", ""),
+                    parsed.get("target_role", ""),
                     cand_edu,
+                    edu_text,
                     cand_loc,
+                    " ".join(parsed.get("languages", []) or []),
                     " ".join(parsed.get("certifications_and_awards", []) or []),
                     parsed.get("summary", ""),
                 ]

@@ -4387,6 +4387,66 @@ def test_clear_contradiction_and_factual_error_polite_clarification_without_fals
     assert "触发核实依据" in tx_md
 
 
+def test_rich_structured_resume_enrichment_and_profile_serialization(client: TestClient):
+    """Verify full structured resume fields (education, work, categorized tech stack, project duration & tech_stack)."""
+    from backend.agents.local_intelligence import enrich_parsed_resume_dict
+
+    raw = (
+        "林墨 | 杭州 | 期望薪资：35-50K | 随时到岗 | CET-6 | https://github.com/linmo-ai\n"
+        "求职意向：大模型 Agent 工程师\n"
+        "教育背景：浙江大学 硕士 计算机科学与技术 2020.09-2023.06\n"
+        "工作经历：星河科技有限公司 大模型算法工程师 2023.07-至今\n"
+        "负责 LangGraph 多智能体编排、Milvus 向量检索与 SGLang 推理部署。\n"
+    )
+    legacy_parsed = {
+        "name": "林墨",
+        "years_experience": 3.0,
+        "education_level": "硕士",
+        "skills": ["Python", "LangGraph", "Milvus", "FastAPI", "Docker", "React"],
+        "education": [{"school": "浙江大学", "degree": "硕士", "major": "计算机科学与技术", "period": "2020.09-2023.06"}],
+        "work_experience": [
+            {
+                "company": "星河科技有限公司",
+                "role": "大模型算法工程师",
+                "duration": "2023.07-至今",
+                "highlights": ["主导基于 LangGraph 与 FastAPI 的多智能体研发平台。"],
+            }
+        ],
+        "projects": [
+            {
+                "name": "合同智能审查系统",
+                "role": "核心开发",
+                "tech_stack": [],
+                "description": "2025.06-2025.12. 基于 LangGraph、Milvus、FastAPI 与 SGLang 打造合同审查流水线。",
+                "quantified_impact": "效率提升 11 倍",
+            }
+        ],
+    }
+
+    enriched = enrich_parsed_resume_dict(legacy_parsed, raw)
+    assert enriched["projects"][0]["duration"] == "2025.06-2025.12"
+    assert not enriched["projects"][0]["description"].startswith("2025.06")
+    assert any(s.lower() == "langgraph" for s in enriched["projects"][0]["tech_stack"])
+    assert any(s.lower() == "fastapi" for s in enriched["work_experience"][0]["tech_stack"])
+    assert "AI 与大模型 / Agent" in enriched["skill_categories"]
+    assert "编程语言" in enriched["skill_categories"]
+    assert "后端与数据存储" in enriched["skill_categories"]
+    assert "工程化与部署" in enriched["skill_categories"]
+    assert "https://github.com/linmo-ai" in enriched["links"]
+    assert any("cet-6" in lg.lower() for lg in enriched["languages"])
+
+    # Also verify live API serialization returns enriched categorized skills for sample candidates
+    client.post("/api/demo/load-samples")
+    cands = client.get("/api/candidates").json()["items"]
+    assert cands
+    sample_parsed = cands[0]["parsed"]
+    assert isinstance(sample_parsed.get("skill_categories"), dict)
+    assert len(sample_parsed["skill_categories"]) >= 1
+    assert isinstance(sample_parsed.get("education"), list)
+    assert isinstance(sample_parsed.get("work_experience"), list)
+
+
+
 
 
 

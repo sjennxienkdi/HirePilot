@@ -288,6 +288,7 @@ export function ScreeningView({
   const [autoPushFeishu, setAutoPushFeishu] = useState(true);
   const [detailTab, setDetailTab] = useState<'evaluation' | 'questions' | 'profile' | 'harness'>('evaluation');
   const [showFullRationale, setShowFullRationale] = useState(false);
+  const [showRawParsedJson, setShowRawParsedJson] = useState(false);
   const [qCategory, setQCategory] = useState('全部');
   const [qDifficulty, setQDifficulty] = useState('全部');
   const [expandedQ, setExpandedQ] = useState<number | null>(1);
@@ -2948,75 +2949,395 @@ export function ScreeningView({
                   </div>
                 )}
 
-                {detailTab === 'profile' && (
-                  <div className="space-y-5 text-xs">
-                    <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-brand-200/70 bg-brand-50/40 px-4 py-3">
-                      <div>
-                        <p className="font-semibold text-slate-900">需要核对 AI 未展示的细节或原始版面？</p>
-                        <p className="mt-0.5 text-[11px] text-slate-600">
-                          支持一键打开「{activeCandidate.source_filename || '简历原文'}」全文检索对照
-                          {activeCandidate.has_original_file ? '，并支持预览/下载原始 PDF/Word 文件' : ''}。
-                        </p>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => handleOpenResumePreview(activeCandidate)}
-                        className="inline-flex items-center gap-1.5 rounded-xl bg-brand-500 px-3.5 py-2 text-xs font-semibold text-white shadow-xs transition hover:bg-brand-600"
-                      >
-                        <Eye className="h-3.5 w-3.5" />
-                        打开简历原文 / 原件
-                      </button>
-                    </div>
+                {detailTab === 'profile' && (() => {
+                  const p = activeCandidate.parsed || ({} as CandidateItem['parsed']);
+                  const eduList = p.education || [];
+                  const workList = p.work_experience || [];
+                  const projList = p.projects || [];
+                  const allSkills = p.skills || [];
+                  const skillCats = p.skill_categories && Object.keys(p.skill_categories).length > 0
+                    ? Object.entries(p.skill_categories).filter(([, arr]) => Array.isArray(arr) && arr.length > 0)
+                    : allSkills.length > 0
+                    ? [['全部识别技能', allSkills] as [string, string[]]]
+                    : [];
+                  const matchedSkillSet = new Set(
+                    (activeCandidate.evaluation?.matched_skills || []).map((s) => s.toLowerCase()),
+                  );
+                  const langList = p.languages || [];
+                  const linkList = p.links || [];
+                  const certList = p.certifications_and_awards || [];
+                  const tierBadge =
+                    activeCandidate.school_tier &&
+                    !['普通院校', '未识别'].includes(activeCandidate.school_tier)
+                      ? activeCandidate.school_tier
+                      : '';
 
-                    <div className="grid grid-cols-2 gap-3 rounded-xl bg-slate-50 p-4 sm:grid-cols-4">
-                      <div>
-                        <p className="text-slate-400">邮箱</p>
-                        <p className="mt-0.5 font-medium text-slate-800">{activeCandidate.email || '未提供'}</p>
+                  return (
+                    <div className="space-y-5 text-xs">
+                      {/* Top Action Strip */}
+                      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-brand-200/70 bg-brand-50/40 px-4 py-3">
+                        <div>
+                          <p className="font-semibold text-slate-900">
+                            全维度结构化档案（已入库 SQLite 索引 · {eduList.length} 段学历 · {workList.length} 段工作 · {projList.length} 个项目 · {allSkills.length} 项技能）
+                          </p>
+                          <p className="mt-0.5 text-[11px] text-slate-600">
+                            支持一键对照「{activeCandidate.source_filename || '简历原文'}」全文
+                            {activeCandidate.has_original_file ? '或预览原始 PDF/Word 原件' : ''}，也可查看底层结构化 JSON。
+                          </p>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setShowRawParsedJson((v) => !v)}
+                            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-700 transition hover:bg-slate-50"
+                          >
+                            <Cpu className="h-3.5 w-3.5 text-slate-500" />
+                            {showRawParsedJson ? '收起结构化 JSON' : '查看结构化 JSON'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleOpenResumePreview(activeCandidate)}
+                            className="inline-flex items-center gap-1.5 rounded-xl bg-brand-500 px-3.5 py-2 text-xs font-semibold text-white shadow-xs transition hover:bg-brand-600"
+                          >
+                            <Eye className="h-3.5 w-3.5" />
+                            打开简历原文 / 原件
+                          </button>
+                        </div>
                       </div>
-                      <div>
-                        <p className="text-slate-400">电话</p>
-                        <p className="mt-0.5 font-medium text-slate-800">{activeCandidate.phone || '未提供'}</p>
-                      </div>
-                      <div>
-                        <p className="text-slate-400">城市 / 年限</p>
-                        <p className="mt-0.5 font-medium text-slate-800">
-                          {activeCandidate.location || '城市待核实'} · {activeCandidate.years_experience > 0 ? activeCandidate.years_experience + '年' : '年限待核实'}
-                        </p>
-                      </div>
-                      <div>
-                        <p className="text-slate-400">最高学历</p>
-                        <p className="mt-0.5 font-medium text-slate-800">{activeCandidate.education_level || '学历待核实'}</p>
-                      </div>
-                    </div>
 
-                    <div>
-                      <h4 className="font-semibold text-slate-800">AI 结构化画像总结</h4>
-                      <p className="mt-1.5 leading-relaxed text-slate-600">{activeCandidate.parsed.summary}</p>
-                    </div>
+                      {/* Optional Raw Structured JSON Inspector */}
+                      {showRawParsedJson && (
+                        <div className="overflow-hidden rounded-xl border border-slate-200 bg-slate-950 text-slate-100">
+                          <div className="flex items-center justify-between border-b border-slate-800 px-3.5 py-2">
+                            <span className="font-mono text-[11px] text-slate-300">
+                              candidates.parsed_json · {activeCandidate.id}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                navigator.clipboard?.writeText(JSON.stringify(p, null, 2));
+                                onToast('已复制结构化档案 JSON', 'success');
+                              }}
+                              className="rounded-md bg-slate-800 px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:bg-slate-700"
+                            >
+                              复制 JSON
+                            </button>
+                          </div>
+                          <pre className="max-h-72 overflow-auto p-3.5 font-mono text-[11px] leading-relaxed text-emerald-300">
+                            {JSON.stringify(p, null, 2)}
+                          </pre>
+                        </div>
+                      )}
 
-                    <div>
-                      <h4 className="font-semibold text-slate-800">核心项目经历</h4>
-                      <div className="mt-2 space-y-2.5">
-                        {(activeCandidate.parsed.projects || []).map((p, idx) => (
-                          <div key={idx} className="rounded-xl border border-slate-200/80 p-3.5">
-                            <div className="flex flex-wrap items-center justify-between gap-2">
-                              <span className="font-bold text-slate-900">{p.name}</span>
-                              <span className="rounded bg-slate-100 px-2 py-0.5 text-[11px] text-slate-600">
-                                {p.role}
+                      {/* 1. Core Personal & Job-Intent Grid */}
+                      <div className="grid grid-cols-2 gap-3 rounded-xl border border-slate-200/70 bg-slate-50/70 p-4 sm:grid-cols-3 lg:grid-cols-6">
+                        <div>
+                          <p className="text-[11px] text-slate-400">当前职位 / 意向</p>
+                          <p className="mt-0.5 font-semibold text-slate-900">
+                            {p.current_title || p.target_role || '未注明'}
+                          </p>
+                          {p.target_role && p.target_role !== p.current_title && (
+                            <p className="mt-0.5 text-[10px] text-brand-700">意向：{p.target_role}</p>
+                          )}
+                        </div>
+                        <div>
+                          <p className="text-[11px] text-slate-400">工作年限</p>
+                          <p className="mt-0.5 font-semibold text-slate-900">
+                            {activeCandidate.years_experience > 0 ? `${activeCandidate.years_experience} 年` : '未注明'}
+                          </p>
+                          {p.availability && (
+                            <p className="mt-0.5 text-[10px] text-slate-500">{p.availability}</p>
+                          )}
+                        </div>
+                        <div>
+                          <p className="text-[11px] text-slate-400">最高学历与院校</p>
+                          <div className="mt-0.5 flex flex-wrap items-center gap-1">
+                            <span className="font-semibold text-slate-900">
+                              {activeCandidate.education_level || '未注明'}
+                            </span>
+                            {tierBadge && (
+                              <span className="rounded bg-indigo-100 px-1.5 py-0.5 text-[10px] font-bold text-indigo-800">
+                                {tierBadge}
                               </span>
-                            </div>
-                            <p className="mt-1.5 leading-relaxed text-slate-600">{p.description}</p>
-                            {p.quantified_impact && (
-                              <p className="mt-1.5 font-medium text-emerald-700">
-                                量化指标：{p.quantified_impact}
-                              </p>
                             )}
                           </div>
-                        ))}
+                          {activeCandidate.school_name && (
+                            <p className="mt-0.5 truncate text-[10px] text-slate-500" title={activeCandidate.school_name}>
+                              {activeCandidate.school_name}
+                            </p>
+                          )}
+                        </div>
+                        <div>
+                          <p className="text-[11px] text-slate-400">所在城市</p>
+                          <p className="mt-0.5 font-semibold text-slate-900">
+                            {activeCandidate.location || '未注明'}
+                          </p>
+                          {p.expected_salary && (
+                            <p className="mt-0.5 text-[10px] text-emerald-700">期望：{p.expected_salary}</p>
+                          )}
+                        </div>
+                        <div>
+                          <p className="text-[11px] text-slate-400">联系电话</p>
+                          <p className="mt-0.5 font-medium text-slate-800">{activeCandidate.phone || '未提供'}</p>
+                        </div>
+                        <div>
+                          <p className="text-[11px] text-slate-400">电子邮箱</p>
+                          <p className="mt-0.5 truncate font-medium text-slate-800" title={activeCandidate.email || ''}>
+                            {activeCandidate.email || '未提供'}
+                          </p>
+                        </div>
                       </div>
+
+                      {/* 2. AI Summary */}
+                      {p.summary && (
+                        <div className="rounded-xl border border-slate-200/70 bg-white p-4">
+                          <h4 className="font-bold text-slate-900">AI 结构化画像总结</h4>
+                          <p className="mt-1.5 leading-relaxed text-slate-600">{p.summary}</p>
+                        </div>
+                      )}
+
+                      {/* 3. Education Background */}
+                      <div className="rounded-xl border border-slate-200/70 bg-white p-4">
+                        <div className="flex items-center justify-between">
+                          <h4 className="font-bold text-slate-900">🎓 教育背景（{eduList.length}）</h4>
+                        </div>
+                        {eduList.length === 0 ? (
+                          <p className="mt-2 text-slate-400">简历原文未提取到明确的教育背景条目。</p>
+                        ) : (
+                          <div className="mt-2.5 space-y-2">
+                            {eduList.map((edu, idx) => (
+                              <div
+                                key={idx}
+                                className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-100 bg-slate-50/70 px-3.5 py-2.5"
+                              >
+                                <div className="space-y-0.5">
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    <span className="font-bold text-slate-900">{edu.school || '院校未注明'}</span>
+                                    {edu.degree && (
+                                      <span className="rounded bg-brand-50 px-1.5 py-0.5 text-[10px] font-semibold text-brand-700">
+                                        {edu.degree}
+                                      </span>
+                                    )}
+                                    {edu.degree_type && (
+                                      <span className="rounded bg-slate-200/70 px-1.5 py-0.5 text-[10px] font-medium text-slate-600">
+                                        {edu.degree_type}
+                                      </span>
+                                    )}
+                                    {idx === 0 && tierBadge && (
+                                      <span className="rounded bg-indigo-100 px-1.5 py-0.5 text-[10px] font-bold text-indigo-800">
+                                        {tierBadge}
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-600">
+                                    <span>专业：{edu.major || '未注明'}</span>
+                                    {edu.gpa_or_honors && (
+                                      <span className="text-emerald-700">· {edu.gpa_or_honors}</span>
+                                    )}
+                                  </div>
+                                </div>
+                                {edu.period && (
+                                  <span className="rounded-md bg-white px-2 py-0.5 font-mono text-[11px] text-slate-500 ring-1 ring-slate-200">
+                                    {edu.period}
+                                  </span>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+
+                      {/* 4. Categorized Tech Stack */}
+                      <div className="rounded-xl border border-slate-200/70 bg-white p-4">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <h4 className="font-bold text-slate-900">🧰 完整技术栈图谱（共 {allSkills.length} 项）</h4>
+                          {matchedSkillSet.size > 0 && (
+                            <span className="text-[11px] text-emerald-700">
+                              ✓ 翠绿标签为命中本岗 JD 核心技能
+                            </span>
+                          )}
+                        </div>
+                        {skillCats.length === 0 ? (
+                          <p className="mt-2 text-slate-400">暂无提取到的技能标签。</p>
+                        ) : (
+                          <div className="mt-3 space-y-2.5">
+                            {skillCats.map(([catName, items]) => (
+                              <div key={catName} className="flex flex-col gap-1.5 sm:flex-row sm:items-start">
+                                <span className="w-36 shrink-0 pt-0.5 text-[11px] font-semibold text-slate-500">
+                                  {catName}（{items.length}）
+                                </span>
+                                <div className="flex flex-wrap gap-1.5">
+                                  {items.map((sk) => {
+                                    const isHit = matchedSkillSet.has(sk.toLowerCase());
+                                    return (
+                                      <span
+                                        key={sk}
+                                        className={`rounded-md px-2 py-0.5 text-[11px] font-medium ${
+                                          isHit
+                                            ? 'bg-emerald-50 text-emerald-800 ring-1 ring-emerald-200'
+                                            : 'bg-slate-100 text-slate-700'
+                                        }`}
+                                      >
+                                        {isHit ? `✓ ${sk}` : sk}
+                                      </span>
+                                    );
+                                  })}
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+
+                      {/* 5. Work / Internship Experience */}
+                      <div className="rounded-xl border border-slate-200/70 bg-white p-4">
+                        <h4 className="font-bold text-slate-900">💼 工作 / 实习经历（{workList.length}）</h4>
+                        {workList.length === 0 ? (
+                          <p className="mt-2 text-slate-400">简历原文未提取到明确的工作或实习经历条目。</p>
+                        ) : (
+                          <div className="mt-2.5 space-y-3">
+                            {workList.map((w, idx) => (
+                              <div key={idx} className="rounded-xl border border-slate-200/70 bg-slate-50/40 p-3.5">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    <span className="font-bold text-slate-900">{w.company}</span>
+                                    {w.department && (
+                                      <span className="text-[11px] text-slate-500">· {w.department}</span>
+                                    )}
+                                    {w.role && (
+                                      <span className="rounded bg-brand-50 px-2 py-0.5 text-[11px] font-semibold text-brand-700">
+                                        {w.role}
+                                      </span>
+                                    )}
+                                  </div>
+                                  {w.duration && (
+                                    <span className="rounded-md bg-white px-2 py-0.5 font-mono text-[11px] text-slate-500 ring-1 ring-slate-200">
+                                      {w.duration}
+                                    </span>
+                                  )}
+                                </div>
+                                {w.tech_stack && w.tech_stack.length > 0 && (
+                                  <div className="mt-2 flex flex-wrap gap-1.5">
+                                    {w.tech_stack.map((t) => (
+                                      <span
+                                        key={t}
+                                        className="rounded bg-white px-2 py-0.5 text-[10px] font-medium text-slate-600 ring-1 ring-slate-200"
+                                      >
+                                        {t}
+                                      </span>
+                                    ))}
+                                  </div>
+                                )}
+                                {w.highlights && w.highlights.length > 0 && (
+                                  <ul className="mt-2 space-y-1 text-slate-600">
+                                    {w.highlights.map((h, hi) => (
+                                      <li key={hi} className="flex items-start gap-1.5 leading-relaxed">
+                                        <span className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-brand-400" />
+                                        <span>{h}</span>
+                                      </li>
+                                    ))}
+                                  </ul>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+
+                      {/* 6. Core Projects */}
+                      <div className="rounded-xl border border-slate-200/70 bg-white p-4">
+                        <h4 className="font-bold text-slate-900">🚀 核心项目经历（{projList.length}）</h4>
+                        {projList.length === 0 ? (
+                          <p className="mt-2 text-slate-400">简历原文未提取到项目经历条目。</p>
+                        ) : (
+                          <div className="mt-2.5 space-y-2.5">
+                            {projList.map((proj, idx) => (
+                              <div key={idx} className="rounded-xl border border-slate-200/80 p-3.5">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    <span className="font-bold text-slate-900">{proj.name}</span>
+                                    {proj.role && (
+                                      <span className="rounded bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-600">
+                                        {proj.role}
+                                      </span>
+                                    )}
+                                  </div>
+                                  {proj.duration && (
+                                    <span className="rounded-md bg-slate-50 px-2 py-0.5 font-mono text-[11px] text-slate-500 ring-1 ring-slate-200">
+                                      {proj.duration}
+                                    </span>
+                                  )}
+                                </div>
+                                {proj.tech_stack && proj.tech_stack.length > 0 && (
+                                  <div className="mt-2 flex flex-wrap gap-1.5">
+                                    {proj.tech_stack.map((t) => (
+                                      <span
+                                        key={t}
+                                        className="rounded bg-indigo-50/80 px-2 py-0.5 text-[10px] font-semibold text-indigo-700"
+                                      >
+                                        {t}
+                                      </span>
+                                    ))}
+                                  </div>
+                                )}
+                                <p className="mt-2 leading-relaxed text-slate-600">{proj.description}</p>
+                                {proj.quantified_impact && (
+                                  <p className="mt-2 rounded-lg bg-emerald-50/70 px-3 py-1.5 font-medium text-emerald-800">
+                                    📈 量化成果：{proj.quantified_impact}
+                                  </p>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+
+                      {/* 7. Certifications, Languages & Links */}
+                      {(certList.length > 0 || langList.length > 0 || linkList.length > 0) && (
+                        <div className="rounded-xl border border-slate-200/70 bg-white p-4 space-y-3">
+                          <h4 className="font-bold text-slate-900">🏅 证书获奖、外语能力与个人链接</h4>
+                          {langList.length > 0 && (
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="font-semibold text-slate-600">外语能力：</span>
+                              {langList.map((lg) => (
+                                <span key={lg} className="rounded-md bg-sky-50 px-2 py-0.5 text-[11px] font-medium text-sky-800">
+                                  {lg}
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                          {certList.length > 0 && (
+                            <div>
+                              <span className="font-semibold text-slate-600">证书 / 论文 / 获奖：</span>
+                              <ul className="mt-1 space-y-1 text-slate-600">
+                                {certList.map((cItem, ci) => (
+                                  <li key={ci}>• {cItem}</li>
+                                ))}
+                              </ul>
+                            </div>
+                          )}
+                          {linkList.length > 0 && (
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="font-semibold text-slate-600">开源 / 主页：</span>
+                              {linkList.map((u) => (
+                                <a
+                                  key={u}
+                                  href={u}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  className="inline-flex items-center gap-1 text-brand-600 underline hover:text-brand-700"
+                                >
+                                  <ExternalLink className="h-3 w-3" />
+                                  {u}
+                                </a>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      )}
                     </div>
-                  </div>
-                )}
+                  );
+                })()}
 
                 {detailTab === 'harness' && (
                   <div className="space-y-3">

@@ -110,18 +110,39 @@ export interface ParsedResume {
   phone: string;
   location: string;
   current_title: string;
+  target_role?: string;
+  expected_salary?: string;
+  availability?: string;
   years_experience: number;
   education_level: string;
   skills: string[];
-  education: { school: string; degree: string; major: string; period: string }[];
-  work_experience: { company: string; role: string; duration: string; highlights: string[] }[];
+  skill_categories?: Record<string, string[]>;
+  education: {
+    school: string;
+    degree: string;
+    major: string;
+    period: string;
+    degree_type?: string;
+    gpa_or_honors?: string;
+  }[];
+  work_experience: {
+    company: string;
+    department?: string;
+    role: string;
+    duration: string;
+    tech_stack?: string[];
+    highlights: string[];
+  }[];
   projects: {
     name: string;
     role: string;
+    duration?: string;
     tech_stack: string[];
     description: string;
     quantified_impact: string;
   }[];
+  languages?: string[];
+  links?: string[];
   certifications_and_awards: string[];
   summary: string;
 }

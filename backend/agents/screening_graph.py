@@ -98,6 +98,8 @@ def parse_job_description(
 
 
 def _node_parse_resume(state: ScreeningState) -> ScreeningState:
+    from backend.agents.local_intelligence import enrich_parsed_resume_dict
+
     raw_resume = state["raw_resume_text"]
     filename = state.get("filename", "")
     user_prompt = f"<resume_text>\n{raw_resume[:9000]}\n</resume_text>"
@@ -109,8 +111,9 @@ def _node_parse_resume(state: ScreeningState) -> ScreeningState:
         user_prompt=user_prompt,
         demo_builder=lambda: demo_parse_resume(raw_resume, filename),
     )
+    enriched = enrich_parsed_resume_dict(parsed.model_dump(), raw_resume)
     traces = list(state.get("traces", [])) + [trace.model_dump()]
-    return {"parsed_resume": parsed.model_dump(), "traces": traces}
+    return {"parsed_resume": enriched, "traces": traces}
 
 
 def _node_structured_index_recall(state: ScreeningState) -> ScreeningState:

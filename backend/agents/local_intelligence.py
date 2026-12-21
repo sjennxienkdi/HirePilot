@@ -255,6 +255,171 @@ def Path_stem(filename: str) -> str:
     return filename.rsplit(".", 1)[0] if "." in filename else filename
 
 
+_SKILL_CATEGORY_RULES: list[tuple[str, tuple[str, ...]]] = [
+    (
+        "AI 与大模型 / Agent",
+        (
+            "llm", "大模型", "agent", "multi-agent", "智能体", "langgraph", "langchain", "llamaindex",
+            "rag", "检索", "rerank", "bge", "bm25", "rrf", "embedding", "向量", "lora", "qlora",
+            "微调", "sft", "dpo", "rlhf", "prompt", "function calling", "tool calling", "mcp",
+            "sglang", "vllm", "pytorch", "tensorflow", "transformers", "deepspeed", "qwen", "deepseek",
+            "gpt", "claude", "ocr", "paddleocr", "funasr", "paraformer", "whisper", "asr", "tts",
+            "多模态", "语义", "算法", "机器学习", "深度学习", "nlp", "cv", "yolo", "opencv", "comfyui", "ragas",
+        ),
+    ),
+    (
+        "编程语言",
+        ("python", "c++", "golang", "go", "rust", "java", "typescript", "javascript", "sql", "shell", "bash", "c#"),
+    ),
+    (
+        "后端与数据存储",
+        (
+            "fastapi", "django", "flask", "spring", "node", "grpc", "graphql", "websocket", "sse",
+            "milvus", "elasticsearch", "es", "mysql", "postgresql", "postgres", "sqlite", "redis",
+            "mongodb", "neo4j", "pgvector", "chroma", "faiss", "qdrant", "kafka", "rabbitmq", "oss",
+            "minio", "消息队列", "数据库", "pydantic", "asyncio",
+        ),
+    ),
+    (
+        "工程化与部署",
+        (
+            "docker", "kubernetes", "k8s", "ci/cd", "linux", "nginx", "git", "github", "prometheus",
+            "grafana", "langsmith", "trace", "可观测", "沙箱", "sandbox", "ffmpeg", "pymupdf",
+            "高并发", "分布式", "微服务", "架构", "评测", "benchmark", "容器",
+        ),
+    ),
+    (
+        "前端与协同生态",
+        (
+            "react", "vue", "next.js", "nextjs", "tailwind", "streamlit", "gradio", "html", "css",
+            "飞书", "lark", "钉钉", "企微", "小程序", "前端",
+        ),
+    ),
+]
+
+
+def categorize_resume_skills(skills: list[str]) -> dict[str, list[str]]:
+    """Deterministically group extracted skills into clean technical domains for scannable HR review."""
+    grouped: dict[str, list[str]] = {}
+    seen_low: set[str] = set()
+    for raw_s in skills or []:
+        s = str(raw_s or "").strip()
+        if not s:
+            continue
+        low = s.lower()
+        if low in seen_low:
+            continue
+        seen_low.add(low)
+        placed = False
+        for cat_name, keywords in _SKILL_CATEGORY_RULES:
+            if any(
+                (kw == low if len(kw) <= 2 and kw.isascii() else kw in low)
+                for kw in keywords
+            ):
+                grouped.setdefault(cat_name, []).append(s)
+                placed = True
+                break
+        if not placed:
+            grouped.setdefault("其他专长与工具", []).append(s)
+    return grouped
+
+
+_LEADING_PROJ_DATE_RE = re.compile(
+    r"^\s*(20\d{2}[\.\-/年]\d{1,2}\s*[-–~至—]+\s*(?:至今|现在|20\d{2}[\.\-/年]\d{1,2}))[\s。\.，,：:]*",
+)
+
+
+def enrich_parsed_resume_dict(parsed: dict[str, Any], raw_text: str = "") -> dict[str, Any]:
+    """Non-destructively enrich & normalize `ParsedResume` JSON without hallucinating any missing facts."""
+    data = dict(parsed or {})
+    data.setdefault("target_role", "")
+    data.setdefault("expected_salary", "")
+    data.setdefault("availability", "")
+    data.setdefault("languages", [])
+    data.setdefault("links", [])
+    data.setdefault("certifications_and_awards", [])
+
+    # Normalize work_experience items & backfill per-role tech_stack from its own highlights
+    raw_works = data.get("work_experience") or []
+    norm_works: list[dict[str, Any]] = []
+    collected_skills: list[str] = list(data.get("skills") or [])
+    for w in raw_works:
+        if not isinstance(w, dict):
+            continue
+        wd = dict(w)
+        wd.setdefault("department", "")
+        wd.setdefault("duration", "")
+        wd.setdefault("highlights", [])
+        if not wd.get("tech_stack"):
+            hl_blob = " ".join(str(h) for h in (wd.get("highlights") or []))
+            wd["tech_stack"] = _extract_skills(f"{wd.get('role', '')} {hl_blob}")[:8]
+        collected_skills.extend(wd.get("tech_stack") or [])
+        norm_works.append(wd)
+    data["work_experience"] = norm_works
+
+    # Normalize education items
+    raw_edus = data.get("education") or []
+    norm_edus: list[dict[str, Any]] = []
+    for e in raw_edus:
+        if not isinstance(e, dict):
+            continue
+        ed = dict(e)
+        ed.setdefault("degree_type", "")
+        ed.setdefault("gpa_or_honors", "")
+        norm_edus.append(ed)
+    data["education"] = norm_edus
+
+    # Normalize projects: separate leading date range into `duration` & backfill `tech_stack` from own description
+    raw_projs = data.get("projects") or []
+    norm_projs: list[dict[str, Any]] = []
+    for p in raw_projs:
+        if not isinstance(p, dict):
+            continue
+        pd = dict(p)
+        desc = str(pd.get("description") or "").strip()
+        dur = str(pd.get("duration") or "").strip()
+        if not dur and desc:
+            dm = _LEADING_PROJ_DATE_RE.match(desc)
+            if dm:
+                dur = dm.group(1).strip()
+                desc = desc[dm.end() :].strip()
+        pd["duration"] = dur
+        pd["description"] = desc
+        if not pd.get("tech_stack") and desc:
+            pd["tech_stack"] = _extract_skills(desc)[:12]
+        collected_skills.extend(pd.get("tech_stack") or [])
+        norm_projs.append(pd)
+    data["projects"] = norm_projs
+
+    # Deduplicate unified skills list preserving exact surface casing
+    uniq_skills: list[str] = []
+    seen_sk: set[str] = set()
+    for sk in collected_skills:
+        s = str(sk or "").strip()
+        if s and s.lower() not in seen_sk:
+            seen_sk.add(s.lower())
+            uniq_skills.append(s)
+    data["skills"] = uniq_skills
+
+    # Build or preserve categorized skill map
+    existing_cats = data.get("skill_categories")
+    if not isinstance(existing_cats, dict) or not any(existing_cats.values()):
+        data["skill_categories"] = categorize_resume_skills(uniq_skills)
+
+    # Non-hallucinatory regex backfill for GitHub/links & English certificates if raw_text provided
+    if raw_text:
+        if not data.get("links"):
+            found_links = re.findall(r"https?://(?:github\.com|gitee\.com|blog\.|arxiv\.org|huggingface\.co)[^\s，。；)）]+", raw_text)
+            if found_links:
+                data["links"] = list(dict.fromkeys(found_links))[:4]
+        if not data.get("languages"):
+            found_langs = re.findall(r"(?:CET-?[46]|英语[四六]级|IELTS\s*\d(?:\.\d)?|雅思\s*\d(?:\.\d)?|TOEFL\s*\d{2,3}|托福\s*\d{2,3}|TEM-?[48])", raw_text, re.IGNORECASE)
+            if found_langs:
+                data["languages"] = list(dict.fromkeys(found_langs))[:4]
+
+    return data
+
+
 def demo_parse_resume(raw_text: str, filename: str = "") -> ParsedResume:
     lines = [ln.strip() for ln in raw_text.splitlines() if ln.strip()]
 
@@ -327,9 +492,9 @@ def demo_parse_resume(raw_text: str, filename: str = "") -> ParsedResume:
             )
         )
 
-    # Work experiences
+    # Work experiences (capture company, role, duration + following bullet highlights)
     work_items: list[WorkExperienceItem] = []
-    for ln in lines:
+    for idx_w, ln in enumerate(lines):
         if re.search(r"20\d{2}[\.\-/年]", ln) and any(
             k in ln for k in ("科技", "公司", "集团", "研究院", "银行")
         ) and not ln.startswith("项目"):
@@ -340,7 +505,25 @@ def demo_parse_resume(raw_text: str, filename: str = "") -> ParsedResume:
             company = parts[0] if parts else cleaned[:28]
             role = parts[1] if len(parts) > 1 else ""
             if company not in {w.company for w in work_items}:
-                work_items.append(WorkExperienceItem(company=company[:34], role=role[:34], duration=dur, highlights=[]))
+                hl_lines: list[str] = []
+                for sub_ln in lines[idx_w + 1 : min(len(lines), idx_w + 8)]:
+                    if any(sub_ln.startswith(h) for h in ("项目经历", "核心项目", "教育背景", "专业技能", "获奖")):
+                        break
+                    if re.search(r"20\d{2}[\.\-/年]", sub_ln) and any(k in sub_ln for k in ("科技", "公司", "集团", "研究院")):
+                        break
+                    if len(sub_ln) >= 12:
+                        hl_lines.append(sub_ln.lstrip("•▪■●-1234567890.、 ")[:140])
+                    if len(hl_lines) >= 3:
+                        break
+                work_items.append(
+                    WorkExperienceItem(
+                        company=company[:34],
+                        role=role[:34],
+                        duration=dur,
+                        tech_stack=_extract_skills(" ".join(hl_lines))[:8],
+                        highlights=hl_lines,
+                    )
+                )
 
     # Project extraction tuned to real Chinese resume formats (reject narrative clauses!)
     projects: list[ProjectExperienceItem] = []
@@ -379,10 +562,12 @@ def demo_parse_resume(raw_text: str, filename: str = "") -> ParsedResume:
             end += 1
         block = "\n".join(lines[idx:end])
         quants = QUANT_PATTERN.findall(block)
+        p_dur_m = re.search(r"(20\d{2}[\.\-/年]\d{1,2}\s*[-–~至—]+\s*(?:至今|现在|20\d{2}[\.\-/年]\d{1,2}))", block)
         projects.append(
             ProjectExperienceItem(
                 name=pname[:48],
                 role=next((role for role in ("项目负责人", "核心开发", "主导", "参与") if role in block), ""),
+                duration=p_dur_m.group(1) if p_dur_m else "",
                 tech_stack=_extract_skills(block)[:10],
                 description=block[:280],
                 quantified_impact="；".join(dict.fromkeys(quants[:5])) if quants else "",
@@ -392,7 +577,24 @@ def demo_parse_resume(raw_text: str, filename: str = "") -> ParsedResume:
             break
 
     role_m = re.search(r"(?:求职意向|岗位意向|职位)[：:\s]*([^\n\|｜]{3,28})", raw_text)
-    current_title = role_m.group(1).strip() if role_m else next((w.role for w in work_items if w.role), "")
+    target_role = role_m.group(1).strip() if role_m else ""
+    current_title = next((w.role for w in work_items if w.role), "") or target_role
+    sal_m = re.search(r"(?:期望薪资|薪资要求)[：:\s]*([^\n\|｜]{2,20})", raw_text)
+    avail_m = re.search(r"(?:到岗时间|目前状态|在职状态)[：:\s]*([^\n\|｜]{2,20})", raw_text)
+    langs = list(
+        dict.fromkeys(
+            re.findall(
+                r"(?:CET-?[46]|英语[四六]级|IELTS\s*\d(?:\.\d)?|雅思\s*\d(?:\.\d)?|TOEFL\s*\d{2,3}|托福\s*\d{2,3}|TEM-?[48])",
+                raw_text,
+                re.IGNORECASE,
+            )
+        )
+    )[:4]
+    links = list(
+        dict.fromkeys(
+            re.findall(r"https?://(?:github\.com|gitee\.com|blog\.|arxiv\.org|huggingface\.co)[^\s，。；)）]+", raw_text)
+        )
+    )[:4]
     certs = [
         ln[:65]
         for ln in lines
@@ -405,12 +607,18 @@ def demo_parse_resume(raw_text: str, filename: str = "") -> ParsedResume:
         phone=phone_m.group(0) if phone_m else "",
         location=loc_m.group(1) if loc_m else "",
         current_title=current_title,
+        target_role=target_role,
+        expected_salary=sal_m.group(1).strip() if sal_m else "",
+        availability=avail_m.group(1).strip() if avail_m else "",
         years_experience=years,
         education_level=edu_level,
         skills=skills,
+        skill_categories=categorize_resume_skills(skills),
         education=education,
         work_experience=work_items[:5],
         projects=projects,
+        languages=langs,
+        links=links,
         certifications_and_awards=certs,
         summary=" · ".join(filter(None, [
             name, current_title, edu_level or "学历待核实", f"{years:g} 年经验" if years else "年限待核实",

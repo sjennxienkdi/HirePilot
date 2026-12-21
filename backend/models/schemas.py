@@ -41,24 +41,29 @@ class ParsedJD(BaseModel):
 
 class WorkExperienceItem(BaseModel):
     company: str = Field(..., description="公司名称")
+    department: str = Field(default="", description="所属部门或业务线，未注明留空")
     role: str = Field(..., description="担任职位")
-    duration: str = Field(default="", description="起止时间")
-    highlights: list[str] = Field(default_factory=list, description="核心成果/职责亮点")
+    duration: str = Field(default="", description="起止时间（如 2023.07-2026.02）")
+    tech_stack: list[str] = Field(default_factory=list, description="该段工作中使用的核心技术栈")
+    highlights: list[str] = Field(default_factory=list, description="核心职责与可量化成果亮点")
 
 
 class ProjectExperienceItem(BaseModel):
     name: str = Field(..., description="项目名称")
     role: str = Field(default="", description="项目角色")
-    tech_stack: list[str] = Field(default_factory=list, description="使用技术栈")
-    description: str = Field(default="", description="项目背景与本人贡献")
-    quantified_impact: str = Field(default="", description="可量化成果（如性能提升/效率提升等）")
+    duration: str = Field(default="", description="项目起止时间（如 2025.06-2025.12），未注明留空")
+    tech_stack: list[str] = Field(default_factory=list, description="项目使用的核心技术栈")
+    description: str = Field(default="", description="项目背景、技术方案与本人核心贡献")
+    quantified_impact: str = Field(default="", description="可量化成果（如性能提升/效率提升/准确率等）")
 
 
 class EducationItem(BaseModel):
     school: str = Field(..., description="毕业院校")
-    degree: str = Field(default="", description="学历")
-    major: str = Field(default="", description="专业")
-    period: str = Field(default="", description="就读时间")
+    degree: str = Field(default="", description="学历（如本科/硕士/博士）")
+    major: str = Field(default="", description="专业名称")
+    period: str = Field(default="", description="就读时间（如 2019.09-2023.06）")
+    degree_type: str = Field(default="", description="学历性质/备注（如全日制/统招/海外等，未注明留空）")
+    gpa_or_honors: str = Field(default="", description="GPA、专业排名或校内荣誉，未注明留空")
 
 
 class ParsedResume(BaseModel):
@@ -67,15 +72,24 @@ class ParsedResume(BaseModel):
     name: str = Field(..., description="候选人姓名")
     email: str = Field(default="", description="电子邮箱")
     phone: str = Field(default="", description="联系电话")
-    location: str = Field(default="", description="所在城市")
+    location: str = Field(default="", description="所在或期望工作城市")
     current_title: str = Field(default="", description="当前/最近职位")
+    target_role: str = Field(default="", description="求职意向/目标岗位，未注明留空")
+    expected_salary: str = Field(default="", description="期望薪资，未注明留空")
+    availability: str = Field(default="", description="到岗时间或在职状态，未注明留空")
     years_experience: float = Field(default=0.0, ge=0, le=50, description="总工作年限（年）")
     education_level: str = Field(default="", description="最高学历，未注明留空")
-    skills: list[str] = Field(default_factory=list, description="技能清单（去重）")
-    education: list[EducationItem] = Field(default_factory=list, description="教育背景")
-    work_experience: list[WorkExperienceItem] = Field(default_factory=list, description="工作经历")
-    projects: list[ProjectExperienceItem] = Field(default_factory=list, description="核心项目经历")
-    certifications_and_awards: list[str] = Field(default_factory=list, description="证书、开源贡献或获奖")
+    skills: list[str] = Field(default_factory=list, description="完整去重技能清单（覆盖简历提及的所有技术栈与工具）")
+    skill_categories: dict[str, list[str]] = Field(
+        default_factory=dict,
+        description="按技术领域归类的结构化技能字典（如 编程语言/AI与大模型/后端与数据/工程与部署/前端与工具）",
+    )
+    education: list[EducationItem] = Field(default_factory=list, description="完整教育背景列表")
+    work_experience: list[WorkExperienceItem] = Field(default_factory=list, description="完整工作/实习经历列表")
+    projects: list[ProjectExperienceItem] = Field(default_factory=list, description="核心项目经历列表")
+    languages: list[str] = Field(default_factory=list, description="外语能力与等级（如 英语 CET-6 / IELTS 7.0）")
+    links: list[str] = Field(default_factory=list, description="GitHub、个人博客、论文主页或作品集链接")
+    certifications_and_awards: list[str] = Field(default_factory=list, description="资格证书、开源贡献、论文专利或获奖荣誉")
     summary: str = Field(default="", description="候选人核心画像总结（2-3句）")
 
 
