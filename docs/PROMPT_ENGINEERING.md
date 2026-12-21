@@ -115,14 +115,14 @@ HirePilot AI 采用 **「版本化结构化 Prompt 契约 + 外围 Harness 确�
 所有结构化节点统一经由 [backend/harness/llm_gateway.py](file:///d:/workspace/面试系统2/backend/harness/llm_gateway.py) 的 `invoke_structured()` 执行：
 
 ```mermaid
-flowchart LR
-    P["Prompt + Pydantic JSON Schema"] --> L["调用 OpenAI 兼容 LLM (json_object)"]
-    L --> C["正则剥离 Markdown 围栏 & 截取合法 JSON"]
-    C --> V{"Pydantic V2 强校验 (类型/范围/枚举/最小长度)"}
-    V -- 通过 --> OK["返回强类型对象 + 记录 HarnessStepTrace"]
-    V -- 失败且重试 < 3 --> R["回传原始错包 + 精确 ValidationError 堆栈要求修复"]
+graph LR
+    P["Prompt 与 Pydantic JSON Schema"] --> L["调用 OpenAI 兼容 LLM"]
+    L --> C["正则剥离 Markdown 围栏并截取合法 JSON"]
+    C --> V{"Pydantic V2 强校验"}
+    V -->|通过| OK["返回强类型对象并记录 HarnessStepTrace"]
+    V -->|失败且重试未满3次| R["回传原始错包与精确校验报错要求修复"]
     R --> L
-    V -- 超限/断网 --> F["安全降级本地确定性引擎 (记录 degraded 遥测)"]
+    V -->|超限或断网| F["安全降级本地确定性引擎并记录遥测"]
 ```
 
 每一次调用的耗时、重试次数、自愈状态、防通胀修正说明、异常核实依据与飞轮记忆注入均记录在 `HarnessStepTrace` 中，可在前端「AI 透明审计」面板逐节点回放，真正做到 **可观测、可解释、可复现**。
