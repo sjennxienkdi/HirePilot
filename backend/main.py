@@ -1847,14 +1847,6 @@ def start_interview(req: InterviewStartRequest, db: Session = Depends(get_db)):
     if not jd or not cand:
         raise HTTPException(status_code=404, detail="岗位 JD 或候选人不存在")
 
-    try:
-        from backend.services.feishu_ws import ensure_candidate_questions_ready
-
-        ensure_candidate_questions_ready(db, cand.id)
-        db.refresh(cand)
-    except Exception:
-        pass
-
     persona = INTERVIEWER_PERSONAS[req.persona_id]
     parsed_jd = ParsedJD.model_validate(json.loads(jd.parsed_json or "{}"))
     parsed_resume = ParsedResume.model_validate(json.loads(cand.parsed_json or "{}"))

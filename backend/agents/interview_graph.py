@@ -94,13 +94,24 @@ def _format_transcript(transcript: list[dict[str, Any]], limit: int = 16) -> str
     return "\n".join(lines)
 
 
+def _filter_custom_questions(workbook_questions: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    """Only keep explicit HR/Tech manually-added custom must-ask questions for Scenario 2.
+
+    Scenario 2 is a 100% dynamic, memory-driven 5-stage adaptive interviewer backed by the curated
+    RAG question bank — it NEVER mechanically reads Scenario 1's pre-generated AI questions 1-by-1.
+    """
+    return [
+        q
+        for q in normalize_workbook_questions(workbook_questions)
+        if q.get("source") == "custom"
+    ]
+
+
 def _count_custom_closing(workbook_questions: list[dict[str, Any]] | None) -> int:
-    if not workbook_questions:
-        return 0
     return sum(
         1
-        for q in normalize_workbook_questions(workbook_questions)
-        if q.get("stage") == "closing_fit" and q.get("source") == "custom"
+        for q in _filter_custom_questions(workbook_questions)
+        if q.get("stage") == "closing_fit"
     )
 
 
@@ -113,14 +124,15 @@ def generate_opening_turn(
     workbook_questions: list[dict[str, Any]] | None = None,
 ) -> tuple[InterviewTurnResponse, HarnessStepTrace]:
     persona = INTERVIEWER_PERSONAS[persona_id]
-    intro_q = select_workbook_question_for_stage(workbook_questions, stage="intro", stage_idx=1)
+    custom_qs = _filter_custom_questions(workbook_questions)
+    intro_q = select_workbook_question_for_stage(custom_qs, stage="intro", stage_idx=1) if custom_qs else None
     wb_block = ""
     if intro_q:
         wb_block = (
-            f"<workbook_question id=\"Q{intro_q['id']}\" stage=\"自我介绍\" source=\"{intro_q.get('source', 'ai')}\">\n"
-            f"题本开场原题：{intro_q['question']}\n"
+            f"<custom_must_ask_question id=\"Q{intro_q['id']}\" author=\"{intro_q.get('added_by') or 'HR'}\" stage=\"自我介绍\">\n"
+            f"开场必问原题：{intro_q['question']}\n"
             f"核心考察点：{intro_q.get('competency_focus', '过往背景与沟通表达')}\n"
-            f"</workbook_question>\n\n"
+            f"</custom_must_ask_question>\n\n"
         )
     user_prompt = (
         f"<interviewer_persona>\n{persona.name} ({persona.title})\n{persona.system_instruction}\n</interviewer_persona>\n\n"
@@ -130,8 +142,8 @@ def generate_opening_turn(
         + wb_block
         + "请生成一段轻松、亲切、口语化的初面开场白（50-100字）：\n"
         "1. 先和候选人热情打个招呼、简短自我介绍面试官身份和本次初面岗位；\n"
-        "2. **第 1 题固定围绕上方 <workbook_question>（若提供）或请候选人做一个简短的自我介绍**（过往背景、最近主要在做的方向或擅长的领域），轻松好接话；\n"
-        "3. **不要在开场白就追问项目细节或专业技术题**（项目会在第 2 题专门展开）。\n"
+        "2. **阶段一（自我介绍）**：请候选人做一个简短自然的自我介绍（过往背景、最近主要在做的方向或擅长的领域），轻松好接话；\n"
+        "3. **不要在开场白就追问项目细节或专业技术题**（项目介绍会在第 2 轮根据对方回答自然展开）。\n"
         'strategy_used 固定为 "opening"，strategy_label 固定为 "👋 第1题 · 自我介绍"。'
     )
     reply, trace = llm_gateway.invoke_structured(
@@ -146,10 +158,15 @@ def generate_opening_turn(
     reply.strategy_label = STRATEGY_LABELS["opening"]
     if intro_q:
         reply.workbook_question_id = int(intro_q["id"])
-        reply.workbook_question_source = str(intro_q.get("source") or "ai")
+        reply.workbook_question_source = "custom"
         reply.workbook_question_added_by = str(intro_q.get("added_by") or "")
         reply.workbook_question_text = str(intro_q.get("question") or "")
-        trace = trace.model_copy(update={"detail": f"{trace.detail} | 依据题本 Q{intro_q['id']}".strip(" |")})
+        trace = trace.model_copy(update={"detail": f"{trace.detail} | ★ 执行开场必问 Q{intro_q['id']}".strip(" |")})
+    else:
+        reply.workbook_question_id = None
+        reply.workbook_question_source = ""
+        reply.workbook_question_added_by = ""
+        reply.workbook_question_text = ""
     return reply, trace
 
 
@@ -177,9 +194,13 @@ def _node_analyze_answer(state: InterviewTurnState) -> InterviewTurnState:
         None,
     )
     last_ai_q = str((last_ai_msg or {}).get("content") or "")
-    last_wb_q = find_workbook_question_by_id(
-        workbook_questions,
-        (last_ai_msg or {}).get("workbook_question_id"),
+    last_wb_q = (
+        find_workbook_question_by_id(
+            _filter_custom_questions(workbook_questions),
+            (last_ai_msg or {}).get("workbook_question_id"),
+        )
+        if (last_ai_msg or {}).get("workbook_question_source") == "custom"
+        else None
     )
     rubric_block = ""
     if last_wb_q:
@@ -419,28 +440,42 @@ def _node_generate_reply(state: InterviewTurnState) -> InterviewTurnState:
     recent_proj = resume.projects[0].name if resume.projects else "最近做过的一个核心项目"
 
     asked_wb_ids = extract_asked_workbook_ids(transcript)
+    custom_only_qs = _filter_custom_questions(workbook_questions)
+    # Scenario 2 NEVER mechanically reads pre-generated AI workbook questions 1-by-1;
+    # it ONLY honors explicit HR/Tech manually-added custom must-ask questions (`source == "custom"`),
+    # while running 100% dynamic adaptive 5-stage questioning + curated RAG question bank retrieval!
     selected_wb_q = (
         select_workbook_question_for_stage(
-            workbook_questions,
+            custom_only_qs,
             stage=stage,
             stage_idx=int(plan.get("stage_idx", 1)),
             asked_question_ids=asked_wb_ids,
         )
-        if (stage != "wrap_up" and action != "clarify_anomaly")
+        if (custom_only_qs and stage != "wrap_up" and action != "clarify_anomaly")
         else None
     )
     wb_is_custom = bool(selected_wb_q and selected_wb_q.get("source") == "custom")
     wb_author = str((selected_wb_q or {}).get("added_by") or "技术面试官")
     wb_block = ""
 
-    # Build skill-family-deduplicated JD core skill pillars as fallback when workbook has no remaining JD skill question
-    jd_core_points = select_diverse_jd_skills(jd.must_have_skills or [], jd.domain_keywords or [], limit=8)
+    # Build skill-family-deduplicated JD + transferable resume skill pillars for dynamic RAG-grounded technical Q&A
+    jd_core_points = select_diverse_jd_skills(
+        [*(jd.must_have_skills or []), *(jd.nice_to_have_skills or []), *(resume.skills or [])[:6]],
+        jd.domain_keywords or [],
+        limit=8,
+    )
     already_asked_skill_texts = [
         m.get("content", "")
         for m in transcript
         if m.get("role") == "interviewer" and m.get("strategy_used") == "tech_basics"
     ]
     bank_ref_block = ""
+    rag_trace_note = ""
+    gaps_hint = (
+        f"（上轮回答中尚未展开/可顺势追问的线索：{'；'.join(analysis.detected_gaps[:2])}）"
+        if analysis.detected_gaps
+        else ""
+    )
 
     if action == "clarify_anomaly":
         atype_cn = {
@@ -459,28 +494,26 @@ def _node_generate_reply(state: InterviewTurnState) -> InterviewTurnState:
             f"针对上方 <anomaly_clarification> 指出的具体冲突或明显错误，用**非常自然、温和、尊重、给台阶下**的真人面试官口吻当场核实清楚"
             f"（例如「不好意思顺便跟你确认一个小细节，刚才听你提到……，我这边看简历/前面聊到写的是……，是我听岔了还是中间有调整呢？」"
             f"或「刚才听你提到……，方便再稍微展开说说你是怎么理解这块机制的吗？」）。\n"
-            f"**红线**：严禁出现「你答错了」「你前后矛盾」「你在撒谎」等指责字眼；只聚焦澄清这 1 处明显问题，不要顺带抛新题（原定题本会在候选人说明后顺延继续），55-120字。"
+            f"**红线**：严禁出现「你答错了」「你前后矛盾」「你在撒谎」等指责字眼；只聚焦澄清这 1 处明显问题，不要顺带抛新题（原定五段式节奏会在候选人说明后顺延继续），55-120字。"
         )
     elif stage == "project_intro":
-        if selected_wb_q:
+        if selected_wb_q and wb_is_custom:
             wb_block = (
-                f"<workbook_question id=\"Q{selected_wb_q['id']}\" stage=\"最近项目概述\" source=\"{selected_wb_q.get('source', 'ai')}\">\n"
-                f"定制题本第 2 题原题：{selected_wb_q['question']}\n"
+                f"<custom_must_ask_question id=\"Q{selected_wb_q['id']}\" author=\"{wb_author}\" stage=\"项目介绍\">\n"
+                f"必问原题：{selected_wb_q['question']}\n"
                 f"核心考察点：{selected_wb_q.get('competency_focus', '')}\n"
-                f"简历锚点：{selected_wb_q.get('resume_anchor', '')}\n"
-                f"</workbook_question>"
+                f"</custom_must_ask_question>"
             )
             phase_instruction = (
-                f"【第 2 题 · 最近项目概述（严格按定制题本 Q{selected_wb_q['id']} 提问）】\n"
-                f"先用 1 句自然友好的话承接候选人刚做的自我介绍，然后**直接按上方 <workbook_question> 的题本原题**，"
-                f"用轻松口语化的方式请候选人介绍该核心项目（50-110字，保留题本点名的项目与背景/职责切入点，细节留到后面 4 轮项目追问再展开）。"
+                f"【阶段二 · 项目介绍（优先融入 {wb_author} 补充必问 Q{selected_wb_q['id']}）】\n"
+                f"先用 1 句自然友好的话承接候选人刚做的自我介绍，再提出上方必问题（50-110字）。"
             )
         else:
             phase_instruction = (
-                f"【第 2 题 · 最近项目概述】\n"
-                f"先自然承接候选人刚做的自我介绍（1 句友好肯定），然后请对方介绍一下最近做过的一个代表性项目"
-                f"（简历中提到如「{recent_proj}」）：大概是做什么的、业务背景是什么、自己主要负责哪一块？"
-                f"（50-100字，轻松好接话，先从全局聊起，细节留到后面 4 轮项目追问再展开。）"
+                f"【阶段二 · 项目介绍（动态衔接自我介绍）】\n"
+                f"先用 1 句自然友好的话回应候选人刚做的自我介绍（具体点到对方刚才提到的方向或经历），"
+                f"再请对方挑一个最近做过且最有代表性的项目展开聊聊（如简历或刚提到的「{recent_proj}」）："
+                f"大概是解决什么业务问题的、整体怎么做的、自己主要负责哪一块？（55-105字，轻松好接话，具体深挖留到后面项目追问阶段。）"
             )
     elif stage == "project_probe":
         probe_idx = plan["stage_idx"]
@@ -496,30 +529,17 @@ def _node_generate_reply(state: InterviewTurnState) -> InterviewTurnState:
             )
             stage_label = f"★ {wb_author}必问 · 项目追问 ({probe_idx}/{probe_total})"
             phase_instruction = (
-                f"【★ {wb_author}特别补充必问题（Q{selected_wb_q['id']}）· 项目追问】\n"
-                f"先用半句自然承接候选人上一轮刚聊的项目内容，然后**必须完整、清晰地提出上方 <custom_must_ask_question> 中的必问题**，"
-                f"不可跳过或改偏题；保持温和友善、50-115字、一次只问这一题。"
-            )
-        elif selected_wb_q:
-            wb_block = (
-                f"<workbook_probe_reference id=\"Q{selected_wb_q['id']}\" facet=\"{facet_name}\">\n"
-                f"题本预设追问参考：{selected_wb_q['question']}\n"
-                f"核心考察点：{selected_wb_q.get('competency_focus', '')}\n"
-                f"追问方向提示：{selected_wb_q.get('follow_up_hint', '')}\n"
-                f"</workbook_probe_reference>"
-            )
-            phase_instruction = (
-                f"【项目追问 ({probe_idx}/{probe_total}) · {facet_name}（动态记忆 + 题本 Q{selected_wb_q['id']} 锚定）】\n"
-                f"优先紧贴候选人上一轮刚聊到的真实项目细节自然承接，并结合上方 <workbook_probe_reference> 与切面「{facet_guidance}」顺势追问。\n"
-                f"注意：若候选人刚才已经顺带把题本参考里的部分细节讲透了，就顺着他提到的具体线索问下一个尚未展开的环节，绝不机械重复问；"
-                f"语气尊重温和、绝不做压力测试，50-110字、一次只问 1 个清晰问题。"
+                f"【★ {wb_author}特别关注/必问内容（Q{selected_wb_q['id']}）· 项目追问】\n"
+                f"先用半句自然承接候选人上一轮刚聊的项目内容，然后**紧密围绕上方 <custom_must_ask_question> 里 {wb_author} 特别想问的方向或原题，用自然口语化的面试官语气清晰提出针对性问题**，"
+                f"确保把该关注点问到位、不可跳过或改偏题；保持温和友善、55-115字、一次只问这一题。"
             )
         else:
             phase_instruction = (
-                f"【项目追问 ({probe_idx}/{probe_total}) · {facet_name}】\n"
-                f"紧贴候选人上一轮刚聊到的这个项目自然承接，重点追问本轮切面：{facet_guidance}。\n"
-                f"注意：如果候选人前面已经顺带讲透了这一块，请顺着他提到的具体技术或业务线索延伸问一个还没展开的相关环节，绝不机械重复问；"
-                f"语气尊重温和、绝不做压力测试，50-100字、一次只问 1 个清晰问题。"
+                f"【阶段三 · 动态项目追问 ({probe_idx}/{probe_total}) · 建议切面：{facet_name}】\n"
+                f"**根据候选人上一轮刚说过的真实内容动态调整追问，绝不机械照搬固定问题！**{gaps_hint}\n"
+                f"先简短回应对方上一轮提到的具体细节（体现你在认真听并记住了上下文），再围绕切面「{facet_guidance}」顺势追问 1 个具体问题；"
+                f"如果对方前面已经把这一切面讲透了，就顺着对方刚才提过但还没展开的技术/业务线索灵活深挖；"
+                f"语气尊重温和、绝不做压力测试，55-110字、一次只问 1 个清晰问题。"
             )
     elif stage == "jd_skill":
         skill_idx = plan["stage_idx"]
@@ -527,41 +547,35 @@ def _node_generate_reply(state: InterviewTurnState) -> InterviewTurnState:
         hr_framing = (
             "（你作为 HRBP，用亲和自然的口吻帮技术团队摸一下底，如『帮研发同事顺便了解一下』，对方不熟也没关系、绝不施压）"
             if persona_id == "warm_hr"
-            else "（保持初面友好摸底的口吻，试探是否基本了解即可，绝不做压力测试）"
+            else "（保持初面友好摸底的口吻，试探是否理解原理和常见用法即可，绝不做压力测试）"
         )
-        if selected_wb_q:
-            tag_name = "custom_must_ask_question" if wb_is_custom else "workbook_question"
-            extra_attr = f' author="{wb_author}"' if wb_is_custom else ""
+        if selected_wb_q and wb_is_custom:
             wb_block = (
-                f"<{tag_name} id=\"Q{selected_wb_q['id']}\"{extra_attr} stage=\"岗位技术问题\">\n"
-                f"题本指定技术原题：{selected_wb_q['question']}\n"
+                f"<custom_must_ask_question id=\"Q{selected_wb_q['id']}\" author=\"{wb_author}\" stage=\"技术问答\">\n"
+                f"必问技术原题：{selected_wb_q['question']}\n"
                 f"核心考察点：{selected_wb_q.get('competency_focus', '')}\n"
                 f"理想回应参考：{str(selected_wb_q.get('expected_good_answer') or '')[:180]}\n"
-                f"</{tag_name}>"
+                f"</custom_must_ask_question>"
             )
-            if wb_is_custom:
-                stage_label = f"★ {wb_author}必问 · 技术问答 ({skill_idx}/{skill_total})"
+            stage_label = f"★ {wb_author}必问 · 技术问答 ({skill_idx}/{skill_total})"
             transition = (
                 "先自然过渡一句（如「刚才这个项目的业务和技术细节我了解得很清楚了，接下来进入岗位技术问答环节」），"
                 if skill_idx == 1
                 else "先友好回应候选人上一题的回答（即便对方说不太熟也温和接住），"
             )
-            must_note = (
-                f"**本轮是「{wb_author}」特别指定的必考技术题，必须完整、准确地按上方原题提问，严禁跳过或替换！**"
-                if wb_is_custom
-                else f"**本轮必须严格按上方定制题本 Q{selected_wb_q['id']} 的原题提问**（用口语化自然表达问出，完整保留原题的技术主题与核心问题，严禁脱离题本另编其他题目！）"
-            )
             phase_instruction = (
-                f"【岗位技术问题 ({skill_idx}/{skill_total}) · 执行题本 Q{selected_wb_q['id']}】{hr_framing}\n"
-                f"{transition}{must_note}（50-115字、不施压、一次只问 1 题）。"
+                f"【★ {wb_author}特别关注/必问技术内容（Q{selected_wb_q['id']}）】{hr_framing}\n"
+                f"{transition}紧密围绕上方 <custom_must_ask_question> 里 {wb_author} 特别想问的技术方向或原题，用自然口语化的面试官语气清晰提出针对性问题（若对方填的是考察要点，请顺势组织成清晰好接话的提问），严禁跳过或偏题（55-115字、不施压、一次只问 1 题）。"
             )
         else:
+            # Dynamically adapt RAG difficulty based on candidate's recent technical depth
+            rag_diff = "进阶" if analysis.depth_score >= 8 else "基础"
             target_skill = jd_core_points[(skill_idx - 1) % len(jd_core_points)] if jd_core_points else "核心专业技能"
             direct_hits = retrieve_questions_for_skill(
                 target_skill,
                 already_asked=already_asked_skill_texts,
-                prefer_difficulty="基础",
-                top_k=2,
+                prefer_difficulty=rag_diff,
+                top_k=3,
             )
             if direct_hits:
                 bank_hits = [{**h, "matched_skill": target_skill} for h in direct_hits]
@@ -571,46 +585,49 @@ def _node_generate_reply(state: InterviewTurnState) -> InterviewTurnState:
                     must_have_skills=rotated_skills or jd_core_points,
                     domain_keywords=jd.domain_keywords,
                     already_asked=already_asked_skill_texts,
-                    prefer_difficulty="基础",
-                    top_k=2,
+                    prefer_difficulty=rag_diff,
+                    top_k=3,
                 )
             bank_ref_block = format_bank_references_for_prompt(bank_hits, include_rubric=True)
+            rag_trace_note = f"📚 RAG真题检索({target_skill}·{rag_diff}·命中{len(bank_hits)}题)"
+            adapt_hint = (
+                "（候选人前面回答很扎实，可顺势结合真实应用场景或权衡点稍微深入一步）"
+                if analysis.depth_score >= 8
+                else "（保持友好摸底，从核心原理或日常使用场景轻松切入即可）"
+            )
             if skill_idx == 1:
                 phase_instruction = (
-                    f"【阶段切换 · JD 必备技能问答（第 1/{skill_total} 题）｜本轮指定方向：{target_skill}】{hr_framing}\n"
-                    f"先自然过渡一句（如「刚才这个项目的业务和技术细节我了解得很清楚了，接下来围绕我们这个岗位 JD 里的几个必备技能轻松聊几道题」），"
-                    f"**本轮请专门围绕「{target_skill}」提问**（优先参考下方 <real_interview_question_bank_references> 中的真题，用轻松口语化的方式提问），"
-                    f"试探是否了解原理或常见用途（50-100字、不重复前文）。"
+                    f"【阶段四 · 真题库 RAG 技术问答（第 1/{skill_total} 题）｜本轮技能大类：{target_skill}】{hr_framing}\n"
+                    f"先自然过渡一句（如「刚才这个项目聊得很清楚，接下来咱们结合岗位核心技术栈轻松聊几道技术问答」），"
+                    f"**优先从下方 <real_interview_question_bank_references> 检索到的真题库资料中挑选/改编 1 道最契合「{target_skill}」和候选人背景的问题**，"
+                    f"用自然口语化的方式提问{adapt_hint}（55-110字、一次只问 1 题）。"
                 )
             else:
                 phase_instruction = (
-                    f"【JD 必备技能问答（第 {skill_idx}/{skill_total} 题）｜本轮指定方向：{target_skill}】{hr_framing}\n"
-                    f"先友好回应候选人上一题的回答（即便对方说不太熟也温和接住），再**必须切换到新的技能大类「{target_skill}」提问**"
-                    f"（优先参考下方 <real_interview_question_bank_references> 中的真题，严禁重复前面已经问过的同一技术大类或框架），"
-                    f"试探基本理解与使用场景即可，不考偏难题、不施压、50-100字、一次只问 1 题。"
+                    f"【阶段四 · 真题库 RAG 技术问答（第 {skill_idx}/{skill_total} 题）｜本轮技能大类：{target_skill}】{hr_framing}\n"
+                    f"先友好回应候选人上一题的回答（即便对方说不太熟也温和接住），再**切换到新的技能大类「{target_skill}」提问**"
+                    f"（优先从下方 <real_interview_question_bank_references> 检索到的真题库资料中挑选/改编，严禁重复前面已经问过的同一技术大类或框架），"
+                    f"{adapt_hint}（55-110字、一次只问 1 题）。"
                 )
     elif stage == "closing_fit":
-        if selected_wb_q:
-            tag_name = "custom_must_ask_question" if wb_is_custom else "workbook_question"
-            extra_attr = f' author="{wb_author}"' if wb_is_custom else ""
+        if selected_wb_q and wb_is_custom:
             wb_block = (
-                f"<{tag_name} id=\"Q{selected_wb_q['id']}\"{extra_attr} stage=\"开放问题\">\n"
-                f"题本指定开放原题：{selected_wb_q['question']}\n"
+                f"<custom_must_ask_question id=\"Q{selected_wb_q['id']}\" author=\"{wb_author}\" stage=\"开放问答\">\n"
+                f"必问开放原题：{selected_wb_q['question']}\n"
                 f"核心考察点：{selected_wb_q.get('competency_focus', '')}\n"
-                f"</{tag_name}>"
+                f"</custom_must_ask_question>"
             )
-            if wb_is_custom:
-                stage_label = f"★ {wb_author}必问 · 开放问题"
+            stage_label = f"★ {wb_author}必问 · 开放问答"
             phase_instruction = (
-                f"【开放问题 · 执行题本 Q{selected_wb_q['id']}】\n"
-                f"先礼貌肯定刚才的交流，再**直接按上方原题用轻松自然的口语化方式向候选人提出这道开放问题**"
-                f"（保留核心关切、不偏题、50-115字）。"
+                f"【阶段五 · 开放问答（围绕 {wb_author} 特别关注内容 Q{selected_wb_q['id']}）】\n"
+                f"先礼貌肯定刚才的交流，再**紧密围绕上方 {wb_author} 特别想问的内容/原题，用轻松自然的口语化方式向候选人提出清晰问题**"
+                f"（保留核心关切、不偏题、55-115字）。"
             )
         else:
             phase_instruction = (
-                f"【最后 1 题 · 协作习惯与求职意向】\n"
-                f"先礼貌肯定刚才的专业技能交流，再轻松过渡到最后一个收尾问题："
-                f"聊聊候选人平时在团队里和业务、产品或其他研发同事配合时习惯什么样的沟通协作方式，以及这次看机会为什么对「{jd.title}」感兴趣/最看重什么（50-100字）。"
+                f"【阶段五 · 开放问答（协作习惯与求职意向）】\n"
+                f"先结合前面整场对话自然肯定候选人的交流表现，再轻松过渡到收尾开放问题："
+                f"聊聊候选人平时在团队里和业务、产品或研发同事配合时习惯什么样的沟通协作方式，以及这次看机会为什么对「{jd.title}」感兴趣/最看重什么（55-105字）。"
             )
     else:
         phase_instruction = "【收尾阶段】真诚友好地感谢候选人参加本次初面交流，告知接下来会整理完整面试文字稿与初面评估报告同步给招聘团队。"
@@ -630,7 +647,7 @@ def _node_generate_reply(state: InterviewTurnState) -> InterviewTurnState:
         f"{phase_instruction}\n"
         f"策略理由：{analysis.strategy_reason}\n"
         f"</strategy_instruction>\n"
-        "请像真人初面面试官一样自然承接候选人刚说的内容，严格按当前阶段与定制题本提出 1 个清晰好接话的主干问题（50-115字）。"
+        "请像真人初面面试官一样自然承接候选人上一轮刚说过的真实内容，结合当前五段式阶段与真题库 RAG 资料动态提出 1 个清晰好接话的主干问题（55-115字）。"
     )
 
     reply, trace = llm_gateway.invoke_structured(
@@ -684,6 +701,8 @@ def _node_generate_reply(state: InterviewTurnState) -> InterviewTurnState:
         reply.workbook_question_source = ""
         reply.workbook_question_added_by = ""
         reply.workbook_question_text = ""
+        if rag_trace_note:
+            trace = trace.model_copy(update={"detail": f"{trace.detail} | {rag_trace_note}".strip(" |")})
 
     traces = list(state.get("traces", [])) + [trace.model_dump()]
     return {"reply": reply.model_dump(), "traces": traces}

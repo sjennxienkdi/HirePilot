@@ -76,6 +76,9 @@ export function InterviewView({
   const [quickJdText, setQuickJdText] = useState('');
   const [quickJdFile, setQuickJdFile] = useState<File | null>(null);
   const [quickResumeFile, setQuickResumeFile] = useState<File | null>(null);
+  const [customFocusText, setCustomFocusText] = useState('');
+  const [customFocusStage, setCustomFocusStage] = useState<'project_probe' | 'jd_skill' | 'closing_fit'>('jd_skill');
+  const [customFocusAuthor, setCustomFocusAuthor] = useState('技术面试官');
 
   const [activeSession, setActiveSession] = useState<InterviewSessionItem | null>(
     sessions[0] || null,
@@ -225,6 +228,21 @@ export function InterviewView({
           onToast('请先选择一位候选人（或切换到「独立上传 JD + 简历」）', 'error');
           return;
         }
+        // If HR/Tech typed special focus content or must-ask questions, persist them first so the AI interviewer weaves them in!
+        const focusLines = customFocusText
+          .split('\n')
+          .map((line) => line.trim())
+          .filter((line) => line.length >= 4);
+        for (const qLine of focusLines) {
+          await api.addCustomCandidateQuestion(cand.id, {
+            question: qLine,
+            stage: customFocusStage,
+            added_by: customFocusAuthor.trim() || '技术面试官',
+            difficulty: '进阶',
+            must_ask: true,
+            sync_feishu_doc: false,
+          });
+        }
         res = await api.startInterview({
           jd_id: cand.jd_id,
           candidate_id: cand.id,
@@ -251,6 +269,7 @@ export function InterviewView({
 
       setActiveSession(res.session);
       setJustCreatedId(res.session.id);
+      setCustomFocusText('');
       await onRefresh();
       onToast(`已为「${res.session.candidate_name}」生成专属 AI 面试链接，可直接发给候选人！`, 'success');
     } catch (err: any) {
@@ -456,7 +475,7 @@ export function InterviewView({
               <div>
                 <h2 className="text-lg font-bold text-slate-900">发起新一场 AI 初面 · 生成候选人专属链接</h2>
                 <p className="mt-0.5 text-xs text-slate-500">
-                  选定候选人与面试官人设后，系统自动结合其定制题本与必问题生成免登录 AI 面试链接，发给候选人即可独立语音/文字作答
+                  按五段式（自我介绍 → 项目介绍 → 动态项目追问 → 真题库 RAG 技术问答 → 开放问答）实时自适应追问，并可补充 HR/技术官特别想问的内容
                 </p>
               </div>
               <div className="flex rounded-xl bg-slate-100 p-1 text-xs font-medium">
@@ -484,7 +503,7 @@ export function InterviewView({
               {setupMode === 'existing' ? (
                 <div>
                   <label className="mb-1.5 block text-xs font-semibold text-slate-700">
-                    1. 选择要发起 AI 初面的候选人（自动载入专属题本与 HR/技术必问题）
+                    1. 选择要发起 AI 初面的候选人（根据简历与 JD 动态追问 + 检索真题 RAG 题库）
                   </label>
                   <select
                     value={selectedCandidateId}
@@ -598,7 +617,43 @@ export function InterviewView({
                 </div>
               </div>
 
-              {/* Step 3: Turn depth + Generate Link */}
+              {/* Optional HR / Tech Special Focus Questions */}
+              {setupMode === 'existing' && (
+                <div className="rounded-2xl border border-amber-200/80 bg-amber-50/40 p-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label className="text-xs font-semibold text-amber-900">
+                      3. HR / 技术官特别想问的内容或问题（选填 · 每行一条，AI 面试官会自然融入对话发问）
+                    </label>
+                    <div className="flex items-center gap-2 text-[11px]">
+                      <select
+                        value={customFocusStage}
+                        onChange={(e) => setCustomFocusStage(e.target.value as any)}
+                        className="rounded-lg border border-amber-200 bg-white px-2 py-1 text-slate-700 outline-none focus:border-brand-400"
+                      >
+                        <option value="project_probe">融入：项目追问阶段</option>
+                        <option value="jd_skill">融入：技术问答阶段</option>
+                        <option value="closing_fit">融入：开放问答阶段</option>
+                      </select>
+                      <input
+                        type="text"
+                        value={customFocusAuthor}
+                        onChange={(e) => setCustomFocusAuthor(e.target.value)}
+                        placeholder="提问人（如技术主管）"
+                        className="w-28 rounded-lg border border-amber-200 bg-white px-2 py-1 text-slate-700 outline-none focus:border-brand-400"
+                      />
+                    </div>
+                  </div>
+                  <textarea
+                    rows={2}
+                    value={customFocusText}
+                    onChange={(e) => setCustomFocusText(e.target.value)}
+                    placeholder="例如：重点了解候选人在多 Agent 工具调用超时与幂等重试方面的实战经验；或者确认期望薪资与最快到岗时间（留空则完全按五段式动态追问 + 真题 RAG 进行）"
+                    className="mt-2 w-full rounded-xl border border-amber-200/80 bg-white px-3 py-2 text-xs text-slate-800 outline-none focus:border-brand-400"
+                  />
+                </div>
+              )}
+
+              {/* Step 4: Turn depth + Generate Link */}
               <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl bg-slate-50 p-4">
                 <div className="flex flex-wrap items-center gap-4">
                   <label className="text-xs font-semibold text-slate-700">

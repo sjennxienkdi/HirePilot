@@ -1717,8 +1717,12 @@ def _build_jd_skill_questions(
     result: list[tuple[str, str, list[str]]] = []
     used_titles: set[str] = set()
 
-    # Deduplicate JD skills by high-level skill family first, then rotate by skill_offset!
-    base_skills = select_diverse_jd_skills(jd.must_have_skills or [], jd.domain_keywords or [], limit=8)
+    # Deduplicate JD + transferable resume skills by high-level skill family first, then rotate by skill_offset!
+    base_skills = select_diverse_jd_skills(
+        [*(jd.must_have_skills or []), *(jd.nice_to_have_skills or []), *(resume.skills or [])[:6]],
+        jd.domain_keywords or [],
+        limit=8,
+    )
     if base_skills and skill_offset > 0:
         rot = skill_offset % len(base_skills)
         rotated_skills = base_skills[rot:] + base_skills[:rot]

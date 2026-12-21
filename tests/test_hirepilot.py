@@ -4230,7 +4230,8 @@ def test_workbook_driven_ai_interview_custom_questions_and_full_transcript(clien
     sess = start_r.json()["session"]
     sid = sess["id"]
     opening_msg = sess["transcript"][0]
-    assert opening_msg["workbook_question_id"] is not None
+    # Dynamic Scenario 2 no longer mechanically binds normal opening turns to AI-generated Scenario-1 workbook questions
+    assert opening_msg["workbook_question_id"] is None
 
     answers = [
         "你好林婉，我有四年后端与大模型 Agent 开发经验，主要负责 LangGraph 多智能体编排与工具调用平台落地。",
@@ -4247,10 +4248,12 @@ def test_workbook_driven_ai_interview_custom_questions_and_full_transcript(clien
     assert sess["status"] == "completed"
     ai_msgs = [m for m in sess["transcript"] if m["role"] == "interviewer"]
 
-    # Verify the custom tech must-ask question AND custom HR open question were BOTH actually asked!
-    asked_wb_ids = {m.get("workbook_question_id") for m in ai_msgs}
+    # Verify the custom tech must-ask question AND custom HR open question were BOTH actually asked,
+    # while AI-generated Scenario-1 workbook questions were NOT mechanically recited!
+    asked_wb_ids = {m.get("workbook_question_id") for m in ai_msgs if m.get("workbook_question_id") is not None}
     assert tech_qid in asked_wb_ids, f"Expected custom tech Q{tech_qid} in {asked_wb_ids}"
     assert open_qid in asked_wb_ids, f"Expected custom open Q{open_qid} in {asked_wb_ids}"
+    assert all(m.get("workbook_question_source") == "custom" for m in ai_msgs if m.get("workbook_question_id") is not None)
     all_ai_text = "\n".join(m["content"] for m in ai_msgs)
     assert "幂等与重试兜底" in all_ai_text
     assert "前 90 天" in all_ai_text

@@ -149,16 +149,6 @@ def create_candidate_ai_invite(
             reused = True
 
     if session is None:
-        # If Feishu two-phase fast screening is still generating the 12-question workbook in the background,
-        # wait cleanly so the AI interviewer immediately starts with the full tailored workbook!
-        try:
-            from backend.services.feishu_ws import ensure_candidate_questions_ready
-
-            ensure_candidate_questions_ready(db, cand.id)
-            db.refresh(cand)
-        except Exception:
-            pass
-
         parsed_jd = ParsedJD.model_validate(json.loads(jd.parsed_json or "{}"))
         parsed_resume = ParsedResume.model_validate(json.loads(cand.parsed_json or "{}"))
         calibration_memory, _, flywheel_meta = build_calibration_memory_xml(db, jd.id)

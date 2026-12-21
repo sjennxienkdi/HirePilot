@@ -25,7 +25,7 @@ HirePilot AI 采用 **「版本化结构化 Prompt 契约 + 外围 Harness 确�
 | `question_generator` | `v3.1` | 五段式 12 题初面题本生成（高频题库 RAG + 飞轮记忆 + 精炼字数预算提速 30%） | `0.35` 适度多样 |
 | `question_critic` | `v2.1` | 独立题库质量审校官（检查简历锚定率、难度分布、可量化评分标准） | `0.10` 极低温严格 |
 | `interview_analyzer` | `v3.5` | 模拟面试每轮客观评价 + 高精准明显矛盾/常识错误检测器 | `0.15` 低温客观 |
-| `interview_reply` | `v3.6` | 5 大拟真人设表达器（严格执行题本/必问题/异常温和核实指令） | `0.45` 自然拟人 |
+| `interview_reply` | `v3.7` | 5 大拟真人设表达器（五段式动态追问 + 真题库 RAG + HR/技术特别关注点 + 异常温和核实） | `0.45` 自然拟人 |
 | `interview_report` | `v3.3` | 面试后 5 维评估报告（绑定对话轮次引用与异常核实审计清单） | `0.20` 低温客观 |
 
 另外，飞书主线自然语言助手拥有独立的 **Agent-First 36 工具系统提示词**（[backend/agents/feishu_agent.py](file:///d:/workspace/面试系统2/backend/agents/feishu_agent.py)）。
@@ -71,13 +71,13 @@ HirePilot AI 采用 **「版本化结构化 Prompt 契约 + 外围 Harness 确�
 
 ---
 
-### 2.3 场景二：题本驱动 + 必问题置顶 + 明显漏洞礼貌核实（`interview_analyzer v3.5` + `interview_reply v3.6`）
+### 2.3 场景二：五段式动态自适应追问 + 真题库 RAG + 明显漏洞礼貌核实（`interview_analyzer v3.5` + `interview_reply v3.7`）
 
 **演进痛点**：
-1. 早期面试官靠自由发挥提问，既未严格覆盖初筛题本，也无法让技术主管临时加必问题；
+1. 早期若让 AI 面试官机械照着场景一预生成的题本一问一答，容易变成“照本宣科”，违背任务书「根据候选人回答动态追问，而非机械问答」的核心要求；同时又需要允许 HR/技术面试官补充特别想问的关注点；
 2. 早期引入了过度严苛的“STAR 完整度扣分”，且候选人口述出现明显简历矛盾或核心概念错误时容易一笔带过，但若放开追问又容易把正常口误当成“漏洞”去审讯候选人。
 
-**优化方案（三节点解耦 + 高精准异常检测契约）**：
+**优化方案（三节点解耦 + 真题库 RAG + 高精准异常检测契约）**：
 
 1. **`interview_analyzer v3.5`（客观分析 + 高精准异常检测）**：
    - 废除机械 STAR 扣分，改按初面核心指标评估 `relevance_score`（回应切题度）、`clarity_score`（沟通表达清晰度）、`depth_score`（经历/知识扎实度）；
@@ -88,11 +88,13 @@ HirePilot AI 采用 **「版本化结构化 Prompt 契约 + 外围 Harness 确�
    - 护栏 1：仅 `anomaly_detected=True` **且** `anomaly_severity=="clear"` **且** `anomaly_evidence` 非空才放行 `clarify_anomaly`；
    - 护栏 2：绝不连续两轮触发核实（`consecutive_clarifications == 0`），防止变成审讯；
    - 护栏 3：整场面试最多触发 2 次核实（`clarification_count < 2`）；
-   - 护栏 4：每次触发自动将弹性总轮次 `max_turns + 1`（上限 14 轮），并通过 `effective_turn = turn_index - clarification_count` 保持原定五段式题本与 HR/技术官必问题 **一题不漏**。
+   - 护栏 4：每次触发自动将弹性总轮次 `max_turns + 1`（上限 14 轮）并通过 `effective_turn = turn_index - clarification_count` 保持五段式节奏与 HR/技术特别关注点完整覆盖。
 
-3. **`interview_reply v3.6`（拟人化温和表达与题本指令强对齐）**：
-   - 正常轮次：注入 `<custom_must_ask_question>`（HR/技术官补充必问题，严格置顶且要求 100% 完整提出）或 `<workbook_question>`（AI 定制题本对应阶段原题）；
-   - 异常核实轮次：注入 `<anomaly_clarification>` 并附**反审讯红线**——严禁出现「你答错了」「你前后矛盾」「你在撒谎」等指责字眼，必须用类似「不好意思顺便核对一个小细节，我这边简历上看到的是……，方便帮我确认下吗？」的温柔、给台阶下口吻核实。
+3. **`interview_reply v3.7`（五段式动态追问 + 真题库 RAG + 温和核实）**：
+   - **彻底解耦机械念题**：正常轮次绝不照读场景一 AI 题本，而是按「自我介绍 → 项目介绍 → 动态项目追问 → 真题库 RAG 技术问答 → 开放问答」紧贴候选人上一轮真实回答与 `detected_gaps` 动态调整提问；
+   - **技术问答阶段接入真题库 RAG**：按 JD 核心技能大类去重检索 [interview_question_bank.json](file:///d:/workspace/面试系统2/backend/data/interview_question_bank.json) 中的真实面试题资料，并根据候选人前几轮作答 `depth_score` 动态切换「基础/进阶」难度；
+   - **HR/技术官特别关注点自然融入**：若 HR/技术官额外填写了特别想问的内容或问题（`<custom_must_ask_question>`），AI 面试官会在对应阶段自然组织提问确保问透；
+   - **异常核实轮次**：注入 `<anomaly_clarification>` 并附**反审讯红线**——严禁出现「你答错了」「你前后矛盾」「你在撒谎」等指责字眼，必须用温和、给台阶下的口吻核实。
    - **实测效果**：面对“诚实说不熟 Kafka” 0 误触；面对“口述清华硕士 vs 简历普通本科”与“口述 RAG=每次全参微调无需检索”均精准触发礼貌核实且 0 指责词。
 
 ---
