@@ -1396,6 +1396,20 @@ def _execute_tool(
             except Exception:
                 pass
 
+        # Live Feishu fast two-phase delivery: overlap Drive upload with LLM, push card immediately
+        # after parse+match (~3x faster), then generate 12-question workbook + Bitable sync + in-place PATCH asynchronously!
+        use_fast_two_phase = mode == "live" and settings.is_llm_configured
+        drive_fut = None
+        if mode == "live" and settings.is_feishu_app_configured and raw_bytes:
+            from backend.services.feishu import upload_resume_bytes_to_feishu_drive
+            from backend.services.feishu_ws import _POST_SCREEN_EXECUTOR
+
+            drive_fut = _POST_SCREEN_EXECUTOR.submit(
+                upload_resume_bytes_to_feishu_drive,
+                source_filename or f"{cid}.pdf",
+                raw_bytes,
+            )
+
         parsed_jd = json.loads(jd.parsed_json or "{}")
         cal_mem, custom_weights, flywheel_meta = build_calibration_memory_xml(db, jd.id)
         result = run_screening_pipeline(
@@ -1408,11 +1422,19 @@ def _execute_tool(
             calibration_memory=cal_mem,
             custom_weights=custom_weights,
             flywheel_meta=flywheel_meta,
-            generate_questions_mode="all",
+            generate_questions_mode="skip" if use_fast_two_phase else "all",
         )
         parsed_res = result["parsed_resume"]
         evaluation = result["evaluation"]
         questions = result["questions"]
+
+        pre_drive_url = ""
+        if drive_fut is not None:
+            try:
+                pre_drive_url = str(drive_fut.result(timeout=4.0) or "").strip()
+            except Exception:
+                pre_drive_url = ""
+
         cand = Candidate(
             id=cid,
             jd_id=jd.id,
@@ -1433,6 +1455,7 @@ def _execute_tool(
             grounding_rate=float(evaluation.get("grounding_rate", 1.0)),
             recommendation=evaluation.get("recommendation", "待评估"),
             pipeline_status="screened",
+            feishu_resume_url=pre_drive_url,
         )
         db.add(cand)
         db.commit()
@@ -1452,15 +1475,23 @@ def _execute_tool(
         remember_chat_context(chat_key, candidate_id=cand.id, candidate_name=cand.name, jd_id=jd.id)
 
         bt_synced = False
-        if settings.feishu_auto_sync_bitable and settings.is_feishu_bitable_configured:
+        if not use_fast_two_phase and settings.feishu_auto_sync_bitable and settings.is_feishu_bitable_configured:
             bt_log = sync_candidate_to_bitable(db, cand, jd, reason="飞书Agent简历分析入库")
             bt_synced = bt_log.status == "success"
 
         card_pushed = False
+        sent_card_msg_id = ""
         if args.get("push_card", True):
-            ensure_candidate_feishu_resume_url(db, cand)
-            card = build_screening_card(cand, jd, evaluation, len(questions))
-            push_interactive_card(
+            if not cand.feishu_resume_url and drive_fut is None:
+                ensure_candidate_feishu_resume_url(db, cand)
+            card = build_screening_card(
+                cand,
+                jd,
+                evaluation,
+                len(questions),
+                questions_pending=use_fast_two_phase,
+            )
+            card_log = push_interactive_card(
                 db,
                 event_type="screening_card",
                 title=f"飞书 Agent 初筛审批卡片 · {cand.name}（{cand.overall_score:.1f} / 10）",
@@ -1468,7 +1499,19 @@ def _execute_tool(
                 payload=card,
                 chat_id=chat_id,
             )
+            sent_card_msg_id = str(getattr(card_log, "external_id", "") or "")
             card_pushed = True
+
+        if use_fast_two_phase:
+            from backend.services.feishu_ws import schedule_async_post_screening
+
+            schedule_async_post_screening(
+                candidate_id=cand.id,
+                jd_id=jd.id,
+                card_message_id=sent_card_msg_id,
+                sync_bitable=True,
+                bitable_reason="飞书Agent简历分析入库",
+            )
 
         return {
             "ok": True,
@@ -1482,8 +1525,19 @@ def _execute_tool(
             "strengths": (evaluation.get("strengths") or [])[:3],
             "red_flags": [rf.get("category") for rf in (evaluation.get("red_flags") or [])[:3]],
             "question_count": len(questions),
+            "questions_generating_async": use_fast_two_phase,
             "bitable_synced": bt_synced,
             "card_pushed": card_pushed,
+            **(
+                {
+                    "agent_reply_hint": (
+                        f"初筛审批卡片已直接推送到飞书对话，请仅用 1-2 句简短中文确认（≤40字，含「{cand.name}」与 {cand.overall_score:.1f}/10 分），"
+                        "说明 12 道五段式定制题本正在后台生成并将自动刷新卡片，切勿重复展开卡片正文。"
+                    )
+                }
+                if (use_fast_two_phase and card_pushed)
+                else {}
+            ),
         }
 
     if tool_name == "rescreen_candidate":
@@ -3219,7 +3273,7 @@ def _build_agent_system_prompt(db: Session, chat_key: str, operator_open_id: str
         "5. **AI 初面、题本加题与文字稿闭环**：用户要给某候选人题本追加 HR/技术必问题时调用 `add_custom_interview_question`（后续 AI 面试将 100% 优先按题本问到）；用户要给候选人发 AI 初面/AI 面试链接时调用 `create_ai_interview_invite`；用户要看/导出 AI 面试完整文字稿时调用 `generate_report(report_type='interview_transcript')`；要约真人飞书视频会议时先查 `check_calendar_freebusy` 或直接调 `schedule_interview`。\n"
         "6. **岗位与人才库活跃语义**：问「现在人才库有哪些人 / 看看人才库」时，指全库活跃候选人，调 `search_candidates` 不要传 `pipeline_status='talent_pool'`（仅当明确问“储备池/待定池”时才过滤）；某人状态更新为 `offer` 且岗位招满时主动提示是否关闭岗位。\n"
         "7. **多模态视觉看图**：用户发来图片截图（可能是 Boss直聘/网页岗位 JD 截图、候选人简历截图、聊天/报错截图）时，直接完整阅读图片中的全部文字并自主判断意图：若是岗位 JD 截图，请把图中完整岗位要求整理后传入 `raw_text` 调用 `create_job_description`；若是候选人简历截图，请把图中完整简历内容传入 `resume_text` 调用 `analyze_resume_text`（或 `match_resume_to_jds`）；若是其他截图，直接看图回答用户问题。\n"
-        "8. **自然对话与简洁回复**：用户打招呼（如“你好”）或闲聊时像一位专业干练的招聘搭档自然回应，不要背诵冗长命令表；回复简洁清晰、关键链接完整贴出、统一 0–10 分制；**飞书纯文本消息不支持渲染 Markdown 表格，回复时请一律使用分点列表（• / 1. 2.），绝不要输出 `|---|` 表格线**。"
+        "8. **自然对话与简洁回复**：用户打招呼（如“你好”）或闲聊时像一位专业干练的招聘搭档自然回应，不要背诵冗长命令表；回复简洁清晰、关键链接完整贴出、统一 0–10 分制；若工具返回中包含 `card_pushed=true` 或 `agent_reply_hint`（说明详细审批卡片已推送到飞书对话），请只用 1–2 句简短中文确认结果（≤45字），切勿重复复述卡片正文；**飞书纯文本消息不支持渲染 Markdown 表格，回复时请一律使用分点列表（• / 1. 2.），绝不要输出 `|---|` 表格线**。"
     )
 
 

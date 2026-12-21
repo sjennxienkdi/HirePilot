@@ -38,7 +38,12 @@ from backend.agents.feishu_agent import (
     run_feishu_copilot_agent,
     stage_inbound_attachment,
 )
-from backend.agents.screening_graph import parse_job_description, run_screening_pipeline
+from backend.agents.screening_graph import (
+    generate_questions_for_candidate,
+    parse_job_description,
+    prefetch_parsed_resume,
+    run_screening_pipeline,
+)
 from backend.core import database as db_module
 from backend.core.config import persist_env_values, settings
 from backend.core.document_parser import DocumentParseError, extract_document
@@ -54,6 +59,7 @@ from backend.services.feishu import (
     handle_card_callback,
     handle_chatops_command,
     is_duplicate_feishu_event,
+    patch_im_card,
     push_interactive_card,
     rank_jds_for_resume,
     recommend_existing_candidates_for_jd,
@@ -61,6 +67,7 @@ from backend.services.feishu import (
     resolve_feishu_active_jd,
     send_im_message,
     sync_candidate_to_bitable,
+    upload_resume_bytes_to_feishu_drive,
 )
 from backend.services.flywheel import build_calibration_memory_xml
 
@@ -70,7 +77,161 @@ RESUME_EXTS = {".pdf", ".docx", ".txt", ".md"}
 _EVENT_DEDUP_LOCK = threading.Lock()
 _SEEN_EVENT_IDS: list[str] = []
 _SEEN_EVENT_SET: set[str] = set()
-_BG_EXECUTOR = ThreadPoolExecutor(max_workers=3, thread_name_prefix="feishu-worker")
+_BG_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="feishu-worker")
+_POST_SCREEN_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="feishu-post-screen")
+_INFLIGHT_Q_LOCK = threading.Lock()
+_INFLIGHT_QUESTION_EVENTS: dict[str, threading.Event] = {}
+
+
+def ensure_candidate_questions_ready(db: Session, candidate_id: str, timeout: float = 95.0) -> int:
+    """Wait for any in-flight Phase-2 background question generation (or generate on demand if still empty)."""
+    ev: threading.Event | None = None
+    with _INFLIGHT_Q_LOCK:
+        ev = _INFLIGHT_QUESTION_EVENTS.get(candidate_id)
+    if ev is not None:
+        ev.wait(timeout=timeout)
+
+    cand = db.query(Candidate).filter(Candidate.id == candidate_id).first()
+    if not cand:
+        return 0
+    existing = json.loads(cand.questions_json or "[]")
+    if any(isinstance(q, dict) and str(q.get("source") or "ai") != "custom" for q in existing):
+        return len(existing)
+    if len(existing) >= 10:
+        return len(existing)
+
+    jd = db.query(JobDescription).filter(JobDescription.id == cand.jd_id).first()
+    if not jd:
+        return len(existing)
+    try:
+        cal_mem, _, _ = build_calibration_memory_xml(db, jd.id)
+        q_res = generate_questions_for_candidate(
+            parsed_jd=json.loads(jd.parsed_json or "{}"),
+            parsed_resume=json.loads(cand.parsed_json or "{}"),
+            evaluation=json.loads(cand.evaluation_json or "{}"),
+            calibration_memory=cal_mem,
+        )
+        ai_qs = q_res.get("questions") or []
+        if ai_qs:
+            # Preserve any HR/Tech custom must-ask questions already added in the interim
+            custom_qs = [q for q in existing if isinstance(q, dict) and q.get("source") == "custom"]
+            next_id = max((int(q.get("id", 0)) for q in ai_qs), default=len(ai_qs)) + 1
+            for cq in custom_qs:
+                cq["id"] = next_id
+                next_id += 1
+            merged = list(ai_qs) + custom_qs
+            cand.questions_json = json.dumps(merged, ensure_ascii=False)
+            traces = json.loads(cand.harness_trace_json or "[]")
+            traces.extend(q_res.get("traces") or [])
+            cand.harness_trace_json = json.dumps(traces, ensure_ascii=False)
+            db.commit()
+            db.refresh(cand)
+            return len(merged)
+    except Exception as exc:
+        logger.warning("On-demand question generation failed for %s: %s", candidate_id, exc)
+    return len(existing)
+
+
+def schedule_async_post_screening(
+    *,
+    candidate_id: str,
+    jd_id: str,
+    card_message_id: str = "",
+    sync_bitable: bool = True,
+    bitable_reason: str = "飞书收件初筛入库",
+) -> None:
+    """Phase-2 background worker: fast Bitable sync -> 12-question workbook + Critic -> in-place Card 2.0 PATCH."""
+    done_ev = threading.Event()
+    with _INFLIGHT_Q_LOCK:
+        _INFLIGHT_QUESTION_EVENTS[candidate_id] = done_ev
+
+    def _worker() -> None:
+        try:
+            with db_module.SessionLocal() as bg_db:
+                cand = bg_db.query(Candidate).filter(Candidate.id == candidate_id).first()
+                jd = bg_db.query(JobDescription).filter(JobDescription.id == jd_id).first()
+                if not cand or not jd:
+                    return
+
+                # 1. Fast initial Bitable upsert right away (already async, zero delay on the card!)
+                if sync_bitable and settings.feishu_auto_sync_bitable and settings.is_feishu_bitable_configured:
+                    try:
+                        sync_candidate_to_bitable(bg_db, cand, jd, reason=bitable_reason)
+                    except Exception as exc:
+                        logger.debug("Initial async Bitable sync skipped for %s: %s", candidate_id, exc)
+
+                # 2. Generate 12-question 5-stage workbook + Critic self-reflection
+                cal_mem, _, _ = build_calibration_memory_xml(bg_db, jd.id)
+                q_res = generate_questions_for_candidate(
+                    parsed_jd=json.loads(jd.parsed_json or "{}"),
+                    parsed_resume=json.loads(cand.parsed_json or "{}"),
+                    evaluation=json.loads(cand.evaluation_json or "{}"),
+                    calibration_memory=cal_mem,
+                )
+                ai_qs = q_res.get("questions") or []
+
+                # Re-fetch candidate right before write so we NEVER overwrite HR status changes or custom questions!
+                bg_db.expire_all()
+                cand = bg_db.query(Candidate).filter(Candidate.id == candidate_id).first()
+                jd = bg_db.query(JobDescription).filter(JobDescription.id == jd_id).first()
+                if not cand or not jd:
+                    return
+
+                if ai_qs:
+                    cur_qs = json.loads(cand.questions_json or "[]")
+                    custom_qs = [q for q in cur_qs if isinstance(q, dict) and q.get("source") == "custom"]
+                    next_id = max((int(q.get("id", 0)) for q in ai_qs), default=len(ai_qs)) + 1
+                    for cq in custom_qs:
+                        cq["id"] = next_id
+                        next_id += 1
+                    merged = list(ai_qs) + custom_qs
+                    cand.questions_json = json.dumps(merged, ensure_ascii=False)
+                    traces = json.loads(cand.harness_trace_json or "[]")
+                    traces.extend(q_res.get("traces") or [])
+                    cand.harness_trace_json = json.dumps(traces, ensure_ascii=False)
+                    bg_db.commit()
+                    bg_db.refresh(cand)
+                else:
+                    merged = json.loads(cand.questions_json or "[]")
+
+                # 3. Ensure Drive resume URL exists & refresh Bitable with complete workbook metadata
+                if settings.is_feishu_app_configured:
+                    ensure_candidate_feishu_resume_url(bg_db, cand)
+                if sync_bitable and settings.feishu_auto_sync_bitable and settings.is_feishu_bitable_configured:
+                    try:
+                        sync_candidate_to_bitable(bg_db, cand, jd, reason=f"{bitable_reason}（题本就绪）")
+                    except Exception:
+                        pass
+
+                # 4. In-place PATCH the already-delivered Feishu card so "⏳ 后台生成中" flips cleanly to "✅ 12 题已就绪"!
+                if card_message_id and settings.is_feishu_app_configured:
+                    try:
+                        ev_data = json.loads(cand.evaluation_json or "{}")
+                        done_note = (
+                            f"✅ **五段式定制题本（{len(merged)} 题）与多维表格已就绪**，可直接点击下方按钮推进面试、生成云文档题本或发起 AI 初面。"
+                            if cand.pipeline_status == "screened"
+                            else ""
+                        )
+                        refreshed = build_screening_card(
+                            cand,
+                            jd,
+                            ev_data,
+                            len(merged),
+                            operator_note=done_note,
+                            questions_pending=False,
+                        )
+                        patch_im_card(card_message_id, refreshed["card"])
+                    except Exception as exc:
+                        logger.warning("In-place card refresh failed for %s: %s", candidate_id, exc)
+        except Exception as exc:
+            logger.warning("Async post-screening failed for %s: %s", candidate_id, exc)
+        finally:
+            done_ev.set()
+            with _INFLIGHT_Q_LOCK:
+                if _INFLIGHT_QUESTION_EVENTS.get(candidate_id) is done_ev:
+                    _INFLIGHT_QUESTION_EVENTS.pop(candidate_id, None)
+
+    _POST_SCREEN_EXECUTOR.submit(_worker)
 
 
 def _utc_iso() -> str:
@@ -246,6 +407,13 @@ def stage_pending_resume_for_jd_selection(
             pend.file_path = saved_path
             db.commit()
 
+    # Speculative background pre-parse while HR reads the JD dropdown card (~5-15s free overlap!)
+    if mode == "live" and settings.is_llm_configured:
+        try:
+            prefetch_parsed_resume(raw_text, filename)
+        except Exception:
+            pass
+
     card_payload = build_jd_selection_card(pend, ranked_jds, preview)
     if mode == "live" and settings.is_feishu_app_configured:
         if reply_message_id:
@@ -300,6 +468,11 @@ def stage_pending_resume_for_jd_selection(
         "candidate_preview": preview,
         "ranked_jds": ranked_jds,
         "card_log_id": card_log.id,
+        "card_pushed": True,
+        "agent_reply_hint": (
+            f"已推送「{pend.candidate_preview_name}」的下拉选岗确认卡片到当前会话，请仅回复 1 句简短提示（≤35字），"
+            "引导 HR 在卡片下拉框选择目标岗位或直接回复序号即可，切勿重复罗列各岗位匹配明细。"
+        ),
     }
 
 
@@ -445,6 +618,16 @@ def process_incoming_feishu_resume_file(
     candidate_id = f"cand_{uuid.uuid4().hex[:10]}"
     _save_resume_bytes(candidate_id, doc.filename, raw_bytes)
 
+    # Overlap Feishu Cloud Drive resume upload WITH LLM screening (~0s extra wall time!)
+    use_fast_two_phase = mode == "live" and settings.is_llm_configured
+    drive_fut = None
+    if mode == "live" and settings.is_feishu_app_configured and raw_bytes:
+        drive_fut = _POST_SCREEN_EXECUTOR.submit(
+            upload_resume_bytes_to_feishu_drive,
+            doc.filename or f"{candidate_id}.pdf",
+            raw_bytes,
+        )
+
     parsed_jd = json.loads(jd.parsed_json or "{}")
     calibration_memory, custom_weights, flywheel_meta = build_calibration_memory_xml(db, jd.id)
 
@@ -458,13 +641,20 @@ def process_incoming_feishu_resume_file(
         calibration_memory=calibration_memory,
         custom_weights=custom_weights,
         flywheel_meta=flywheel_meta,
-        generate_questions_mode="all",
+        generate_questions_mode="skip" if use_fast_two_phase else "all",
     )
 
     parsed_resume = result["parsed_resume"]
     evaluation = result["evaluation"]
     questions = result["questions"]
     traces = result.get("traces", [])
+
+    pre_drive_url = ""
+    if drive_fut is not None:
+        try:
+            pre_drive_url = str(drive_fut.result(timeout=4.0) or "").strip()
+        except Exception:
+            pre_drive_url = ""
 
     cand = Candidate(
         id=candidate_id,
@@ -486,6 +676,7 @@ def process_incoming_feishu_resume_file(
         grounding_rate=float(evaluation.get("grounding_rate", 1.0)),
         recommendation=evaluation.get("recommendation", "待评估"),
         pipeline_status="screened",
+        feishu_resume_url=pre_drive_url,
     )
     db.add(cand)
     db.commit()
@@ -526,21 +717,30 @@ def process_incoming_feishu_resume_file(
     db.add(inbound_log)
     db.commit()
 
-    # Auto-sync to Feishu Bitable
+    # In fast two-phase live mode, push the Screening Card IMMEDIATELY (~3x faster!) and run
+    # 12-question workbook generation + Bitable sync + in-place card PATCH asynchronously!
     bitable_log = None
-    if settings.feishu_auto_sync_bitable:
-        try:
-            bitable_log = sync_candidate_to_bitable(db, cand, jd, reason="飞书群收件初筛入库")
-        except Exception:
-            bitable_log = None
-
-    # Upload original resume PDF/DOCX once to Feishu Cloud Drive so the card & doc carry a direct clickable preview link!
-    if mode == "live" and settings.is_feishu_app_configured:
+    if not use_fast_two_phase:
+        if settings.feishu_auto_sync_bitable:
+            try:
+                bitable_log = sync_candidate_to_bitable(db, cand, jd, reason="飞书群收件初筛入库")
+            except Exception:
+                bitable_log = None
+        if mode == "live" and settings.is_feishu_app_configured and not cand.feishu_resume_url:
+            ensure_candidate_feishu_resume_url(db, cand)
+    elif not cand.feishu_resume_url and drive_fut is None and settings.is_feishu_app_configured:
         ensure_candidate_feishu_resume_url(db, cand)
 
     # Build Card JSON 2.0 approval card and deliver directly to the originating Feishu chat!
-    card_payload = build_screening_card(cand, jd, evaluation, len(questions))
+    card_payload = build_screening_card(
+        cand,
+        jd,
+        evaluation,
+        len(questions),
+        questions_pending=use_fast_two_phase,
+    )
     card_title = f"飞书群收件初筛审批卡片 · {cand.name}（{cand.overall_score:.1f} / 10）"
+    sent_card_msg_id = ""
 
     if mode == "live" and settings.is_feishu_app_configured:
         if reply_message_id:
@@ -550,12 +750,13 @@ def process_incoming_feishu_resume_file(
         else:
             send_res = {"ok": False, "message_id": "", "response": {"error": "无可用回复目标会话"}}
 
+        sent_card_msg_id = str(send_res.get("message_id") or "")
         card_log = FeishuEventLog(
             event_type="screening_card",
             direction="outbound",
             mode="live",
             candidate_id=cand.id,
-            external_id=str(send_res.get("message_id") or ""),
+            external_id=sent_card_msg_id,
             title=f"{card_title} [应用机器人]",
             status="success" if send_res.get("ok") else "failed",
             payload_json=json.dumps(card_payload, ensure_ascii=False),
@@ -572,6 +773,16 @@ def process_incoming_feishu_resume_file(
             payload=card_payload,
             chat_id=chat_id,
         )
+        sent_card_msg_id = str(getattr(card_log, "external_id", "") or "")
+
+    if use_fast_two_phase:
+        schedule_async_post_screening(
+            candidate_id=cand.id,
+            jd_id=jd.id,
+            card_message_id=sent_card_msg_id,
+            sync_bitable=True,
+            bitable_reason="飞书收件初筛入库",
+        )
 
     return {
         "ok": True,
@@ -582,8 +793,20 @@ def process_incoming_feishu_resume_file(
         "overall_score": cand.overall_score,
         "recommendation": cand.recommendation,
         "question_count": len(questions),
+        "questions_generating_async": use_fast_two_phase,
+        "card_already_pushed": True,
         "card_log_id": card_log.id,
         "bitable_log_id": bitable_log.id if bitable_log else None,
+        **(
+            {
+                "agent_reply_hint": (
+                    f"初筛审批卡片已直接推送到当前飞书对话，请仅用 1-2 句简短中文确认（≤40字，含候选人「{cand.name}」与 {cand.overall_score:.1f}/10 分），"
+                    "告知 12 道五段式定制题本正在后台生成并将自动刷新卡片，切勿复述卡片详细内容。"
+                )
+            }
+            if use_fast_two_phase
+            else {}
+        ),
     }
 
 
@@ -780,7 +1003,7 @@ def dispatch_feishu_im_message_payload(
                         f"请根据以下正文内容自主判断这是岗位 JD、候选人简历还是其他文档，并调用最合适的工具处理"
                         f"（建岗调 create_job_description，简历评估调 analyze_resume_text，多岗预匹配调 match_resume_to_jds；"
                         f"调用工具时直接传 attachment_id=\"{att_id}\" 即可无损读取完整全文与原件）：\n\n"
-                        f"<document_preview>\n{doc.text[:3500]}\n</document_preview>"
+                        f"<document_preview>\n{doc.text[:1600]}\n</document_preview>"
                     )
                     res = run_feishu_copilot_agent(
                         db,

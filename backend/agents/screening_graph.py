@@ -22,9 +22,12 @@ Graph topology:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
+import threading
 import time
+from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime, timezone
 from typing import Any, Literal, TypedDict
 
@@ -78,6 +81,76 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+# ============================================================
+# Single-Flight Speculative Resume Parse Cache (Zero Duplicate LLM Calls)
+# When HR drops a resume in Feishu and spends 5-15s picking a JD from the
+# dropdown card, background pre-parsing runs concurrently so clicking "Confirm"
+# hits a 0ms cache instead of waiting 15-20s for `parse_resume_agent`!
+# ============================================================
+
+_PARSE_CACHE_LOCK = threading.Lock()
+_PARSED_RESUME_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_INFLIGHT_PARSE_FUTURES: dict[str, Future[dict[str, Any]]] = {}
+_PARSE_CACHE_TTL_SECONDS = 1800  # 30 min
+_PARSE_CACHE_MAX_ITEMS = 64
+_PREFETCH_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="hirepilot_preparse")
+
+
+def _resume_parse_cache_key(raw_resume_text: str) -> str:
+    from backend.core.config import settings
+
+    model_tag = f"{settings.llm_provider}:{settings.llm_model}" if settings.is_llm_configured else "demo"
+    digest = hashlib.sha256((raw_resume_text or "").strip().encode("utf-8")).hexdigest()[:24]
+    return f"{model_tag}:{digest}"
+
+
+def _run_parse_resume_uncached(raw_resume: str, filename: str) -> tuple[dict[str, Any], HarnessStepTrace]:
+    from backend.agents.local_intelligence import enrich_parsed_resume_dict
+
+    user_prompt = f"<resume_text>\n{raw_resume[:7500]}\n</resume_text>"
+    parsed, trace = llm_gateway.invoke_structured(
+        node_name="parse_resume_agent",
+        schema_cls=ParsedResume,
+        system_prompt=PROMPTS["resume_parser"]["system"],
+        user_prompt=user_prompt,
+        demo_builder=lambda: demo_parse_resume(raw_resume, filename),
+    )
+    enriched = enrich_parsed_resume_dict(parsed.model_dump(), raw_resume)
+    return enriched, trace
+
+
+def prefetch_parsed_resume(raw_resume_text: str, filename: str = "") -> None:
+    """Fire-and-forget background pre-parse while HR is choosing a JD on Feishu card (Live LLM only)."""
+    from backend.core.config import settings
+
+    if not settings.is_llm_configured or not (raw_resume_text or "").strip():
+        return
+    key = _resume_parse_cache_key(raw_resume_text)
+    now = time.time()
+    with _PARSE_CACHE_LOCK:
+        cached = _PARSED_RESUME_CACHE.get(key)
+        if cached and (now - cached[0]) < _PARSE_CACHE_TTL_SECONDS:
+            return
+        existing_fut = _INFLIGHT_PARSE_FUTURES.get(key)
+        if existing_fut and not existing_fut.done():
+            return
+
+        def _worker() -> dict[str, Any]:
+            try:
+                enriched, _ = _run_parse_resume_uncached(raw_resume_text, filename)
+                with _PARSE_CACHE_LOCK:
+                    if len(_PARSED_RESUME_CACHE) >= _PARSE_CACHE_MAX_ITEMS:
+                        oldest = min(_PARSED_RESUME_CACHE.keys(), key=lambda k: _PARSED_RESUME_CACHE[k][0])
+                        _PARSED_RESUME_CACHE.pop(oldest, None)
+                    _PARSED_RESUME_CACHE[key] = (time.time(), enriched)
+                return enriched
+            finally:
+                with _PARSE_CACHE_LOCK:
+                    _INFLIGHT_PARSE_FUTURES.pop(key, None)
+
+        _INFLIGHT_PARSE_FUTURES[key] = _PREFETCH_EXECUTOR.submit(_worker)
+
+
 def parse_job_description(
     raw_jd_text: str,
     title_hint: str | None = None,
@@ -99,20 +172,59 @@ def parse_job_description(
 
 
 def _node_parse_resume(state: ScreeningState) -> ScreeningState:
-    from backend.agents.local_intelligence import enrich_parsed_resume_dict
+    from backend.core.config import settings
 
     raw_resume = state["raw_resume_text"]
     filename = state.get("filename", "")
-    user_prompt = f"<resume_text>\n{raw_resume[:9000]}\n</resume_text>"
 
-    parsed, trace = llm_gateway.invoke_structured(
-        node_name="parse_resume_agent",
-        schema_cls=ParsedResume,
-        system_prompt=PROMPTS["resume_parser"]["system"],
-        user_prompt=user_prompt,
-        demo_builder=lambda: demo_parse_resume(raw_resume, filename),
-    )
-    enriched = enrich_parsed_resume_dict(parsed.model_dump(), raw_resume)
+    # Single-flight cache check in Live LLM mode (zero overhead & zero stale state in Demo/tests)
+    if settings.is_llm_configured and (raw_resume or "").strip():
+        key = _resume_parse_cache_key(raw_resume)
+        now = time.time()
+        inflight: Future[dict[str, Any]] | None = None
+        cached_val: dict[str, Any] | None = None
+        with _PARSE_CACHE_LOCK:
+            entry = _PARSED_RESUME_CACHE.get(key)
+            if entry and (now - entry[0]) < _PARSE_CACHE_TTL_SECONDS:
+                cached_val = dict(entry[1])
+            else:
+                inflight = _INFLIGHT_PARSE_FUTURES.get(key)
+
+        if cached_val is not None:
+            trace = HarnessStepTrace(
+                node="parse_resume_agent",
+                status="success",
+                latency_ms=1,
+                retries=0,
+                detail="命中并发预解析缓存（已通过 Pydantic V2 Schema 强校验，零重复调用）",
+                timestamp=_now_iso(),
+            )
+            return {"parsed_resume": cached_val, "traces": list(state.get("traces", [])) + [trace.model_dump()]}
+
+        if inflight is not None:
+            wait_started = time.perf_counter()
+            try:
+                enriched = dict(inflight.result(timeout=float(settings.llm_timeout)))
+                trace = HarnessStepTrace(
+                    node="parse_resume_agent",
+                    status="success",
+                    latency_ms=max(1, int((time.perf_counter() - wait_started) * 1000)),
+                    retries=0,
+                    detail="复用后台并发预解析结果（已通过 Pydantic V2 Schema 强校验）",
+                    timestamp=_now_iso(),
+                )
+                return {"parsed_resume": enriched, "traces": list(state.get("traces", [])) + [trace.model_dump()]}
+            except Exception:
+                pass
+
+    enriched, trace = _run_parse_resume_uncached(raw_resume, filename)
+    if settings.is_llm_configured and (raw_resume or "").strip():
+        key = _resume_parse_cache_key(raw_resume)
+        with _PARSE_CACHE_LOCK:
+            if len(_PARSED_RESUME_CACHE) >= _PARSE_CACHE_MAX_ITEMS:
+                oldest = min(_PARSED_RESUME_CACHE.keys(), key=lambda k: _PARSED_RESUME_CACHE[k][0])
+                _PARSED_RESUME_CACHE.pop(oldest, None)
+            _PARSED_RESUME_CACHE[key] = (time.time(), dict(enriched))
     traces = list(state.get("traces", [])) + [trace.model_dump()]
     return {"parsed_resume": enriched, "traces": traces}
 
@@ -470,10 +582,20 @@ def _node_generate_questions(state: ScreeningState) -> ScreeningState:
     )
     bank_block = format_bank_references_for_prompt(bank_refs, include_rubric=True)
 
+    # Compact evaluation digest trims ~1,500 redundant input tokens while preserving every signal needed for tailored questions
+    eval_digest = {
+        "overall_score": evaluation.overall_score,
+        "recommendation": evaluation.recommendation,
+        "matched_skills": evaluation.matched_skills[:12],
+        "missing_skills": evaluation.missing_skills[:8],
+        "strengths": evaluation.strengths[:4],
+        "red_flags": [{"category": r.category, "severity": r.severity, "description": r.description} for r in evaluation.red_flags[:4]],
+        "dimension_scores": {d.dimension: d.score for d in evaluation.dimensions},
+    }
     user_prompt = (
         f"<job_description_structured>\n{json.dumps(jd.model_dump(), ensure_ascii=False)}\n</job_description_structured>\n\n"
         f"<resume_structured>\n{json.dumps(resume.model_dump(), ensure_ascii=False)}\n</resume_structured>\n\n"
-        f"<matching_evaluation>\n{json.dumps(evaluation.model_dump(), ensure_ascii=False)}\n</matching_evaluation>\n"
+        f"<matching_evaluation_digest>\n{json.dumps(eval_digest, ensure_ascii=False)}\n</matching_evaluation_digest>\n"
         + (
             f"\n{bank_block}\n"
             "（以上为真实面试真题库检索出的高相关参考题与考察思路，可借鉴其真实提问角度和可衡量评分标准，"

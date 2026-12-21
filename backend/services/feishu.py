@@ -1571,6 +1571,7 @@ def build_screening_card(
     question_count: int,
     *,
     operator_note: str = "",
+    questions_pending: bool = False,
 ) -> dict[str, Any]:
     """Build executive-grade Feishu Card JSON 2.0 for Scenario 1 screening approval.
 
@@ -1702,6 +1703,17 @@ def build_screening_card(
     if doc_url:
         attachments_lines.append(f"📄 **五段式面试题本**：[点击打开飞书云文档]({doc_url})")
 
+    workbook_kpi_text = (
+        "⏳ 后台生成中（12题 · 完成后自动刷新）"
+        if questions_pending and question_count == 0
+        else f"已生成 {question_count} 题（含初面评分标准）"
+    )
+    eff_operator_note = operator_note or (
+        "⚡ **已极速返回初筛评估结论** · 12 道五段式定制题本与多维表格正在后台生成，完成后本卡片将自动刷新（现在即可直接推进/淘汰）。"
+        if questions_pending and question_count == 0
+        else ""
+    )
+
     elements: list[dict[str, Any]] = [
         {
             "tag": "markdown",
@@ -1730,7 +1742,7 @@ def build_screening_card(
                     "elements": [
                         {
                             "tag": "markdown",
-                            "content": f"**推进结论**\n{rec}\n\n**五段式面试题本**\n已生成 {question_count} 题（含初面评分标准）",
+                            "content": f"**推进结论**\n{rec}\n\n**五段式面试题本**\n{workbook_kpi_text}",
                         }
                     ],
                 },
@@ -1777,11 +1789,11 @@ def build_screening_card(
         ]
     )
 
-    if operator_note:
+    if eff_operator_note:
         elements.extend(
             [
                 {"tag": "hr"},
-                {"tag": "markdown", "content": operator_note},
+                {"tag": "markdown", "content": eff_operator_note},
             ]
         )
 
@@ -2856,6 +2868,62 @@ def _grant_drive_tenant_permission(
         return {"ok": False, "detail": "未能自动设置组织链接权限，请在应用权限中勾选 drive:drive / docs:permission"}
 
 
+def upload_resume_bytes_to_feishu_drive(file_name: str, raw_bytes: bytes) -> str:
+    """Stateless upload of raw resume PDF/DOCX bytes to Feishu Cloud Drive (safe for parallel pre-upload)."""
+    if not raw_bytes or not settings.is_feishu_app_configured:
+        return ""
+    clean_name = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', "_", (file_name or "resume.pdf").strip())[:200] or "resume.pdf"
+    mime_type, _ = mimetypes.guess_type(clean_name)
+    if clean_name.lower().endswith(".pdf"):
+        mime_type = "application/pdf"
+    elif clean_name.lower().endswith(".docx"):
+        mime_type = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    mime_type = mime_type or "application/octet-stream"
+
+    try:
+        headers = _feishu_headers()
+        auth_only = {"Authorization": headers["Authorization"]} if "Authorization" in headers else {}
+        app_key = settings.feishu_app_id.strip()
+        with httpx.Client(timeout=25.0, trust_env=False) as client:
+            root_token = _DRIVE_ROOT_FOLDER_CACHE.get(app_key, "")
+            if not root_token:
+                r_meta = client.get(
+                    "https://open.feishu.cn/open-apis/drive/explorer/v2/root_folder/meta",
+                    headers=headers,
+                )
+                meta_data = r_meta.json() if r_meta.headers.get("content-type", "").startswith("application/json") else {}
+                root_token = str((meta_data.get("data") or {}).get("token") or "")
+                if root_token:
+                    _DRIVE_ROOT_FOLDER_CACHE[app_key] = root_token
+            if not root_token:
+                return ""
+
+            r_up = client.post(
+                "https://open.feishu.cn/open-apis/drive/v1/files/upload_all",
+                headers=auth_only,
+                data={
+                    "file_name": clean_name,
+                    "parent_type": "explorer",
+                    "parent_node": root_token,
+                    "size": str(len(raw_bytes)),
+                },
+                files={"file": (clean_name, raw_bytes, mime_type)},
+            )
+            up_data = r_up.json() if r_up.headers.get("content-type", "").startswith("application/json") else {}
+            if r_up.status_code >= 400 or up_data.get("code") != 0:
+                return ""
+            payload = up_data.get("data") or {}
+            file_token = str(payload.get("file_token") or "").strip()
+            file_url = str(payload.get("url") or "").strip() or (f"https://feishu.cn/file/{file_token}" if file_token else "")
+            if not file_token or not file_url:
+                return ""
+
+        _grant_drive_tenant_permission(file_token, file_type="file", prefer_readonly=True)
+        return file_url
+    except Exception:
+        return ""
+
+
 def ensure_candidate_feishu_resume_url(db: Session, candidate: Candidate) -> str:
     """Upload candidate's original resume PDF/DOCX to Feishu Cloud Drive once and return a direct preview URL.
 
@@ -2874,60 +2942,13 @@ def ensure_candidate_feishu_resume_url(db: Session, candidate: Candidate) -> str
     raw_fname, raw_bytes = resolved
     clean_cand = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', "_", (candidate.name or "候选人").strip()) or "候选人"
     file_name = raw_fname if clean_cand in raw_fname else f"{clean_cand}_{raw_fname}"
-    file_name = file_name[:200]
-
-    mime_type, _ = mimetypes.guess_type(file_name)
-    if file_name.lower().endswith(".pdf"):
-        mime_type = "application/pdf"
-    elif file_name.lower().endswith(".docx"):
-        mime_type = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-    mime_type = mime_type or "application/octet-stream"
-
-    try:
-        headers = _feishu_headers()
-        auth_only = {"Authorization": headers["Authorization"]} if "Authorization" in headers else {}
-        app_key = settings.feishu_app_id.strip()
-        with httpx.Client(timeout=30.0, trust_env=False) as client:
-            root_token = _DRIVE_ROOT_FOLDER_CACHE.get(app_key, "")
-            if not root_token:
-                r_meta = client.get(
-                    "https://open.feishu.cn/open-apis/drive/explorer/v2/root_folder/meta",
-                    headers=headers,
-                )
-                meta_data = r_meta.json() if r_meta.headers.get("content-type", "").startswith("application/json") else {}
-                root_token = str((meta_data.get("data") or {}).get("token") or "")
-                if root_token:
-                    _DRIVE_ROOT_FOLDER_CACHE[app_key] = root_token
-            if not root_token:
-                return ""
-
-            r_up = client.post(
-                "https://open.feishu.cn/open-apis/drive/v1/files/upload_all",
-                headers=auth_only,
-                data={
-                    "file_name": file_name,
-                    "parent_type": "explorer",
-                    "parent_node": root_token,
-                    "size": str(len(raw_bytes)),
-                },
-                files={"file": (file_name, raw_bytes, mime_type)},
-            )
-            up_data = r_up.json() if r_up.headers.get("content-type", "").startswith("application/json") else {}
-            if r_up.status_code >= 400 or up_data.get("code") != 0:
-                return ""
-            payload = up_data.get("data") or {}
-            file_token = str(payload.get("file_token") or "").strip()
-            file_url = str(payload.get("url") or "").strip() or (f"https://feishu.cn/file/{file_token}" if file_token else "")
-            if not file_token or not file_url:
-                return ""
-
-        _grant_drive_tenant_permission(file_token, file_type="file", prefer_readonly=True)
-        candidate.feishu_resume_url = file_url
-        db.commit()
-        db.refresh(candidate)
-        return file_url
-    except Exception:
+    file_url = upload_resume_bytes_to_feishu_drive(file_name[:200], raw_bytes)
+    if not file_url:
         return ""
+    candidate.feishu_resume_url = file_url
+    db.commit()
+    db.refresh(candidate)
+    return file_url
 
 
 def create_custom_feishu_doc_via_openapi(
@@ -3123,6 +3144,13 @@ def create_feishu_doc_via_openapi(
     chat_id: str = "",
 ) -> dict[str, Any]:
     """Create a real Feishu Cloud Doc 5-stage interview workbook directly via Open API (`docx/v1`)."""
+    try:
+        from backend.services.feishu_ws import ensure_candidate_questions_ready
+
+        ensure_candidate_questions_ready(db, candidate.id)
+        db.refresh(candidate)
+    except Exception:
+        pass
     ensure_candidate_feishu_resume_url(db, candidate)
     title = f"五段式初面题本 · {candidate.name}（{jd.title} · {candidate.overall_score:.1f}/10）"
     markdown_content = build_interview_guide_markdown(candidate, jd)

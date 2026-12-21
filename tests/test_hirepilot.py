@@ -4630,6 +4630,99 @@ def test_docker_local_no_auth_bridge_guard(monkeypatch):
     require_api_auth(_req("172.18.0.1", token="hp_docker_secret_123"))
 
 
+def test_fast_feishu_two_phase_screening_cache_and_pending_card(client: TestClient, monkeypatch):
+    """Verify speculative resume parse cache hit, questions_pending card badge, and on-demand question readiness preserving custom questions."""
+    import json
+    from backend.agents import screening_graph as sg
+    from backend.core.config import settings
+    from backend.core.database import SessionLocal
+    from backend.models.orm import Candidate, JobDescription
+    from backend.services.feishu import build_screening_card
+    from backend.services.feishu_ws import ensure_candidate_questions_ready
+    from backend.services.workbook import add_custom_question_to_candidate
+
+    # 1. Speculative parse cache hit test (in simulated live mode)
+    calls = {"n": 0}
+    sample_text = "林测速\n北京 | 4年经验 | 本科 计算机\n技能：Python, LangGraph, FastAPI"
+
+    def fake_uncached(raw_resume: str, filename: str):
+        calls["n"] += 1
+        return sg._run_parse_resume_uncached.__wrapped__(raw_resume, filename) if hasattr(sg._run_parse_resume_uncached, "__wrapped__") else (
+            {"name": "林测速", "skills": ["Python", "LangGraph"], "years_experience": 4.0, "education_level": "本科"},
+            sg.HarnessStepTrace(node="parse_resume_agent", status="success", latency_ms=10, retries=0, detail="ok", timestamp=sg._now_iso()),
+        )
+
+    monkeypatch.setattr(settings, "demo_mode", False)
+    monkeypatch.setattr(settings, "llm_api_key", "sk-test-cache-only")
+    monkeypatch.setattr(sg, "_run_parse_resume_uncached", fake_uncached)
+    with sg._PARSE_CACHE_LOCK:
+        sg._PARSED_RESUME_CACHE.clear()
+        sg._INFLIGHT_PARSE_FUTURES.clear()
+
+    out1 = sg._node_parse_resume({"raw_resume_text": sample_text, "filename": "fast.pdf", "traces": []})
+    out2 = sg._node_parse_resume({"raw_resume_text": sample_text, "filename": "fast.pdf", "traces": []})
+    assert calls["n"] == 1
+    assert out1["parsed_resume"]["name"] == "林测速"
+    assert out2["parsed_resume"]["name"] == "林测速"
+    assert "预解析缓存" in out2["traces"][-1]["detail"]
+
+    # Restore Demo mode for DB/card test
+    monkeypatch.setattr(settings, "demo_mode", True)
+    monkeypatch.setattr(settings, "llm_api_key", "")
+
+    # 2. Fast-phase card renders pending badge & ensure_candidate_questions_ready preserves HR custom question!
+    jd_res = client.post(
+        "/api/jds",
+        json={"title": "AI Agent 极速测试岗", "department": "研发部", "raw_text": "要求 Python、LangGraph、FastAPI。"},
+    )
+    jd_id = jd_res.json()["jd"]["id"]
+    with SessionLocal() as db:
+        jd = db.query(JobDescription).filter(JobDescription.id == jd_id).first()
+        phase1 = sg.run_screening_pipeline(
+            candidate_id="cand_fast_phase_01",
+            jd_id=jd_id,
+            filename="fast.pdf",
+            raw_jd_text=jd.raw_text,
+            parsed_jd=json.loads(jd.parsed_json or "{}"),
+            raw_resume_text=sample_text,
+            generate_questions_mode="skip",
+        )
+        assert phase1["questions"] == []
+        cand = Candidate(
+            id="cand_fast_phase_01",
+            jd_id=jd_id,
+            name=phase1["parsed_resume"]["name"],
+            source_filename="fast.pdf",
+            raw_text=sample_text,
+            parsed_json=json.dumps(phase1["parsed_resume"], ensure_ascii=False),
+            evaluation_json=json.dumps(phase1["evaluation"], ensure_ascii=False),
+            questions_json="[]",
+            harness_trace_json=json.dumps(phase1["traces"], ensure_ascii=False),
+            overall_score=float(phase1["evaluation"]["overall_score"]),
+            grounding_rate=float(phase1["evaluation"]["grounding_rate"]),
+            recommendation=phase1["evaluation"]["recommendation"],
+            pipeline_status="screened",
+        )
+        db.add(cand)
+        db.commit()
+        db.refresh(cand)
+
+        pending_card = build_screening_card(cand, jd, json.loads(cand.evaluation_json), 0, questions_pending=True)
+        card_json = json.dumps(pending_card, ensure_ascii=False)
+        assert "后台生成中" in card_json
+        assert "已极速返回初筛评估结论" in card_json
+
+        # HR adds a custom question before AI workbook finishes; ensure_candidate_questions_ready must preserve it!
+        add_custom_question_to_candidate(db, cand, question="请介绍你在高并发下如何做幂等设计？", stage="jd_skill", added_by="技术主管")
+        total_qs = ensure_candidate_questions_ready(db, cand.id)
+        db.refresh(cand)
+        final_qs = json.loads(cand.questions_json)
+        assert total_qs >= 11
+        assert any(q.get("source") == "custom" and "幂等" in q.get("question", "") for q in final_qs)
+        assert any(q.get("source") == "ai" for q in final_qs)
+
+
+
 
 
 
