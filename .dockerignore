@@ -1,0 +1,30 @@
+# Git & IDE metadata
+.git
+.gitignore
+.vscode
+.idea
+
+# Local Python / Node environments & caches
+.venv
+venv
+__pycache__
+*.py[cod]
+.pytest_cache
+.mypy_cache
+frontend/node_modules
+frontend/dist
+
+# Runtime secrets & local data (mounted as volume instead of baked into image)
+.env
+.env.*
+!.env.example
+data/
+*.db
+*.sqlite*
+*.log
+
+# Tests & docs (not needed in production container image)
+tests/
+docs/
+*.bat
+*.sh

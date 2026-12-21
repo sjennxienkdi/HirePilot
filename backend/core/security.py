@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 from typing import Any
 
 from fastapi import HTTPException, Request
@@ -15,6 +16,18 @@ LOOPBACK_CLIENTS = {"127.0.0.1", "::1", "localhost", "testclient"}
 def _is_loopback_request(request: Request) -> bool:
     host = request.client.host if request.client else ""
     return host in LOOPBACK_CLIENTS
+
+
+def _is_private_bridge_request(request: Request) -> bool:
+    """Return True for loopback or RFC-1918/ULA Docker bridge client peers (never public internet IPs)."""
+    host = (request.client.host if request.client else "").strip()
+    if host in LOOPBACK_CLIENTS:
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+        return bool(ip.is_loopback or ip.is_private)
+    except ValueError:
+        return False
 
 
 def _extract_api_token(request: Request) -> str:
@@ -33,6 +46,10 @@ def require_api_auth(request: Request) -> None:
                 status_code=401,
                 detail="未授权访问：请通过 Authorization: Bearer <token> 或 X-API-Key 请求头提供有效的 API_ACCESS_TOKEN。",
             )
+        return
+
+    # Local loopback-published Docker Compose mode: allow private bridge peers only when explicitly opted in
+    if settings.allow_local_docker_no_auth and _is_private_bridge_request(request):
         return
 
     # Fail closed if server is exposed beyond loopback or client is remote while no API token is set

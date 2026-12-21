@@ -1,264 +1,280 @@
 # HirePilot AI · 企业级智能招聘与模拟面试 Agent 平台（MVP）
 
-> **从「批量 PDF/Word 简历结构化筛选 + 证据链打分 + 自反思定制出题」到「多性格拟人语音模拟面试 + 实时评估报告」，深度融合飞书（Lark）审批卡片、多维表格与群聊 ChatOps 的全链路自动化 AI 招聘助手。**
+> **打通「飞书自然语言私聊 Agent 入口 → 智能简历解析、结构化硬筛与跨行业防通胀打分 → 五段式自反思定制题本 + HR/技术自定义必问题 → 独立免登录多模态语音 AI 模拟初面 + 明显漏洞礼貌核实 + 完整逐字文字稿云文档 → 22 列飞书多维表格原地维护 & 飞书视频会议一键预约」的全链路自动化 AI 招聘助手。**
 
 ---
 
-## 一、项目亮点与开源标杆借鉴
+## 一、核心能力全景（对照任务书逐项深化）
 
-在架构设计前，我们系统调研了开源社区多个高星标杆项目的工程实践，并取其精华进行整合与深化：
+### 场景一：智能简历解析与试题生成引擎（必选 · 完整闭环 + 硬筛 + 自进化飞轮）
+1. **多模态与并发 SSE 批量文档解析 + 全量结构化简历档案**：
+   - 支持 Web 端批量上传 `.pdf` / `.docx` / `.txt` 简历，也支持**直接在飞书私聊或群聊拖入简历文件、粘贴文本或发送截图**（原生 Vision 多模态识别）。
+   - PyMuPDF 视觉坐标重排 + `pypdf` 双引擎解析 + 扫描件 Vision OCR 兜底 + Word 段落/表格全提取，自动抽取**求职意向、期望薪资、到岗时间、教育经历（含 985/211/双一流/海外院校标签与 GPA/荣誉）、工作履历（含部门与技术栈）、项目周期与量化指标、按领域分组的完整技能清单**，单一事实源持久化至 SQLite，支持一键核对原始 PDF/Word 与展开原始 JSON。
+   - **按岗位配置结构化硬性初筛门槛**（最低工作年限、学历门槛、是否要求 985/211、必备技能关键词）：支持在建岗（Web 或飞书 Card 2.0 表单）与后续随时设定，并一键批量筛掉不满足硬条件的候选人。
+2. **跨行业 JD 驱动的证据链打分 + 防通胀 Harness 校准（全链路统一 0–10 分制）**：
+   - 五维权重体系（核心技能 30% / 项目深度 25% / 工作经验 20% / 教育基础 10% / 加分潜力 15%），支持 HR 手动调权并在 `<50ms` 内零 LLM 消耗即时重算排序；
+   - **严格原文逐字核验（Evidence Grounding）**：每个维度强制摘录简历原句（`evidence_quote`），由 [grounding.py](backend/harness/grounding.py) 做确定性精确子串 + 4-gram 覆盖率核验并标注核验率；
+   - **JD 驱动多学科客观事实审计 & 防通胀确定性护栏**：根据当前 JD 实际学科方向（计算机/AI、理工交叉、硬件/核聚变、设计/创意、金融/商科/HR、法务或无学科限制岗）客观核对专业与加分项背书，杜绝“拍马屁式虚高打分”（如把普通非对口专业硬夸成加成）；
+   - 支持 **多候选人横向 PK 对比**、**一页纸《综合录用评审单》导出**、以及**在招/已招满岗位生命周期管理 + 人才库 90 天超时淘汰机制**。
+3. **五段式定制题本（12 题）+ Critic 自反思回路 + HR/技术自定义必问题**：
+   - 题本结构严格对齐真实初面节奏：**① 自我介绍（1题）→ ② 最近项目概述（1题）→ ③ 项目递进追问（4题：业务背景/技术架构/核心实现/难点优化）→ ④ 岗位 JD 必备技能问答（4–5题，按技能族去重，融合真实企业高频面试题库 RAG）→ ⑤ 协作习惯与求职意向（1题）**；
+   - 独立低温 `question_critic` Agent 审查锚定率与评分标准，不达标时触发 LangGraph 自反思回路自动重写；
+   - **HR / 技术面试官随时追加必问题**：支持在 Web 端题库页或直接对飞书机器人说一句话（如「给张三补充一道关于工具调用幂等性的技术必问题」），系统将必问题写入题本（`source="custom"`），并在 AI 模拟初面与飞书云文档题本中 **100% 优先必问**。
+4. **HR 人类反馈校准飞轮（Self-Improving Calibration Flywheel）**：
+   - HR 提交人工校准分、复核结论及对面试题的 `👍 好题沉淀 / 👎 避坑` 标注后，系统自动提炼岗位级脱敏组织偏好记忆（`<org_calibration_memory>`），同步反向注入后续初筛打分、定制出题与 AI 模拟面试官上下文。
 
-| 开源参考方向 | 借鉴的核心设计思想 | 本项目（HirePilot AI）的工程深化 |
-| :--- | :--- | :--- |
-| **`hule-recruitment` (Horo AI)** | Agent Harness 治理与原文证据链强约束 | 自研 `backend/harness/`：Pydantic V2 强契约 + 校验错误回传自愈重试 + **确定性原文摘录核验算法（Evidence Grounding）** + 代码公式校准总分 + 反偏见护栏 |
-| **`CareerLens_AI` / `Interview Forge`** | LangGraph 有状态多 Agent 编排与结构化人才检索 | 构建双 LangGraph `StateGraph`：场景一内置 **Critic 自反思重写闭环（Self-Reflection）**；针对简历天然高度结构化的特点，采用 **SQLite 关系型结构化人才库 + NL2Filter 自然语言转硬条件过滤 + 分字段加权精确匹配**，消除纯向量库模糊噪音与双库同步负担 |
-| **`jobhunter-ai` / `lark-hire-cli`** | 飞书多维表格中枢、审批卡片与 ChatOps 协同 | 完整实现飞书 Interactive Card JSON 2.0 推送、HMAC-SHA256 签名、Bitable 多维表格同步、`/api/feishu/webhook/card` 双向回调审批及 `@HirePilot` 群机器人指令流（同时内置零门槛交互式全真沙盒！） |
-| **`interviewstreet/hiring-agent`** | 异构非标简历解析与 RedFlag 风险扫描 | PyMuPDF + pypdf 双引擎 PDF 解析（支持扫描件前置拦截）、Word 段落与表格全提取、高频跳槽/缺量化指标/必备技能缺口自动扫描 |
+### 场景二：AI 模拟面试官 Agent（完整闭环 · 题本驱动 · 语音 ASR/TTS · 漏洞核实 · 逐字文字稿）
+1. **5 大拟真人设 + 独立候选人免登录 AI 初面门户（Plan A）**：
+   - 内置 **林婉（亲和力 HRBP，默认推荐）**、**陈锋（严肃技术总监）**、**周明远（AI Agent 首席架构师）**、**沈知行（业务产品负责人）**、**周承宇（核聚变研发线负责人）**；
+   - HR 可在 Web 端或飞书卡片一键点击「发起 AI 初面」生成专属免登录短链（`/?invite=<token>`）发给候选人独立完成初面；候选人页面严格隔离所有 HR 内部评分、红旗风险与题本答案。
+2. **真正按定制题本推进 + 必问题 100% 优先执行**：
+   - 统一题本规划器（[workbook.py](backend/services/workbook.py)）将场景一生成的定制题本与 HR/技术官补充的必问题直接注入 LangGraph 面试状态机，AI 面试官逐阶段推进并在后台记录每轮实际覆盖的题本编号。
+3. **高精准「明显矛盾 / 常识错误」礼貌核实机制（4 重护栏防误触、绝不审讯）**：
+   - 当候选人口述与简历信息存在**明显硬冲突**（`resume_conflict`）、前后对话**明显自相矛盾**（`self_contradiction`），或对核心技术概念出现**明显事实性错误**（`factual_error`）时，自动触发 `clarify_anomaly` 当场用温和、给台阶下的自然口吻礼貌核实；
+   - **4 重确定性护栏**：仅 `severity="clear"` 且给出具体 `anomaly_evidence` 才触发（诚实表示不熟悉或轻微口误 **0 误触**）；绝不连续两轮核实；整场最多 2 次；触发时自动将弹性轮次 `max_turns + 1`（上限 14 轮）避免挤占原定题本与必问题；候选人侧温和显示「细节确认」，HR 侧与文字稿清晰标注「🔎 异常核实」与核实依据。
+4. **全浏览器可用的多模态语音交互（16kHz PCM WAV 服务端 ASR + Edge Neural TTS）**：
+   - 彻底摒弃国内静默失效的 `webkitSpeechRecognition`，前端自研零依赖 16kHz 16-bit 单声道 PCM WAV 麦克风录音器与实时音量波纹（[audioRecorder.ts](frontend/src/utils/audioRecorder.ts)），服务端通过 OpenAI 兼容 `/audio/transcriptions` 自动发现转写模型（[asr.py](backend/services/asr.py)），实测 2.5 秒精准转写中文语音；
+   - 搭配 Edge Neural TTS 拟人语音播报与磁盘缓存（离线无缝降级浏览器语音合成）。
+5. **证据覆盖度护栏 + 实时五维评估报告 + 完整面试逐字文字稿云文档**：
+   - 有效实质作答不足 3 轮时，护栏自动阻断误导性录用评分并支持一键续面；
+   - 面试结束后自动输出 **5 维能力评估报告（附轮次证据引用、亮点、风险与下轮考察建议）** 与 **完整面试逐字文字稿**（支持 Web 端在线查看/下载 `.md`、一键生成飞书云文档直链、自动回写 22 列多维表格并向 HR 推送报告审批卡片）。
 
----
-
-## 二、核心功能全景
-
-### 场景一：智能简历解析与试题生成引擎（必选 · 完整闭环 + 自进化飞轮 + ROI 提速）
-1. **并发 SSE 批量文档解析、原文/原件核查与精准人才库**：支持一次上传多份 `.pdf` / `.docx` / `.txt` 简历与 JD，支持 JD 完整生命周期管理（新建 / 编辑 / 删除）及候选人原文全文搜索高亮与原版 PDF 在线预览；内置**可控核聚变研发中心（研发线与职能线）AI Agent 效能岗**及 4 个企业对照示范 JD（共 5 岗位 JD + 7 份脱敏简历）；`/api/screening/upload-stream` 采用**线程池并发 + 队列 SSE** 实时推送各文件阶段进度，支持**按需/仅高潜自动出题的 ROI 提速策略**（低分简历可先跳过高耗时出题，后续随时一键补生成）；AI 提取结构化字段单一事实源持久化至 **SQLite 关系数据库**，按归一化身份（邮箱/手机/姓名）跨文件跨岗位精准去重，支持搜索/状态筛选与批量流转。
-2. **证据链驱动的智能匹配打分与权重即时重算（对外统一 0–10 分制，内部保留 0–100 校准精度）**：
-   - 五维权重体系（核心技能 30% / 项目深度 25% / 工作经验 20% / 教育基础 10% / 加分潜力 15%），支持 HR 按岗位标准手动确认权重，**保存或恢复权重后以零 LLM 消耗的确定性公式即时重算本岗位已有候选人总分与排序（<50ms）**；Web 界面、API、Markdown 题本、综合录用评审单、飞书审批卡片、多维表格与飞书云文档全链路口径严格一致（如 `8.5 / 10`）；
-   - 对 Live LLM 提取的复合技能短语（如 `多智能体编排（LangGraph / Function Calling / MCP）`）做原子词自动拆解匹配；每个维度强制输出简历原文摘录（`evidence_quote`），由 Harness 层做确定性逐字/N-gram 核验并自动对齐摘要文本与校准总分；
-   - 扫描 RedFlag 风险项（区分原文矛盾型与缺失型风险，避免重复扣分），确定性输出推进结论，支持 **多候选人横向对比矩阵（Side-by-Side PK）**、**一页纸《综合录用评审单》导出**，以及所有删除操作的**二次确认安全防护与级联清理**。
-3. **Critic 自反思定制面试题库（≥10 道，默认 12 道，支持按需补生成）**：
-   - 覆盖技术深挖、项目核验、系统设计、风险排查、业务场景、行为与 STAR 六大维度；
-   - 每道题包含**难度阶梯、核心考察点、简历/JD 锚点、高分回答要点、可量化评分标准及追问方向**，支持鉴权安全导出规范命名的 Markdown 面试官题本；
-   - 独立 Critic Agent 对题库进行二次质量审校，若锚定率或评分标准不达标则自动触发 LangGraph 反思回路重写。
-4. **HR 人类反馈校准飞轮（Self-Improving Calibration Flywheel · 筛选与模拟面试双联动）**（[flywheel.py](backend/services/flywheel.py)）：
-   - HR 可对任意候选人提交人工校准分、复核结论与团队用人偏好理由，并对每道面试题执行 `👍 好题沉淀 / 👎 避坑` 标注；
-   - 系统自动统计 AI–HR 一致率，提炼岗位级脱敏偏好记忆并同步注入**后续初筛打分、定制出题及场景二 AI 模拟面试官追问上下文**（Harness Trace 追踪 `flywheel_calibration_memory` 与 `flywheel_interview_memory` 节点）。
-
-### 场景二：AI 模拟面试官 Agent（完整交付 + 核聚变科研人设 + 多模态语音）
-1. **5 大拟人化面试官人设**：严肃技术总监（陈锋）、亲和力 HRBP（林婉）、AI Agent 首席架构师（周明远）、业务产品负责人（沈知行）及**核聚变研发线负责人（周承宇）**，支持从候选人库一键发起或独立上传 JD + 简历直接开面，自动融合本岗位飞轮偏好记忆。
-2. **上下文记忆与动态追问（非机械问答）**：每轮候选人作答后，经过 LangGraph `analyze_answer -> route_strategy -> generate_reply` 三阶段决策——当回答模糊、缺乏量化指标或前后口径矛盾时自动触发 `🔍 深度追问` 或 `⚡ 压力核验`；同一话题连续追问达上限（2次）自动防死循环切题。
-3. **多模态语音交互**：接入 **Edge Neural TTS** 为 5 位面试官匹配拟人音色（带本地音频缓存与浏览器 Web Speech API 无缝降级），配合动态声波头像及浏览器原生麦克风语音识别（STT）。
-4. **证据覆盖度护栏、可续面与实时评估报告**：有效实质问答不足 3 轮时，护栏自动拦截误导性总分并提示「证据不足 · 暂不评分」，同时支持 HR 一键**「继续补充问答」**恢复对话补足轮次；完整评估报告包含五维能力雷达图、岗位匹配复核、沟通能力专评、**附带对话轮次引用的亮点与潜在风险**，以及下一轮面试官定向考察建议。
-
-### 核心主线 / 加分项：飞书（Lark）企业招聘深度融合（自建应用 WebSocket 长连接 + Open API + 官方 `lark-cli` 双轨）
-1. **企业自建应用 + 官方 `lark-oapi` WebSocket 长连接（零公网 IP 实时双向通信）**（[feishu_ws.py](backend/services/feishu_ws.py) / [feishu.py](backend/services/feishu.py)）：
-   - **群内直接丢简历自动初筛**：HR 直接将 `.pdf` / `.docx` 简历文件拖入飞书招聘群或私聊机器人，后端自动经 `im/v1/messages/{id}/resources/{file_key}` 下载并执行完整 LangGraph 初筛 + 证据链打分 + 12 道自反思出题，秒级在群里回复可点击的 **Card JSON 2.0** 审批卡片；
-   - **Card JSON 2.0 真实双向审批 + 原地刷新卡片**：通过自建应用机器人（`im/v1/messages`）推送标准 `schema: "2.0"` 审批卡片；点击 `✅ 推进正式面试` / `🗂 放入人才库` / `❌ 暂不合适` / `📄 生成云文档题本` 在 3 秒 SLA 内同步回写 `toast` 与刷新后的已审批卡片，同时后台异步自动同步多维表格、生成组织可编辑的飞书云文档面试题本并回写卡片直链；
-   - **飞书云文档 Open API（`docx/v1`）与多维表格一键建表**：无需公网域名与 CLI 长度限制，直接调用 `docx/v1` + `drive/v1/permissions` 创建组织可编辑云文档并持久化 `feishu_doc_url`；支持一键自动新建或校验补齐全部 14 列飞书多维表格标准字段，以及一键拉取机器人所在群聊列表；
-   - **真实群聊 ChatOps 双向回复**：`@HirePilot /统计`、`/高分候选人`、`/岗位列表`、`/切换岗位 <关键词>`、`/搜人 <NL2Filter自然语言>`、`/题本 <姓名>`、`/推进`、`/淘汰` 均支持 `<at>` 清洗、`event_id` 幂等去重与真实 `im/v1/messages/{id}/reply` 群回复（详细 5 分钟接入见 [飞书真机接入指南](docs/FEISHU_SETUP_GUIDE.md)）。
-2. **官方 `lark-cli`（`@larksuite/cli`）个人身份套件联动**（[lark_cli.py](backend/services/lark_cli.py)）：
-   - **一键生成飞书云文档面试题本**（`lark-cli docs +create --doc-format markdown --as user`）：将 5 维证据报告（0–10 分制）+ 12 道定制题与评分标准直接生成排版精美的飞书云文档，面试官边看题本边记录；
-   - **真实日历忙闲解析 & 缓冲冲突校验约面**（`lark-cli calendar +agenda --as user` → `lark-cli api POST /open-apis/calendar/v4/calendars/primary/events`）：将真实 CLI 返回日程解析为统一 `Asia/Shanghai` 时区区间，按前后 **15 分钟缓冲时间** 计算无冲突空档；界面明确区分「真实飞书日历」与「演示样例日程（Dry-Run）」数据源；预约前严格校验时间合法性、未来时间约束与缓冲冲突（冲突返回 HTTP `409`）；
-   - **严格结果语义、真实 ID 解析与幂等保护**：Dry-Run 只生成预演草案与 `dry_run` 审计日志，**绝不修改候选人状态、不虚构事件 ID**；Live 模式下非零退出码、超时、未授权或未解析到真实 `event_id` 一律返回失败（HTTP `401/502/503/504`）并写入 `failed` 审计日志，**仅在真实创建成功并取得真实 `event_id` 后才推进候选人状态**；支持 `idempotency_key` 幂等键防超时重试重复建会；
-   - **服务端安全边界与权限控制**（[security.py](backend/core/security.py)）：默认仅绑定本机回环 `127.0.0.1`；支持 `API_ACCESS_TOKEN`（`Authorization: Bearer` / `X-API-Key`）保护设置、候选人与 CLI 接口；真实 CLI 写入由服务端环境变量 `ENABLE_LIVE_FEISHU_CLI_WRITES`（默认 `false`）强制锁定，前端无法单方面绕过。
-2. **交互式审批卡片推送**：支持将简历初筛结果与 AI 面试评估报告按真实飞书 Card JSON 2.0 协议推送至招聘群，携带 `✅ 推进正式面试`、`🗂 放入人才库`、`❌ 暂不合适` 按钮。
-3. **双向回调来源校验与状态改写**：实现标准 `POST /api/feishu/webhook/card`（完整支持 `url_verification` 握手与点击回调）与 `POST /api/feishu/webhook/event`，强制校验 `FEISHU_VERIFICATION_TOKEN`（兼容 v1 `token` 与 v2 `header.token`），非回环暴露且未配置 Token 时默认 Fail-Closed 拒绝；前端沙盒演练走独立的鉴权接口 `/api/feishu/sandbox/card-action`。
-4. **飞书多维表格（Bitable）同步**：封装飞书 Open API v3 `tenant_access_token` 与 `bitable/v1` 写入/更新接口（同步 `0–10` 统一口径分数）。
-5. **群聊 ChatOps 机器人**：支持 `@HirePilot /统计`、`@HirePilot /高分候选人`、`@HirePilot /推进 <姓名>`、`@HirePilot /淘汰 <姓名>`。
+### 加分项（核心主线）：飞书企业级深度融合（零公网 IP 长连接 + 36 工具自然语言 Agent）
+1. **纯 Agent-First 飞书私聊自然语言助手（36 工具 ReAct + 多模态 + 无损附件句柄）**（[feishu_agent.py](backend/agents/feishu_agent.py)）：
+   - 通过官方 `lark-oapi` **WebSocket 长连接**（[feishu_ws.py](backend/services/feishu_ws.py)），无需公网 IP 或域名即可在飞书机器人私聊/群聊实时收发文本、PDF/Word 简历、JD 截图与卡片回调；
+   - HR 直接丢一份 JD → 自动解析建岗并弹 **Card 2.0 表单卡片**设定硬性初筛门槛；丢一份简历未定岗位 → 弹 **Card 2.0 下拉选岗卡片**展示各在招岗位初估匹配度；日常直接用自然语言让 Agent 查进度、加必问题、出报告、改表格、查日历忙闲、约飞书视频会议、沉淀组织招聘偏好记忆。
+2. **22 列飞书多维表格（Bitable）原地维护 + 仅在招岗位同步 + 附件预览**：
+   - 一键自动建表或补齐全部 22 列标准字段（第 3 列即为「当前流程状态」，含简历匹配分、证据核验率、AI 面试分、HR 校准分、题本云文档、文字稿云文档、Type-17 可直接点击预览的简历原件附件）；
+   - 按候选人 ID 原地 Upsert 维护（不再重复插行），自动过滤已关闭岗位，支持按岗位分组视图。
+3. **飞书云文档（Docx Open API）+ 飞书日历 v4 & 飞书视频会议（VC）一键预约**：
+   - 推进正式面试时，Web 端与飞书卡片均弹出可视化约面交互（默认带入未来工作日时段与忙闲检测），确认后直接调用飞书 Calendar v4 创建日程并自动生成 **真实 `https://vc.feishu.cn/j/...` 飞书视频会议链接**，随题本云文档直链一并回传。
+4. **零配置交互沙盒 + 官方 `lark-cli` 安全双轨**：未填飞书密钥时，Web「飞书协同中心」完整提供 Card 2.0 全真交互沙盒与 `--dry-run` 预演模式，评审官零门槛即可体验全套飞书协同闭环。
 
 ---
 
-## 三、系统整体架构与调用链路
+## 二、系统整体架构与端到端调用链路
 
-### 3.1 分层系统架构图
+### 2.1 分层系统架构图
 
 ```mermaid
 flowchart TB
-    subgraph Client["前端交互层 (React 18 + TypeScript + Tailwind + Recharts)"]
-        UI1["总览工作台 & 结构化人才库精准检索 (NL2Filter)"]
-        UI2["场景一: 简历批量筛选 & 12道定制题库"]
-        UI3["场景二: AI模拟面试间 (语音STT/TTS + 实时报告)"]
-        UI4["加分项: 飞书审批卡片预览 / Bitable / ChatOps"]
-        UI5["设置中心 & 版本化Prompt浏览器"]
+    subgraph Channels["多端交互与业务入口"]
+        U1["Web HR 工作台 (React 18 + TypeScript + Tailwind + Recharts)"]
+        U2["候选人免登录独立 AI 初面门户 (16kHz WAV 录音 + TTS)"]
+        U3["飞书私聊/群聊 (文本/PDF/Word/图片 + Card 2.0 表单与回调)"]
     end
 
-    subgraph API["FastAPI 服务网关层 (backend/main.py)"]
-        R1["文档解析引擎 (PyMuPDF + pypdf + python-docx)"]
-        R2["REST APIs & SPA静态托管"]
-        R3["飞书双向集成服务 (Webhook / Bitable / Callback)"]
-        R4["Edge Neural TTS 语音合成 + 缓存"]
+    subgraph Gateway["FastAPI 网关与实时服务层 (backend/main.py)"]
+        G1["文档解析引擎 (PyMuPDF 视觉重排 + pypdf + docx + Vision OCR)"]
+        G2["语音服务 (16kHz PCM 服务端 ASR + Edge Neural TTS 缓存)"]
+        G3["飞书 WS 长连接 & Open API (IM / Card 2.0 / Bitable 22列 / Docx / Calendar VC)"]
+        G4["安全边界 (回环默认绑定 / API Token / Docker 内网桥接门禁 / 回调验签)"]
     end
 
-    subgraph Orchestration["LangGraph 多智能体编排与 Harness 治理层"]
-        H["Harness Governance Engine\nPydantic V2强契约 · 错误回传自愈重试\n原文证据链核验 · 确定性算分校准"]
-        G1["Scenario 1 StateGraph\nParse -> StructuredRecall -> Match -> GenQ <-> CriticReflect"]
-        G2["Scenario 2 StateGraph\nAnalyzeAnswer -> StrategyRouter -> PersonaReply -> Report"]
+    subgraph Agents["LangGraph 多智能体编排 + Agent Harness 治理层"]
+        H["Harness 治理底座: Pydantic V2 强契约 / 错误回传自愈重试 / 原文逐字核验 / 跨行业防通胀护栏"]
+        A1["场景一 StateGraph: 解析 -> 结构化召回 -> 5维证据打分 -> 五段式出题 <-> Critic 自反思"]
+        A2["场景二 StateGraph: 答案与异常分析 -> 策略路由(含4重核实护栏) -> 题本/必问题驱动人设回复 -> 报告与文字稿"]
+        A3["飞书 ReAct Copilot Agent: 36 个业务工具 + 无损附件句柄 + 多轮上下文记忆"]
     end
 
-    subgraph Infra["模型与单一事实源关系数据库底座"]
-        LLM["OpenAI协议多模型网关\nOpenAI / DeepSeek / Qwen / Kimi / Ollama / Demo模式"]
-        DB["SQLite (SQLAlchemy ORM · 单一事实源)\n结构化简历档案 · 多维过滤与NL2Filter索引 · 面试记录 · 飞书幂等审计日志"]
-        FS["飞书开放平台\n官方 lark-cli · 群机器人Webhook · Bitable API · 回调验签"]
+    subgraph Storage["单一事实源与模型底座"]
+        LLM["OpenAI 兼容多模型网关 (DeepSeek / OpenAI / Qwen / Kimi / Ollama / Demo 模式)"]
+        DB["SQLite 单一事实源 (JD / 硬筛条件 / 候选人全量档案 / 题本 / 面试逐字稿 / 飞轮记忆 / 幂等审计日志)"]
+        QBank["真实高频企业面试题库 RAG (interview_question_bank.json)"]
     end
 
-    Client --> API
-    R1 --> G1
-    R2 --> G1
-    R2 --> G2
-    G1 <--> H
-    G2 <--> H
+    U1 --> Gateway
+    U2 --> G2
+    U2 --> A2
+    U3 <--> G3
+    G1 --> A1
+    G3 --> A3
+    A3 --> A1
+    A3 --> A2
+    A1 <--> H
+    A2 <--> H
+    A3 <--> H
     H <--> LLM
-    G1 <--> DB
-    API <--> DB
-    R3 <--> FS
+    A1 <--> DB
+    A2 <--> DB
+    A3 <--> DB
+    A1 --> QBank
+    A2 --> QBank
 ```
 
-### 3.2 场景一 & 场景二核心 Agent 调用链路
+### 2.2 端到端招聘闭环时序图
 
 ```mermaid
 sequenceDiagram
-    actor HR as HR / 面试官
-    participant Web as React Web UI
-    participant API as FastAPI 后端
+    actor HR as HR / 技术面试官
+    actor Cand as 候选人
+    participant FS as 飞书 (私聊/卡片/多维表格/云文档/VC)
+    participant API as HirePilot FastAPI + WS
     participant LG as LangGraph + Harness
-    participant DB as SQLite 结构化索引
-    participant FS as 飞书 (卡片/Bitable)
 
-    HR->>Web: 上传 JD + 批量 PDF/Word 简历
-    Web->>API: POST /api/screening/upload
-    API->>API: PyMuPDF/python-docx 清洗提取 + 扫描件防护
-    API->>LG: 执行 Screening StateGraph
-    LG->>DB: 解析结构化档案 + 按 JD 技能/领域精准召回 Top-5 项目履历证据
-    LG->>LG: 5维证据打分 + Harness 原文逐字核验 + 确定性校准总分
-    LG->>LG: 生成 12 道定制面试题 -> Critic 反思审校 -> 必要时自动重写
-    LG-->>API: 返回结构化档案 + 校准报告 + 题库 + Telemetry追踪
-    API-->>Web: 渲染候选人排序榜、雷达图、高亮原文证据与题库
-    HR->>Web: 点击「推送飞书审批卡片」
-    Web->>API: POST /api/feishu/push-screening
-    API->>FS: 推送交互式审批卡片 + 同步多维表格
-    FS-->>API: 点击「推进正式面试」触发 POST /api/feishu/webhook/card
-    API-->>Web: 实时更新候选人状态为「已推进正式面试」
+    HR->>FS: 发送 JD（文本/文件/截图）并设定硬性初筛门槛
+    FS->>API: WS 实时事件推送
+    API->>LG: Feishu ReAct Agent 解析建岗 + 持久化硬筛条件
+    API-->>FS: 返回 Card 2.0 门槛表单卡片
+
+    HR->>FS: 拖入候选人简历 PDF/Word
+    API->>LG: 预匹配在招岗位 -> 选岗后执行场景一 StateGraph
+    LG->>LG: 结构化档案提取 -> 证据链核验 -> 跨行业防通胀校准 -> 12题自反思
+    API-->>FS: 推送初筛卡片(含简历原件/题本云文档直链) + 原地维护 22 列多维表格
+
+    HR->>FS: 一句话补充技术必问题 & 点击「发起 AI 初面」
+    API-->>Cand: 生成免登录独立 AI 初面链接 (/?invite=token)
+    Cand->>API: 语音(16kHz WAV -> ASR) / 文字多轮作答
+    API->>LG: 严格按题本推进 + 优先问必问题 + 明显矛盾/常识错误礼貌核实
+    LG-->>API: 生成 5 维评估报告 + 完整面试逐字文字稿云文档
+    API-->>FS: 推送面试报告卡片 + 更新多维表格 + 一键预约飞书视频会议(VC)
 ```
 
 ---
 
-## 四、目录与模块划分
+## 三、目录与核心模块划分
 
 ```text
 HirePilot-AI/
+├── Dockerfile                           # 多阶段生产镜像（Node 20 构建前端 + Python 3.11 精简运行）
+├── docker-compose.yml                   # Docker 一键部署编排（自动持久化 ./data 与健康检查）
+├── .dockerignore                        # 隔离密钥、本地库与缓存的构建忽略清单
+├── .env.example                         # 完整环境变量模板（兼容本地与 Docker 双模式）
+├── run.py                               # 一键启动入口（FastAPI + 托管编译后 React SPA）
+├── requirements.txt / pyproject.toml    # Python 依赖声明与 uv 锁定文件
 ├── backend/
-│   ├── main.py                      # FastAPI 主入口、全部 REST API 与前端 SPA 托管
+│   ├── main.py                          # FastAPI 主入口、全量 REST/SSE 接口、公开面试门户与 SPA 托管
 │   ├── core/
-│   │   ├── config.py                # .env 强类型配置与安全策略边界（默认 127.0.0.1，零硬编码密钥）
-│   │   ├── security.py              # API 鉴权、飞书回调 Verification Token 校验与服务端 Live 写入闸门
-│   │   ├── database.py              # SQLite + SQLAlchemy 会话管理与增量 schema 迁移
-│   │   ├── document_parser.py       # PDF (PyMuPDF+pypdf双引擎+OCR) / DOCX (含表格) / TXT 解析器
-│   │   └── talent_index.py          # SQLite 结构化人才库多维筛选、NL2Filter 解析与分字段精准召回引擎
+│   │   ├── config.py                    # 强类型配置、允许热保存白名单与 Docker 安全门禁配置
+│   │   ├── security.py                  # API 鉴权、Docker 本地桥接门禁、飞书回调验签与 CLI 写入闸门
+│   │   ├── database.py                  # SQLite + SQLAlchemy 会话管理与自动增量列迁移
+│   │   ├── document_parser.py           # PyMuPDF 视觉重排 / pypdf / python-docx / Vision OCR 扫描件解析
+│   │   └── talent_index.py              # SQLite 结构化多维检索、NL2Filter 自然语言转硬条件与分字段召回
 │   ├── models/
-│   │   ├── orm.py                   # JobDescription / Candidate / InterviewSession / FeishuEventLog(含幂等键)
-│   │   └── schemas.py               # 严格 Pydantic V2 契约模型（对外统一 0–10 评分与长度强校验）
+│   │   ├── orm.py                       # JD / Candidate / InterviewSession / AgentMemory / FeishuEventLog
+│   │   └── schemas.py                   # Pydantic V2 强类型契约（0–10 归一化、异常核实与全量简历结构）
 │   ├── prompts/
-│   │   └── templates.py             # 8个版本化 Prompt 模板 + 5大面试官人设注册表（含核聚变研发线负责人）
+│   │   └── templates.py                 # 8 套版本化 Prompt（v2.1–v3.6）+ 5 大拟人面试官注册表
 │   ├── harness/
-│   │   ├── llm_gateway.py           # 多模型网关、JSON 清洗、Schema 校验失败自愈重试引擎
-│   │   └── grounding.py             # 原文证据链逐字核验算法、确定性算分校准（0–100内算/0–10对外）与反偏见护栏
+│   │   ├── llm_gateway.py               # OpenAI 协议多模型网关、JSON 清洗、Schema 校验失败自愈重试
+│   │   └── grounding.py                 # 原文逐字/4-gram 核验、确定性算分校准与反偏见护栏
 │   ├── agents/
-│   │   ├── screening_graph.py       # 场景一 LangGraph StateGraph（含 Critic 自反思回路）
-│   │   ├── interview_graph.py       # 场景二 LangGraph StateGraph（含动态追问策略路由）
-│   │   └── local_intelligence.py    # 零配置内容感知型本地分析器（Demo 模式与降级兜底）
-│   └── services/
-│       ├── feishu.py                # 飞书 Card JSON 2.0、应用机器人 IM、Docx 云文档、Bitable 自动建表与 ChatOps
-│       ├── feishu_ws.py             # 飞书官方 lark-oapi WebSocket 长连接与群内丢简历自动初筛引擎
-│       ├── flywheel.py              # HR 人类反馈校准飞轮（评分校准、题库赞/踩与跨场景记忆注入）
-│       ├── lark_cli.py              # 官方 lark-cli 适配器（真实日历解析、缓冲冲突、幂等预约、云文档与群速报）
-│       ├── tts.py                   # Edge Neural TTS 拟人语音合成与磁盘缓存
-│       └── sample_data.py           # 5个企业 JD 与 7份脱敏中文 PDF/DOCX 演示简历生成器
-├── frontend/                        # React 18 + TypeScript + Vite（分包构建）+ Tailwind CSS + Recharts
+│   │   ├── screening_graph.py           # 场景一 LangGraph（含跨行业 JD 客观事实审计、防通胀校准与 Critic 自反思）
+│   │   ├── interview_graph.py           # 场景二 LangGraph（题本驱动、必问题置顶、4 重异常核实护栏与报告证据门槛）
+│   │   ├── feishu_agent.py              # 飞书 36 工具多模态 ReAct Agent + 无损附件存储 + 多轮记忆
+│   │   └── local_intelligence.py        # 零配置高保真本地分析与降级引擎（免 API Key 亦可完整演示）
+│   ├── services/
+│   │   ├── workbook.py                  # 五段式题本统一规划器与 HR/技术自定义必问题管理
+│   │   ├── hard_filter.py               # 岗位结构化硬性初筛规则引擎（年限/学历/985·211/技能）
+│   │   ├── asr.py                       # 服务端 16kHz PCM WAV 语音转文字（自动发现网关转写模型）
+│   │   ├── tts.py                       # Edge Neural TTS 拟人语音合成与 SHA-256 磁盘缓存
+│   │   ├── interview_invite.py          # 独立候选人 AI 初面邀请令牌、隐私隔离视图与完面自动推送
+│   │   ├── feishu.py                    # Card JSON 2.0（含表单与加权按钮栅格）、22 列多维表格、云文档与 VC 约面
+│   │   ├── feishu_ws.py                 # 官方 lark-oapi WebSocket 长连接、多模态附件下载与卡片回调路由
+│   │   ├── flywheel.py                  # HR 人工校准与好题反馈飞轮（跨初筛与模拟面试注入组织偏好记忆）
+│   │   ├── lifecycle.py                 # 岗位在招/招满状态流转与人才库 90 天超时淘汰治理
+│   │   ├── question_bank.py             # 真实企业高频面试题库检索与技能族去重
+│   │   ├── lark_cli.py                  # 官方 lark-cli 适配器（真实日历解析、±15 分钟缓冲冲突与幂等约面）
+│   │   └── sample_data.py               # 5 份企业示范 JD（含核聚变研发中心）与 7 份脱敏中文 PDF/DOCX 简历
+│   └── data/
+│       └── interview_question_bank.json # 蒸馏后的结构化企业面试题库与参考要点
+├── frontend/                            # React 18 + TypeScript + Vite + Tailwind CSS + Recharts
 │   └── src/
-│       ├── views/                   # DashboardView / ScreeningView / InterviewView / FeishuHubView / SettingsView
-│       └── components/              # ScoreRing(0-10) / VerificationBadge / PipelineStatusPill / CompetencyRadar
-├── sample_data/                     # 预生成的真实中文 PDF/DOCX 演示简历与 JD 文件
-├── tests/
-│   └── test_hirepilot.py            # 自动化端到端 + 安全门禁 + Mock CLI + 0-10 一致性测试套件
+│       ├── views/                       # Dashboard / Screening / Interview / CandidateInterviewPortal / FeishuHub / Settings
+│       ├── components/                  # ScoreBadge / AiInviteModal / ScheduleMeetingModal / ...
+│       └── utils/audioRecorder.ts       # 零依赖浏览器 16kHz 16-bit PCM WAV 录音器与音量可视化
+├── sample_data/                         # 预置真实中文 PDF/DOCX 演示简历与企业 JD
 ├── docs/
-│   ├── PROMPT_ENGINEERING.md        # Prompt 设计思路、防幻觉与稳定性专题文档
-│   ├── CHALLENGES_AND_SOLUTIONS.md  # 开发过程中遇到的核心技术挑战与工程解决方案
-│   └── DEMO_SCRIPT.md               # 3–5 分钟演示视频录制脚本
-├── .env.example                     # 环境变量配置模板（含安全边界配置）
-├── pyproject.toml / uv.lock         # uv 环境与锁定依赖声明
-├── requirements.txt                 # Python 依赖清单
-├── run.py                           # 一键启动脚本
-├── start.bat / start.sh             # Windows / macOS-Linux 一键启动脚本
-└── README.md
+│   ├── PROMPT_ENGINEERING.md            # 交付物 4：Prompt 设计思路与防幻觉/防通胀/异常核实专题
+│   ├── CHALLENGES_AND_SOLUTIONS.md      # 交付物 5：8 大真实工程难题与生产级解决方案
+│   ├── DEMO_SCRIPT.md                   # 3 分钟高分演示视频分镜脚本
+│   └── FEISHU_SETUP_GUIDE.md            # 飞书企业自建应用 5 分钟真机接入指南
+└── tests/
+    └── test_hirepilot.py                # 42 项端到端自动化与安全回归测试套件
 ```
 
 ---
 
-## 五、快速开始（一键启动）
+## 四、快速开始（支持 Docker 一键部署 & 本地源码启动）
 
-### 环境要求
-- **Python 3.10–3.13** + **[uv](https://docs.astral.sh/uv/)**（推荐用于极速可复现虚拟环境管理）
-- **Node.js 18+**（用于构建前端源码）
+### 方式一：Docker Compose 一键部署（推荐 · 零环境依赖）
 
-### 方式一：使用 uv 一键启动（推荐）
+只需本机已安装 Docker（支持 Docker Compose v2+），**一条命令即可自动编译前端、打包后端并启动全栈服务**：
 
 ```bash
-# 1. 克隆仓库并进入目录
+# 1. 克隆仓库并进入项目根目录
 git clone <your-repo-url>
 cd HirePilot-AI
 
-# 2. 使用 uv 自动创建 .venv 并精确锁定同步全部依赖
+# 2. （可选）配置真实大模型或飞书凭证；跳过此步将直接以「零配置高保真演示模式」启动
+cp .env.example .env
+# 编辑 .env：设置 DEMO_MODE=false，并填入 LLM_API_KEY / LLM_BASE_URL / LLM_MODEL（以及可选的飞书 App ID/Secret）
+
+# 3. 一键构建并后台启动（首次约 1–2 分钟）
+docker compose up -d --build
+
+# 4. 查看运行状态与健康检查
+docker compose ps
+docker compose logs -f hirepilot
+```
+
+启动完成后打开浏览器访问：
+- **HR Web 工作台**：`http://127.0.0.1:8000`
+- **Swagger API 文档**：`http://127.0.0.1:8000/docs`
+- **健康检查探针**：`http://127.0.0.1:8000/api/health`
+
+> **Docker 部署实用说明**：
+> - **数据持久化**：SQLite 数据库、上传的原始简历 PDF/Word、TTS 缓存与 Web 端热保存配置均自动挂载持久化在宿主机 `./data/` 目录，重建镜像零数据丢失。
+> - **访问宿主机本地模型（Ollama / 本地代理网关）**：`docker-compose.yml` 已内置 `host.docker.internal:host-gateway`，在 `.env` 或设置页将 `LLM_BASE_URL` 填为 `http://host.docker.internal:11434/v1` 即可直连宿主机模型。
+> - **公网/局域网暴露安全指引**：默认仅映射 `127.0.0.1:8000:8000` 保证本机安全；如需对外网开放，请先在 `.env` 配置强随机 `API_ACCESS_TOKEN` 与 `FEISHU_VERIFICATION_TOKEN`，再将 `docker-compose.yml` 中的端口改为 `"8000:8000"` 并设置 `ALLOW_LOCAL_DOCKER_NO_AUTH=false`。
+
+---
+
+### 方式二：本地源码启动（`uv` / Python + Node.js）
+
+适合本地二次开发调试（要求 **Python 3.10–3.13**、**Node.js 18+**）：
+
+```bash
+# 1. 安装 Python 依赖（推荐使用 uv，也可用 python -m venv + pip install -r requirements.txt）
 uv sync
 
-# 3. 复制环境变量模板（默认开启免 Key 高保真演示模式，填入 API Key 并设 DEMO_MODE=false 即切真实模型）
+# 2. 复制环境变量模板（默认 DEMO_MODE=true 免 Key 体验；填 Key 并设 DEMO_MODE=false 即切真实模型）
 cp .env.example .env
 
-# 4. 构建前端静态资源（首次运行）
+# 3. 编译前端静态产物
 cd frontend && npm install && npm run build && cd ..
 
-# 5. 一条命令启动完整系统（API + Web UI）
+# 4. 一键启动（同时托管 API 与前端 Web UI）
 uv run python run.py
 ```
 
-> Windows 用户可直接双击运行 `start.bat`；macOS / Linux 用户可执行 `bash start.sh`（自动执行 `uv sync` 与前端构建）。
-
-启动后访问：
-- **Web 交互界面**：`http://127.0.0.1:8000`
-- **Swagger API 文档**：`http://127.0.0.1:8000/docs`
-
-### 切换为真实大模型（OpenAI / DeepSeek / 通义千问 Qwen / Kimi / Ollama）
-
-有两种安全方式（敏感密钥绝不硬编码）：
-1. **通过 `.env` 文件**（推荐用于部署）：将 `DEMO_MODE=false`，填入对应厂商的 `LLM_PROVIDER`、`LLM_BASE_URL`、`LLM_MODEL` 与 `LLM_API_KEY` 后重启 `python run.py`。
-2. **通过 Web UI「模型与 Prompt」设置页**：一键选择厂商预设、输入 API Key、关闭「免 Key 演示模式」并点击「测试模型连通性」，即时热切换生效。
-
-### 接入企业真实飞书与安全配置（可选，推荐 `lark-cli` 极速接入）
-- **默认安全策略**：应用默认仅监听 `APP_HOST=127.0.0.1` 且服务端锁定 `ENABLE_LIVE_FEISHU_CLI_WRITES=false`（仅允许 `--dry-run` 预演）。如需开放局域网/公网访问，**必须在 `.env` 中配置 `API_ACCESS_TOKEN` 与 `FEISHU_VERIFICATION_TOKEN`**。
-- **方式一（官方 `lark-cli` · 跑通真实云文档 / 日历 / 群消息）**：
-  ```bash
-  npm install -g @larksuite/cli
-  lark-cli config init --new
-  lark-cli auth login --recommend
-  lark-cli auth status
-  ```
-  并在 `.env` 显式设置 `ENABLE_LIVE_FEISHU_CLI_WRITES=true` 重启后端后，在 Web 端「飞书协同中心」取消勾选 `--dry-run` 即可执行真实飞书套件写入。
-- **方式二（企业自建应用 Webhook & 多维表格直连）**：在 `.env` 或「模型与 Prompt」设置页填入 `FEISHU_WEBHOOK_URL`、`FEISHU_APP_ID` / `FEISHU_APP_SECRET` / `FEISHU_BITABLE_APP_TOKEN` / `FEISHU_BITABLE_TABLE_ID` 与 `FEISHU_VERIFICATION_TOKEN`，并在飞书开放平台配置卡片回调 `/api/feishu/webhook/card` 与事件订阅 `/api/feishu/webhook/event`。
+> Windows 用户亦可直接双击 [start.bat](start.bat)，macOS / Linux 用户可执行 `bash start.sh`。敏感密钥既可写在 `.env` 中，也可在 Web 端「模型与 Prompt」设置页热填写保存（白名单安全落盘，严禁硬编码进源代码）。
 
 ---
 
-## 六、Prompt 设计思路与技术挑战文档索引
+## 五、交付物专题文档索引
 
-为满足交付物深度评审要求，我们将核心工程思考沉淀在独立专题文档中：
-- 📘 **[Prompt 设计思路与防幻觉 Harness 体系](docs/PROMPT_ENGINEERING.md)**：详解 XML 边界防注入、强 Schema 自愈、原文逐字证据核验、Critic 自反思重写及多轮面试动态追问路由。
-- 🚀 **[飞书企业自建应用 5 分钟真机接入指南](docs/FEISHU_SETUP_GUIDE.md)**：零公网 IP 跑通 WebSocket 长连接、群内丢简历自动初筛、Card 2.0 双向审批回写、多维表格一键自动建表与云文档题本直链。
-- 🛠️ **[核心技术挑战与工程解决方案](docs/CHALLENGES_AND_SOLUTIONS.md)**：复盘开发中解决的 6 大真实工程难题（结构化格式崩溃、评分幻觉与口径统一、非标中文 PDF/Word 与扫描件解析、Windows ChromaDB ABI 崩溃隔离降级、飞书 3 秒回调 SLA、`lark-cli` 安全边界/真实日历缓冲冲突与幂等预约）。
-- 🎬 **[3–5 分钟演示视频录制脚本](docs/DEMO_SCRIPT.md)**：可直接照读的分镜脚本，完整覆盖输入、处理、自反思追踪、语音追问面试与飞书 Demo/Live 协同闭环（提交前需由开发者按脚本录制 ≥ 2–3 分钟实际操作视频）。
+为满足任务书全部交付与评审维度要求，核心工程沉淀如下：
+
+- 📘 **[交付物 4 · Prompt 工程与 Agent Harness 稳定性设计文档](docs/PROMPT_ENGINEERING.md)**：系统拆解 8 套版本化 Prompt（`v2.1`–`v3.6`）与 36 工具飞书 ReAct 系统提示词的演化思路、防注入隔离、跨行业防通胀评分校准、Critic 自反思回路与高精准异常核实护栏。
+- 🛠️ **[交付物 5 · 核心技术挑战与工程解决方案](docs/CHALLENGES_AND_SOLUTIONS.md)**：深度复盘真实开发与实测中攻克的 **8 大工程痛点**（含评分拍马屁通胀、国内浏览器 STT 静默失效、题本与 AI 面试脱节及 LLM 抢占必问题优先级、漏洞核实误触防审讯、飞书零公网 IP 实时双向与 Card 2.0 挤压/表格排版、多维表格原地维护、中文复杂 PDF 乱序/扫描件、Docker 与企业级安全边界）。
+- 🚀 **[飞书企业自建应用 5 分钟真机接入指南](docs/FEISHU_SETUP_GUIDE.md)**：零公网 IP 跑通 WebSocket 长连接、私聊自然语言 Agent、Card 2.0 交互表单与 22 列多维表格一键建表。
+- 🎬 **[3 分钟高分演示视频分镜脚本](docs/DEMO_SCRIPT.md)**：完整串联飞书私聊建岗/筛简历/加必问题 → Web 证据链与结构化档案 → 独立语音 AI 初面与漏洞礼貌核实 → 逐字文字稿/飞书视频会议/多维表格闭环。
 
 ---
 
-## 七、自动化测试与验证边界说明
+## 六、自动化测试与实测验证
+
+运行全量隔离测试套件（使用独立临时 SQLite，零污染本地库、零外部费用）：
 
 ```bash
 uv run pytest -v
 ```
 
-- **已通过自动化测试验证的能力（全隔离临时 SQLite 数据库，零污染生产库）**：
-  1. 真实 PDF/DOCX 文档解析、水印/拉宽标签清洗与非法/空文件防护；
-  2. Harness JSON 清洗、原文证据链逐字核验、Live LLM 复合技能拆解匹配、摘要与校准总分口径强对齐；
-  3. 场景一（含可控核聚变研发中心在内的 5 份企业 JD + 7 份脱敏简历、跨岗位错配拦截、≥10 道定制题、Critic 自反思、SSE 流式筛选与 RFC 5987 题本导出）与场景二（多轮动态追问、敷衍回答亮点拦截护栏 + `0–10` 实时评估报告）完整闭环；
-  4. HR 校准数据飞轮端到端闭环：评分校准、好题赞/踩、`<org_calibration_memory>` 岗位隔离与脱敏注入追踪、重复反馈去重，以及 HR 手动确认五维权重；
-  5. P0 安全门禁：`127.0.0.1` 默认绑定、`API_ACCESS_TOKEN` 鉴权、服务端 `ENABLE_LIVE_FEISHU_CLI_WRITES` 403 拦截、`FEISHU_VERIFICATION_TOKEN` v1/v2 校验与非回环 Fail-Closed；
-  6. P1 真实日历解析与校验：Mock CLI 返回 JSON/文本日程 → 统一 `Asia/Shanghai` 时区解析 → 15 分钟前后缓冲算空档 → 过去时间/非法区间（400）与缓冲冲突（409）拦截；
-  7. P1 CLI 执行结果、幂等性与跨界面 `0–10` 分数一致性及飞书 ChatOps 多岗消歧；
-  8. P0–P2 全量 HR 体验升级回归（共 19 项自动化测试）：UTC 时区一致性、跨文件名按人去重、五维权重零 LLM 即时重算、候选人/JD 安全删除级联清理、并发 SSE + ROI 按需出题、简历原文与原件预览接口、批量流转、核聚变研发线负责人第 5 人设、飞轮反向注入模拟面试、证据不足续面与一页纸《综合录用评审单》导出。
-- **需在授权飞书环境补充真机验收的能力**：
-  - 当前开发测试机未安装并登录 `@larksuite/cli`，因此 `lark-cli` 的真实子进程成功/失败/超时/日历解析链路均通过 **Mock 单元测试** 验证；生产上线或需要展示 Live 飞书写入前，需在已执行 `lark-cli auth login` 且开启 `ENABLE_LIVE_FEISHU_CLI_WRITES=true` 的环境中做一次真实飞书云文档、日历约面与群消息端到端验收。
+当前共包含 **42 项自动化回归测试**，完整覆盖：
+1. **文档解析与结构化档案**：PDF 视觉坐标重排 / Word 表格提取 / 扫描件拦截 / 完整结构化简历字段与分组技能自动补全；
+2. **Harness 防幻觉与跨行业防通胀评分**：JSON 清洗与校验自愈、原文精确/4-gram 核验、0–10 全链路分数统一、JD 驱动多学科客观事实审计（CS/AI、理工交叉、硬件、设计、商科等无偏见防拍马屁校准）、五维权重零 LLM 即时重算；
+3. **场景一与硬性筛选**：每岗位结构化硬门槛（年限/学历/985·211/技能）持久化与一键淘汰、12 题五段式定制题本 + Critic 自反思、HR/技术自定义必问题 CRUD 且严格优先于 AI 题、并发 SSE + ROI 按需出题、HR 校准数据飞轮；
+4. **场景二 AI 模拟面试官**：5 大拟真人设、严格按题本推进与自定义必问题置顶、高精准 `clear`-only 明显矛盾/常识错误礼貌核实（含 4 重防误触护栏与弹性轮次 `+1`）、证据不足拦截与续面、独立候选人免登录门户隐私隔离、16kHz WAV 服务端 ASR 路由、完整面试逐字文字稿导出与云文档渲染；
+5. **飞书深度融合与安全门禁**：Card 2.0 加权栅格与表单回调、36 工具自然语言 Agent、22 列多维表格原地维护与仅在招岗位同步、Docx 表格降级干净排版、日历忙闲与 VC 视频会议约面、岗位关闭/人才库 90 天过期治理、以及回环绑定 / `API_ACCESS_TOKEN` / `ALLOW_LOCAL_DOCKER_NO_AUTH` 桥接安全门禁 / 回调验签测试。

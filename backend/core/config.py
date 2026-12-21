@@ -12,6 +12,7 @@ Security defaults:
 from __future__ import annotations
 
 import hmac
+import os
 import re
 import threading
 from pathlib import Path
@@ -22,7 +23,8 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 BASE_DIR = Path(__file__).resolve().parent.parent.parent
 DATA_DIR = BASE_DIR / "data"
-ENV_FILE_PATH = BASE_DIR / ".env"
+_ENV_OVERRIDE = (os.getenv("HIREPILOT_ENV_FILE") or "").strip()
+ENV_FILE_PATH = Path(_ENV_OVERRIDE) if _ENV_OVERRIDE else (BASE_DIR / ".env")
 _ENV_WRITE_LOCK = threading.Lock()
 
 # Strict allowlist of runtime settings that may be persisted to local `.env` from Web UI.
@@ -59,7 +61,7 @@ class Settings(BaseSettings):
     """Typed environment settings backed by `.env`."""
 
     model_config = SettingsConfigDict(
-        env_file=str(BASE_DIR / ".env"),
+        env_file=[str(BASE_DIR / ".env"), str(ENV_FILE_PATH)],
         env_file_encoding="utf-8",
         extra="ignore",
     )
@@ -70,6 +72,7 @@ class Settings(BaseSettings):
     # Security & Server-Side Access Controls
     api_access_token: str = Field(default="", alias="API_ACCESS_TOKEN")
     enable_live_feishu_cli_writes: bool = Field(default=False, alias="ENABLE_LIVE_FEISHU_CLI_WRITES")
+    allow_local_docker_no_auth: bool = Field(default=False, alias="ALLOW_LOCAL_DOCKER_NO_AUTH")
 
     # LLM Provider (OpenAI-compatible protocol)
     llm_provider: str = Field(default="openai", alias="LLM_PROVIDER")

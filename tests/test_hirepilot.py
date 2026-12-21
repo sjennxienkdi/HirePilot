@@ -4594,6 +4594,43 @@ def test_custom_must_ask_outranks_ai_question_even_when_llm_sets_must_ask():
     assert compute_effective_max_turns(raw_questions, requested_max_turns=11) == 11
 
 
+def test_docker_local_no_auth_bridge_guard(monkeypatch):
+    """Ensure ALLOW_LOCAL_DOCKER_NO_AUTH only allows RFC-1918 bridge peers when opted in, never public IPs or bypassing API_ACCESS_TOKEN."""
+    from types import SimpleNamespace
+    import pytest
+    from fastapi import HTTPException
+    from backend.core.config import settings
+    from backend.core.security import require_api_auth
+
+    def _req(ip: str, token: str = ""):
+        headers = {"authorization": f"Bearer {token}"} if token else {}
+        return SimpleNamespace(client=SimpleNamespace(host=ip), headers=headers)
+
+    monkeypatch.setattr(settings, "app_host", "0.0.0.0")
+    monkeypatch.setattr(settings, "api_access_token", "")
+    monkeypatch.setattr(settings, "allow_local_docker_no_auth", False)
+
+    # Default (false): Docker bridge IP is strictly blocked (Fail-Closed)
+    with pytest.raises(HTTPException) as exc1:
+        require_api_auth(_req("172.18.0.1"))
+    assert exc1.value.status_code == 403
+
+    # Opted-in local Docker mode: private bridge IP allowed, public IP still 403!
+    monkeypatch.setattr(settings, "allow_local_docker_no_auth", True)
+    require_api_auth(_req("172.18.0.1"))
+    with pytest.raises(HTTPException) as exc2:
+        require_api_auth(_req("8.8.8.8"))
+    assert exc2.value.status_code == 403
+
+    # When API_ACCESS_TOKEN is configured, token auth strictly takes precedence even in Docker mode
+    monkeypatch.setattr(settings, "api_access_token", "hp_docker_secret_123")
+    with pytest.raises(HTTPException) as exc3:
+        require_api_auth(_req("172.18.0.1"))
+    assert exc3.value.status_code == 401
+    require_api_auth(_req("172.18.0.1", token="hp_docker_secret_123"))
+
+
+
 
 
 

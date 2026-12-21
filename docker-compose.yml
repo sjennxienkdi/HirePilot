@@ -1,0 +1,49 @@
+# ============================================================
+# HirePilot AI · Docker Compose 一键部署编排
+#
+# 快速启动（无需手工装 Python/Node，零配置开箱体验演示模式）：
+#   docker compose up -d --build
+#
+# 接入真实大模型 / 飞书自建应用：
+#   1. cp .env.example .env  并填入 LLM_API_KEY / FEISHU_APP_ID / FEISHU_APP_SECRET（设置 DEMO_MODE=false）
+#   2. docker compose up -d --build
+#   3. 浏览器访问 http://127.0.0.1:8000 （API 文档：http://127.0.0.1:8000/docs）
+# ============================================================
+
+services:
+  hirepilot:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: hirepilot-ai:latest
+    container_name: hirepilot-ai
+    restart: unless-stopped
+    # 默认仅映射宿主机 127.0.0.1 回环端口，安全防外网未授权访问；
+    # 如需开放局域网/公网访问，请在 .env 中配置强 API_ACCESS_TOKEN 与 FEISHU_VERIFICATION_TOKEN，
+    # 并将下方端口映射改为 "${APP_PORT:-8000}:8000" 同时设置 ALLOW_LOCAL_DOCKER_NO_AUTH=false。
+    ports:
+      - "127.0.0.1:${APP_PORT:-8000}:8000"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      APP_HOST: "0.0.0.0"
+      APP_PORT: "8000"
+      DATABASE_URL: "sqlite:////app/data/hirepilot.db"
+      UPLOAD_DIR: "/app/data/uploads"
+      HIREPILOT_ENV_FILE: "/app/data/runtime.env"
+      ALLOW_LOCAL_DOCKER_NO_AUTH: "${ALLOW_LOCAL_DOCKER_NO_AUTH:-true}"
+      PUBLIC_BASE_URL: "${PUBLIC_BASE_URL:-http://127.0.0.1:8000}"
+      TZ: "Asia/Shanghai"
+    volumes:
+      # 持久化 SQLite 结构化人才库、上传的原始简历、TTS 缓存与 Web 端热保存配置
+      - ./data:/app/data
+    extra_hosts:
+      # 支持容器内无缝访问宿主机 Ollama / 本地代理网关（如 http://host.docker.internal:11434/v1）
+      - "host.docker.internal:host-gateway"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
