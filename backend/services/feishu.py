@@ -33,6 +33,7 @@ import mimetypes
 import re
 import threading
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -2591,28 +2592,38 @@ def send_im_message(
             "receive_id": clean_receive_id,
             "msg_type": "interactive",
             "content": json.dumps(card_body, ensure_ascii=False),
+            "uuid": uuid.uuid4().hex,
         }
     else:
         body = {
             "receive_id": clean_receive_id,
             "msg_type": "text",
             "content": json.dumps({"text": text or ""}, ensure_ascii=False),
+            "uuid": uuid.uuid4().hex,
         }
 
-    try:
-        headers = _feishu_headers()
-        with httpx.Client(timeout=12.0, trust_env=False) as client:
-            r = client.post(
-                f"https://open.feishu.cn/open-apis/im/v1/messages?receive_id_type={eff_id_type}",
-                headers=headers,
-                json=body,
-            )
-            data = r.json() if r.headers.get("content-type", "").startswith("application/json") else {"text": r.text}
-            ok = r.status_code < 400 and data.get("code") == 0
-            msg_id = (data.get("data") or {}).get("message_id", "") if isinstance(data, dict) else ""
-            return {"ok": ok, "message_id": str(msg_id or ""), "response": data}
-    except Exception as exc:
-        return {"ok": False, "message_id": "", "response": {"error": str(exc)}}
+    last_exc: Exception | None = None
+    for attempt in range(3):
+        try:
+            headers = _feishu_headers()
+            with httpx.Client(timeout=20.0, trust_env=False) as client:
+                r = client.post(
+                    f"https://open.feishu.cn/open-apis/im/v1/messages?receive_id_type={eff_id_type}",
+                    headers=headers,
+                    json=body,
+                )
+                data = r.json() if r.headers.get("content-type", "").startswith("application/json") else {"text": r.text}
+                ok = r.status_code < 400 and data.get("code") == 0
+                msg_id = (data.get("data") or {}).get("message_id", "") if isinstance(data, dict) else ""
+                return {"ok": ok, "message_id": str(msg_id or ""), "response": data}
+        except (httpx.TimeoutException, httpx.TransportError) as exc:
+            last_exc = exc
+            if attempt < 2:
+                time.sleep(0.8 * (attempt + 1))
+                continue
+        except Exception as exc:
+            return {"ok": False, "message_id": "", "response": {"error": str(exc)}}
+    return {"ok": False, "message_id": "", "response": {"error": str(last_exc or "timed out")}}
 
 
 def reply_im_message(
@@ -2630,27 +2641,37 @@ def reply_im_message(
         body = {
             "msg_type": "interactive",
             "content": json.dumps(card_body, ensure_ascii=False),
+            "uuid": uuid.uuid4().hex,
         }
     else:
         body = {
             "msg_type": "text",
             "content": json.dumps({"text": text or ""}, ensure_ascii=False),
+            "uuid": uuid.uuid4().hex,
         }
 
-    try:
-        headers = _feishu_headers()
-        with httpx.Client(timeout=12.0, trust_env=False) as client:
-            r = client.post(
-                f"https://open.feishu.cn/open-apis/im/v1/messages/{message_id.strip()}/reply",
-                headers=headers,
-                json=body,
-            )
-            data = r.json() if r.headers.get("content-type", "").startswith("application/json") else {"text": r.text}
-            ok = r.status_code < 400 and data.get("code") == 0
-            reply_id = (data.get("data") or {}).get("message_id", "") if isinstance(data, dict) else ""
-            return {"ok": ok, "message_id": str(reply_id or ""), "response": data}
-    except Exception as exc:
-        return {"ok": False, "message_id": "", "response": {"error": str(exc)}}
+    last_exc: Exception | None = None
+    for attempt in range(3):
+        try:
+            headers = _feishu_headers()
+            with httpx.Client(timeout=20.0, trust_env=False) as client:
+                r = client.post(
+                    f"https://open.feishu.cn/open-apis/im/v1/messages/{message_id.strip()}/reply",
+                    headers=headers,
+                    json=body,
+                )
+                data = r.json() if r.headers.get("content-type", "").startswith("application/json") else {"text": r.text}
+                ok = r.status_code < 400 and data.get("code") == 0
+                reply_id = (data.get("data") or {}).get("message_id", "") if isinstance(data, dict) else ""
+                return {"ok": ok, "message_id": str(reply_id or ""), "response": data}
+        except (httpx.TimeoutException, httpx.TransportError) as exc:
+            last_exc = exc
+            if attempt < 2:
+                time.sleep(0.8 * (attempt + 1))
+                continue
+        except Exception as exc:
+            return {"ok": False, "message_id": "", "response": {"error": str(exc)}}
+    return {"ok": False, "message_id": "", "response": {"error": str(last_exc or "timed out")}}
 
 
 def patch_im_card(message_id: str, card: dict[str, Any]) -> dict[str, Any]:
@@ -2658,18 +2679,26 @@ def patch_im_card(message_id: str, card: dict[str, Any]) -> dict[str, Any]:
     if not settings.is_feishu_app_configured or not message_id.strip():
         return {"ok": False, "response": {"error": "未配置应用凭证或缺少 message_id"}}
     card_body = card.get("card") if "card" in card and "msg_type" in card else card
-    try:
-        headers = _feishu_headers()
-        with httpx.Client(timeout=12.0, trust_env=False) as client:
-            r = client.patch(
-                f"https://open.feishu.cn/open-apis/im/v1/messages/{message_id.strip()}",
-                headers=headers,
-                json={"content": json.dumps(card_body, ensure_ascii=False)},
-            )
-            data = r.json() if r.headers.get("content-type", "").startswith("application/json") else {"text": r.text}
-            return {"ok": r.status_code < 400 and data.get("code") == 0, "response": data}
-    except Exception as exc:
-        return {"ok": False, "response": {"error": str(exc)}}
+    last_exc: Exception | None = None
+    for attempt in range(3):
+        try:
+            headers = _feishu_headers()
+            with httpx.Client(timeout=20.0, trust_env=False) as client:
+                r = client.patch(
+                    f"https://open.feishu.cn/open-apis/im/v1/messages/{message_id.strip()}",
+                    headers=headers,
+                    json={"content": json.dumps(card_body, ensure_ascii=False)},
+                )
+                data = r.json() if r.headers.get("content-type", "").startswith("application/json") else {"text": r.text}
+                return {"ok": r.status_code < 400 and data.get("code") == 0, "response": data}
+        except (httpx.TimeoutException, httpx.TransportError) as exc:
+            last_exc = exc
+            if attempt < 2:
+                time.sleep(0.8 * (attempt + 1))
+                continue
+        except Exception as exc:
+            return {"ok": False, "response": {"error": str(exc)}}
+    return {"ok": False, "response": {"error": str(last_exc or "timed out")}}
 
 
 def download_im_file(message_id: str, file_key: str) -> bytes:
