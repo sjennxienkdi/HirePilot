@@ -269,7 +269,7 @@ export function ScreeningView({
   const [deletingCandidate, setDeletingCandidate] = useState(false);
 
   const [uploading, setUploading] = useState(false);
-  const [generateQuestionsMode, setGenerateQuestionsMode] = useState<'all' | 'recommended_only' | 'skip'>('all');
+  const [generateQuestionsMode, setGenerateQuestionsMode] = useState<'all' | 'recommended_only' | 'skip'>('skip');
   const [uploadProgress, setUploadProgress] = useState<{
     currentIndex: number;
     totalFiles: number;
@@ -881,7 +881,9 @@ export function ScreeningView({
         );
       } else {
         onToast(
-          `LangGraph 多智能体流水线已完成 ${res.processed_count} 份简历解析、证据核验与定制出题！`,
+          generateQuestionsMode === 'skip'
+            ? `已完成 ${res.processed_count} 份简历解析与证据链打分（按需出题模式：可直接发起 AI 初面，或跳过 AI 面点击按需生成真人面试题）`
+            : `LangGraph 多智能体流水线已完成 ${res.processed_count} 份简历解析、证据核验与定制出题！`,
           'success',
         );
       }
@@ -1407,9 +1409,9 @@ export function ScreeningView({
               title="控制批量上传时的出题策略（选择仅高潜自动出题可显著节省低分简历耗时与算力）"
               className="rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-2 text-xs font-medium text-slate-700 outline-none focus:border-brand-400"
             >
-              <option value="all">出题策略：全量生成 12 题</option>
-              <option value="recommended_only">出题策略：仅高潜自动出题（省时）</option>
-              <option value="skip">出题策略：极速初筛（按需补题）</option>
+              <option value="skip">出题策略：极速初筛（默认 · 真人直面时按需生成）</option>
+              <option value="recommended_only">出题策略：仅高潜自动出题</option>
+              <option value="all">出题策略：初筛即生成 12 题</option>
             </select>
             <label className="inline-flex cursor-pointer items-center gap-1.5 text-xs text-slate-600">
               <input
@@ -2755,10 +2757,10 @@ export function ScreeningView({
                       <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-brand-200 bg-brand-50/30 p-8 text-center">
                         <Sparkles className="h-9 w-9 text-brand-500" />
                         <p className="mt-3 text-sm font-bold text-slate-900">
-                          该候选人按提速策略暂未生成定制题库
+                          初筛阶段未预生成静态题库（推荐按需触发）
                         </p>
-                        <p className="mt-1 max-w-md text-xs leading-relaxed text-slate-500">
-                          为节省低分/待复核简历的筛选等待时间，系统跳过了出题步骤。如决定安排面试，点击下方按钮即可随时按需生成 12 道锚定简历细节与评分标准的定制面试题。
+                        <p className="mt-1 max-w-lg text-xs leading-relaxed text-slate-500">
+                          若计划先走「AI 模拟初面」，无需提前生成静态题库（AI 初面采用动态五段式 + 真题库 RAG，面完自动生成 10 道真人复试建议题）；若跳过 AI 初面、直接安排真人面试，点击下方按钮即可按需生成 12 道锚定简历细节的定制面试题。
                         </p>
                         <button
                           type="button"
@@ -2771,11 +2773,27 @@ export function ScreeningView({
                           ) : (
                             <Sparkles className="h-4 w-4" />
                           )}
-                          {generatingQuestions ? 'AI 生成与自反思审校中...' : '一键按需生成 12 道定制面试题'}
+                          {generatingQuestions ? 'AI 生成与自反思审校中...' : '✨ 跳过 AI 初面 · 一键 AI 生成 12 道真人面试题'}
                         </button>
                       </div>
                     ) : (
                       <>
+                        {!activeCandidate.questions.some((q) => (q.source || 'ai') !== 'custom') && (
+                          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-dashed border-brand-200 bg-brand-50/40 px-4 py-3">
+                            <p className="text-xs text-slate-600">
+                              当前仅包含 HR / 技术面试官手动添加的特别关注问题；若跳过 AI 初面直接真人面，可按需补全 12 道 AI 定制题：
+                            </p>
+                            <button
+                              type="button"
+                              onClick={() => handleGenerateQuestionsOnDemand(activeCandidate)}
+                              disabled={generatingQuestions}
+                              className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-brand-500 px-3.5 py-1.5 text-xs font-semibold text-white shadow-sm transition hover:bg-brand-600 disabled:opacity-50"
+                            >
+                              {generatingQuestions ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
+                              {generatingQuestions ? '生成中...' : 'AI 生成 12 道真人面试题'}
+                            </button>
+                          </div>
+                        )}
                         <div className="flex flex-wrap items-center justify-between gap-3">
                           <div className="flex flex-wrap items-center gap-1.5">
                             {['全部', '技术深挖', '项目核验', '系统设计', '风险排查', '业务场景', '行为与STAR'].map((cat) => (

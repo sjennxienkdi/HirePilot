@@ -1707,11 +1707,11 @@ def build_screening_card(
     if resume_url.startswith(("http://", "https://")):
         doc_buttons.append(_make_url_button("📎 查看简历原件", resume_url, btn_type="default"))
     if doc_url:
-        doc_buttons.append(_make_url_button("📄 打开飞书云文档题本", doc_url, btn_type="default"))
+        doc_buttons.append(_make_url_button("📄 打开真人面试题本", doc_url, btn_type="default"))
     else:
         doc_buttons.append(
             _make_callback_button(
-                "📄 生成五段式云文档题本",
+                "📝 AI 生成真人面试题本（12题）",
                 btn_type="default",
                 value={
                     "action": "generate_doc",
@@ -1728,12 +1728,16 @@ def build_screening_card(
     elif candidate.source_filename:
         attachments_lines.append(f"📎 **简历文件**：{resume_fname}（已存档于本地及多维表格附件列）")
     if doc_url:
-        attachments_lines.append(f"📄 **五段式面试题本**：[点击打开飞书云文档]({doc_url})")
+        attachments_lines.append(f"📄 **真人直面题本**：[点击打开飞书云文档]({doc_url})")
 
     workbook_kpi_text = (
         "⏳ 后台生成中（12题 · 完成后自动刷新）"
         if questions_pending and question_count == 0
-        else f"已生成 {question_count} 题（含初面评分标准）"
+        else (
+            "按需生成（跳过 AI 面时点下方生成）"
+            if question_count == 0
+            else f"已生成 {question_count} 题（含初面评分标准）"
+        )
     )
     eff_operator_note = operator_note or (
         "⚡ **已极速返回初筛评估结论** · 12 道五段式定制题本与多维表格正在后台生成，完成后本卡片将自动刷新（现在即可直接推进/淘汰）。"
@@ -1769,7 +1773,7 @@ def build_screening_card(
                     "elements": [
                         {
                             "tag": "markdown",
-                            "content": f"**推进结论**\n{rec}\n\n**五段式面试题本**\n{workbook_kpi_text}",
+                            "content": f"**推进结论**\n{rec}\n\n**真人直面题本**\n{workbook_kpi_text}",
                         }
                     ],
                 },
@@ -4656,7 +4660,11 @@ def _run_post_approval_background(
             and not cand.feishu_doc_url
             and (
                 action == "generate_doc"
-                or (action == "advance_interview" and settings.feishu_auto_doc_on_advance)
+                or (
+                    action == "advance_interview"
+                    and settings.feishu_auto_doc_on_advance
+                    and decision_stage != "interview"
+                )
             )
         )
         if should_create_doc:
@@ -5153,7 +5161,7 @@ def handle_card_callback(
                 "status_label": PIPELINE_STATUS_LABELS.get(cand.pipeline_status, cand.pipeline_status),
                 "toast": {
                     "type": "info",
-                    "content": f"正在为「{cand.name}」生成飞书云文档面试题本，完成后将自动回写卡片链接！",
+                    "content": f"正在按需为「{cand.name}」生成 12 道真人面试题本并同步飞书云文档，完成后将自动刷新卡片！",
                 },
             }
         doc_res = create_feishu_doc_via_openapi(db, candidate=cand, jd=jd, sync_bitable=False)

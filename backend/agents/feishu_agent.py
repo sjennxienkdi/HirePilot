@@ -1422,7 +1422,7 @@ def _execute_tool(
             calibration_memory=cal_mem,
             custom_weights=custom_weights,
             flywheel_meta=flywheel_meta,
-            generate_questions_mode="skip" if use_fast_two_phase else "all",
+            generate_questions_mode="skip",
         )
         parsed_res = result["parsed_resume"]
         evaluation = result["evaluation"]
@@ -1489,7 +1489,7 @@ def _execute_tool(
                 jd,
                 evaluation,
                 len(questions),
-                questions_pending=use_fast_two_phase,
+                questions_pending=False,
             )
             card_log = push_interactive_card(
                 db,
@@ -1511,6 +1511,7 @@ def _execute_tool(
                 card_message_id=sent_card_msg_id,
                 sync_bitable=True,
                 bitable_reason="飞书Agent简历分析入库",
+                generate_questions=False,
             )
 
         return {
@@ -1525,14 +1526,14 @@ def _execute_tool(
             "strengths": (evaluation.get("strengths") or [])[:3],
             "red_flags": [rf.get("category") for rf in (evaluation.get("red_flags") or [])[:3]],
             "question_count": len(questions),
-            "questions_generating_async": use_fast_two_phase,
+            "questions_generating_async": False,
             "bitable_synced": bt_synced,
             "card_pushed": card_pushed,
             **(
                 {
                     "agent_reply_hint": (
-                        f"初筛审批卡片已直接推送到飞书对话，请仅用 1-2 句简短中文确认（≤40字，含「{cand.name}」与 {cand.overall_score:.1f}/10 分），"
-                        "说明 12 道五段式定制题本正在后台生成并将自动刷新卡片，切勿重复展开卡片正文。"
+                        f"初筛审批卡片已直接推送到飞书对话，请仅用 1-2 句简短中文确认（≤45字，含「{cand.name}」与 {cand.overall_score:.1f}/10 分），"
+                        "提示可直接点「发起 AI 初面」，或跳过 AI 面点击按钮按需生成 12 道真人面试题本，切勿重复展开卡片正文。"
                     )
                 }
                 if (use_fast_two_phase and card_pushed)
@@ -1566,6 +1567,7 @@ def _execute_tool(
             calibration_memory=cal_mem,
             custom_weights=custom_weights,
             flywheel_meta=flywheel_meta,
+            generate_questions_mode="skip",
         )
         old_score = round(cand.overall_score, 1)
         cand.jd_id = jd.id

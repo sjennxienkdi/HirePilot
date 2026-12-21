@@ -1675,8 +1675,13 @@ def test_feishu_mainline_card2_app_bot_ws_resume_drop_doc_and_bitable_bootstrap(
     assert drop.status_code == 200
     drop_data = drop.json()
     assert drop_data["ok"] is True
-    assert drop_data["question_count"] >= 10
+    # Initial Feishu resume screening strictly skips static question generation until HR requests human interview workbook
+    assert drop_data["question_count"] == 0
     cand_id = drop_data["candidate_id"]
+    # Clicking "AI 生成真人面试题本" / generate-questions generates >= 10 tailored questions on demand
+    gen_on_demand = client.post(f"/api/candidates/{cand_id}/questions/generate")
+    assert gen_on_demand.status_code == 200
+    assert gen_on_demand.json()["question_count"] >= 10
 
     # Verify card callback returns BOTH toast AND Card JSON 2.0 inline update!
     cb = client.post(
@@ -1883,7 +1888,8 @@ def test_feishu_mainline_card2_app_bot_ws_resume_drop_doc_and_bitable_bootstrap(
     r_file = client.post("/api/feishu/webhook/event", json=file_ev)
     assert r_file.status_code == 200
     assert r_file.json()["ok"] is True
-    assert r_file.json()["question_count"] >= 10
+    # Initial Feishu file drop skips upfront question generation (on-demand only when HR clicks generate workbook)
+    assert r_file.json()["question_count"] == 0
     # Must have replied with an ack text AND an interactive Card 2.0 in the Feishu group!
     assert any(r["json"].get("msg_type") == "interactive" for r in im_replies)
 
@@ -2942,7 +2948,7 @@ def test_screening_card_layout_resume_link_and_five_stage_cloud_doc(client: Test
         assert "五维得分" in card_json
         assert "查看简历原件" in card_json
         assert "https://example.feishu.cn/file/TestResumeToken123" in card_json
-        assert "打开飞书云文档题本" in card_json
+        assert "打开真人面试题本" in card_json
 
         # Clean operator formatting masks raw Feishu open_id
         assert _format_operator_display("ou_f76f0cc783eb1a209fa3e2368989babf") == "HR 招聘负责人"

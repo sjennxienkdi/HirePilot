@@ -139,11 +139,13 @@ def schedule_async_post_screening(
     card_message_id: str = "",
     sync_bitable: bool = True,
     bitable_reason: str = "飞书收件初筛入库",
+    generate_questions: bool = True,
 ) -> None:
-    """Phase-2 background worker: fast Bitable sync -> 12-question workbook + Critic -> in-place Card 2.0 PATCH."""
+    """Phase-2 background worker: fast Bitable sync (+ optional 12-question workbook + in-place Card 2.0 PATCH)."""
     done_ev = threading.Event()
-    with _INFLIGHT_Q_LOCK:
-        _INFLIGHT_QUESTION_EVENTS[candidate_id] = done_ev
+    if generate_questions:
+        with _INFLIGHT_Q_LOCK:
+            _INFLIGHT_QUESTION_EVENTS[candidate_id] = done_ev
 
     def _worker() -> None:
         try:
@@ -159,6 +161,11 @@ def schedule_async_post_screening(
                         sync_candidate_to_bitable(bg_db, cand, jd, reason=bitable_reason)
                     except Exception as exc:
                         logger.debug("Initial async Bitable sync skipped for %s: %s", candidate_id, exc)
+
+                if not generate_questions:
+                    if settings.is_feishu_app_configured:
+                        ensure_candidate_feishu_resume_url(bg_db, cand)
+                    return
 
                 # 2. Generate 12-question 5-stage workbook + Critic self-reflection
                 cal_mem, _, _ = build_calibration_memory_xml(bg_db, jd.id)
@@ -641,7 +648,7 @@ def process_incoming_feishu_resume_file(
         calibration_memory=calibration_memory,
         custom_weights=custom_weights,
         flywheel_meta=flywheel_meta,
-        generate_questions_mode="skip" if use_fast_two_phase else "all",
+        generate_questions_mode="skip",
     )
 
     parsed_resume = result["parsed_resume"]
@@ -732,12 +739,13 @@ def process_incoming_feishu_resume_file(
         ensure_candidate_feishu_resume_url(db, cand)
 
     # Build Card JSON 2.0 approval card and deliver directly to the originating Feishu chat!
+    # Questions are generated strictly on demand (when HR skips AI interview and clicks "AI 生成真人面试题本").
     card_payload = build_screening_card(
         cand,
         jd,
         evaluation,
         len(questions),
-        questions_pending=use_fast_two_phase,
+        questions_pending=False,
     )
     card_title = f"飞书群收件初筛审批卡片 · {cand.name}（{cand.overall_score:.1f} / 10）"
     sent_card_msg_id = ""
@@ -782,6 +790,7 @@ def process_incoming_feishu_resume_file(
             card_message_id=sent_card_msg_id,
             sync_bitable=True,
             bitable_reason="飞书收件初筛入库",
+            generate_questions=False,
         )
 
     return {
@@ -793,15 +802,15 @@ def process_incoming_feishu_resume_file(
         "overall_score": cand.overall_score,
         "recommendation": cand.recommendation,
         "question_count": len(questions),
-        "questions_generating_async": use_fast_two_phase,
+        "questions_generating_async": False,
         "card_already_pushed": True,
         "card_log_id": card_log.id,
         "bitable_log_id": bitable_log.id if bitable_log else None,
         **(
             {
                 "agent_reply_hint": (
-                    f"初筛审批卡片已直接推送到当前飞书对话，请仅用 1-2 句简短中文确认（≤40字，含候选人「{cand.name}」与 {cand.overall_score:.1f}/10 分），"
-                    "告知 12 道五段式定制题本正在后台生成并将自动刷新卡片，切勿复述卡片详细内容。"
+                    f"初筛审批卡片已直接推送到当前飞书对话，请仅用 1-2 句简短中文确认（≤45字，含候选人「{cand.name}」与 {cand.overall_score:.1f}/10 分），"
+                    "提示可直接点击「发起 AI 初面」或跳过 AI 面点击按钮按需生成 12 道真人面试题本，切勿复述卡片详细内容。"
                 )
             }
             if use_fast_two_phase
