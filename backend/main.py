@@ -173,6 +173,7 @@ from backend.services.sample_data import (
     SAMPLE_RESUMES,
     ensure_sample_files_generated,
 )
+from backend.services.asr import transcribe_audio_bytes
 from backend.services.tts import synthesize_speech_mp3
 
 
@@ -2024,6 +2025,20 @@ async def tts_synthesize(req: TTSRequest):
     return FileResponse(str(mp3_path), media_type="audio/mpeg", filename="interviewer.mp3")
 
 
+@app.post("/api/asr/transcribe", dependencies=[Depends(require_api_auth)])
+async def asr_transcribe(file: UploadFile = File(...)):
+    """Server-side Speech-to-Text for HR's built-in AI Mock Interviewer (16kHz PCM WAV)."""
+    audio_bytes = await file.read()
+    res = transcribe_audio_bytes(
+        audio_bytes,
+        filename=file.filename or "speech.wav",
+        content_type=file.content_type or "audio/wav",
+    )
+    if not res.get("ok"):
+        raise HTTPException(status_code=400, detail=str(res.get("error") or "语音识别失败"))
+    return res
+
+
 # ============================================================
 # 4b. Plan A: Standalone Candidate AI First-Round Interview Portal
 # ============================================================
@@ -2101,6 +2116,29 @@ async def synthesize_public_candidate_tts(
     if mp3_path is None or not mp3_path.exists():
         return Response(status_code=204)
     return FileResponse(str(mp3_path), media_type="audio/mpeg", filename="interviewer.mp3")
+
+
+@app.post("/api/public/interview/{invite_token}/asr")
+async def transcribe_public_candidate_asr(
+    invite_token: str,
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+):
+    """Token-scoped server-side ASR endpoint for the standalone candidate AI interview room."""
+    session = db.query(InterviewSession).filter(InterviewSession.invite_token == invite_token).first()
+    if not session:
+        raise HTTPException(status_code=404, detail="面试邀请链接无效")
+    if session.status == "completed":
+        raise HTTPException(status_code=400, detail="本场面试已结束")
+    audio_bytes = await file.read()
+    res = transcribe_audio_bytes(
+        audio_bytes,
+        filename=file.filename or "speech.wav",
+        content_type=file.content_type or "audio/wav",
+    )
+    if not res.get("ok"):
+        raise HTTPException(status_code=400, detail=str(res.get("error") or "语音识别失败"))
+    return res
 
 
 # ============================================================

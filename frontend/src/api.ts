@@ -962,6 +962,35 @@ export const api = {
     }
   },
 
+  transcribePublicAudio: async (inviteToken: string, wavBlob: Blob): Promise<{ ok: boolean; text: string; model?: string }> => {
+    const fd = new FormData();
+    fd.append('file', wavBlob, 'speech.wav');
+    const res = await fetch(`/api/public/interview/${encodeURIComponent(inviteToken)}/asr`, {
+      method: 'POST',
+      body: fd,
+    });
+    if (!res.ok) {
+      let detail = '';
+      try {
+        const j = await res.json();
+        detail = j?.detail || j?.error_message || '';
+      } catch {
+        // ignore
+      }
+      throw new Error(detail || `语音转写失败 (${res.status})`);
+    }
+    return res.json();
+  },
+
+  transcribeAudio: async (wavBlob: Blob): Promise<{ ok: boolean; text: string; model?: string }> => {
+    const fd = new FormData();
+    fd.append('file', wavBlob, 'speech.wav');
+    return request<{ ok: boolean; text: string; model?: string }>('/api/asr/transcribe', {
+      method: 'POST',
+      body: fd,
+    });
+  },
+
   // Feishu Open API Direct Video Meeting Booking (Web UI <-> Feishu Calendar & VC)
   getFeishuMeetingSlots: (durationMinutes = 60, maxSlots = 4) =>
     request<{

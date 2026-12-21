@@ -11,6 +11,7 @@ import {
   VolumeX,
 } from 'lucide-react';
 import { api } from '../api';
+import { startWavMicRecording, type WavRecorderHandle } from '../utils/audioRecorder';
 
 interface PublicMessage {
   role: 'interviewer' | 'candidate';
@@ -46,9 +47,28 @@ export function CandidateInterviewPortal({ inviteToken }: { inviteToken: string 
   const [ttsEnabled, setTtsEnabled] = useState(true);
   const [isSpeaking, setIsSpeaking] = useState(false);
   const [isListening, setIsListening] = useState(false);
+  const [transcribing, setTranscribing] = useState(false);
+  const [micLevel, setMicLevel] = useState(0);
+  const [recordSec, setRecordSec] = useState(0);
   const audioRef = useRef<HTMLAudioElement | null>(null);
-  const recognitionRef = useRef<any>(null);
+  const recorderRef = useRef<WavRecorderHandle | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!isListening) {
+      setRecordSec(0);
+      return;
+    }
+    const timer = window.setInterval(() => setRecordSec((s) => s + 1), 1000);
+    return () => window.clearInterval(timer);
+  }, [isListening]);
+
+  useEffect(() => {
+    return () => {
+      recorderRef.current?.cancel();
+      recorderRef.current = null;
+    };
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -135,45 +155,72 @@ export function CandidateInterviewPortal({ inviteToken }: { inviteToken: string 
     }
   };
 
-  const toggleMic = () => {
-    const SpeechRec = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
-    if (!SpeechRec) {
-      setError('当前浏览器暂不支持麦克风语音转文字，请使用 Chrome / Edge 浏览器或直接打字作答。');
+  const stopAndTranscribeMic = async () => {
+    const rec = recorderRef.current;
+    if (!rec) {
+      setIsListening(false);
       return;
     }
+    recorderRef.current = null;
+    setIsListening(false);
+    setMicLevel(0);
+    setTranscribing(true);
+    setError('');
+    try {
+      const wav = await rec.stop();
+      if (wav.durationSec < 0.35) {
+        setError('录音时间太短，请点击麦克风说完一句话后再点停止。');
+        return;
+      }
+      if (wav.peakLevel < 0.002) {
+        setError('未检测到麦克风声音输入，请确认电脑麦克风未静音并已选中正确输入设备。');
+        return;
+      }
+      const res = await api.transcribePublicAudio(inviteToken, wav.blob);
+      const recognized = (res.text || '').trim();
+      if (!recognized) {
+        setError('未识别到清晰语音，请靠近麦克风重试或直接文字输入。');
+        return;
+      }
+      setInput((prev) => (prev ? `${prev} ${recognized}` : recognized));
+    } catch (err: any) {
+      setError(err?.message || '语音识别失败，请重试或直接文字作答。');
+    } finally {
+      setTranscribing(false);
+    }
+  };
+
+  const cancelMic = () => {
+    recorderRef.current?.cancel();
+    recorderRef.current = null;
+    setIsListening(false);
+    setMicLevel(0);
+  };
+
+  const toggleMic = async () => {
+    if (transcribing) return;
     if (isListening) {
-      recognitionRef.current?.stop();
-      setIsListening(false);
+      await stopAndTranscribeMic();
       return;
     }
     stopSpeech();
-    const rec = new SpeechRec();
-    rec.lang = 'zh-CN';
-    rec.continuous = true;
-    rec.interimResults = false;
-    rec.onstart = () => setIsListening(true);
-    rec.onresult = (ev: any) => {
-      let chunk = '';
-      for (let i = ev.resultIndex; i < ev.results.length; i++) {
-        if (ev.results[i].isFinal) {
-          chunk += ev.results[i][0].transcript;
-        }
-      }
-      if (chunk.trim()) {
-        setInput((prev) => (prev ? `${prev} ${chunk.trim()}` : chunk.trim()));
-      }
-    };
-    rec.onerror = () => setIsListening(false);
-    rec.onend = () => setIsListening(false);
-    recognitionRef.current = rec;
-    rec.start();
+    setError('');
+    try {
+      const handle = await startWavMicRecording({
+        onLevel: (lvl) => setMicLevel(lvl),
+      });
+      recorderRef.current = handle;
+      setIsListening(true);
+    } catch (err: any) {
+      setIsListening(false);
+      setError(err?.message || '无法启动麦克风，请检查浏览器麦克风权限。');
+    }
   };
 
   const handleSend = async () => {
-    if (!session || !input.trim() || sending || session.status === 'completed') return;
+    if (!session || !input.trim() || sending || transcribing || session.status === 'completed') return;
     if (isListening) {
-      recognitionRef.current?.stop();
-      setIsListening(false);
+      cancelMic();
     }
     const text = input.trim();
     setInput('');
@@ -436,18 +483,76 @@ export function CandidateInterviewPortal({ inviteToken }: { inviteToken: string 
       {session.status !== 'completed' && (
         <footer className="sticky bottom-0 border-t border-slate-200 bg-white px-4 py-3">
           <div className="mx-auto max-w-3xl">
+            {(isListening || transcribing) && (
+              <div className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-200 bg-rose-50/70 px-3 py-2 text-xs">
+                {isListening ? (
+                  <>
+                    <div className="flex items-center gap-2.5 text-rose-700">
+                      <span className="h-2.5 w-2.5 animate-pulse rounded-full bg-rose-500" />
+                      <span className="font-semibold">
+                        正在录音 {String(Math.floor(recordSec / 60)).padStart(2, '0')}:
+                        {String(recordSec % 60).padStart(2, '0')}
+                      </span>
+                      <div className="flex h-4 items-end gap-0.5" aria-label="麦克风实时音量">
+                        {[0.35, 0.65, 1, 0.75, 0.45].map((scale, i) => {
+                          const h = Math.max(3, Math.min(16, Math.round((micLevel / 100) * 16 * scale + 2)));
+                          return (
+                            <span
+                              key={i}
+                              style={{ height: `${h}px` }}
+                              className="w-1 rounded-full bg-rose-500 transition-all duration-75"
+                            />
+                          );
+                        })}
+                      </div>
+                      <span className="hidden text-[11px] text-rose-600/80 sm:inline">
+                        {micLevel > 4 ? '已检测到声音' : '请靠近麦克风说话…'}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={cancelMic}
+                        className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-50"
+                      >
+                        取消
+                      </button>
+                      <button
+                        type="button"
+                        onClick={stopAndTranscribeMic}
+                        className="rounded-lg bg-rose-600 px-3 py-1 text-[11px] font-semibold text-white hover:bg-rose-700"
+                      >
+                        说完 · 转成文字
+                      </button>
+                    </div>
+                  </>
+                ) : (
+                  <div className="flex items-center gap-2 text-brand-700">
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    <span className="font-medium">正在识别您的语音回答，请稍候…</span>
+                  </div>
+                )}
+              </div>
+            )}
             <div className="flex items-end gap-2">
               <button
                 type="button"
+                disabled={transcribing || sending}
                 onClick={toggleMic}
-                title={isListening ? '停止语音输入' : '点击麦克风语音回答'}
-                className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border transition ${
+                title={isListening ? '点击停止并转成文字' : '点击麦克风开始语音作答'}
+                className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border transition disabled:opacity-50 ${
                   isListening
-                    ? 'animate-pulse border-rose-400 bg-rose-50 text-rose-600'
+                    ? 'border-rose-400 bg-rose-50 text-rose-600 ring-2 ring-rose-200'
                     : 'border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100'
                 }`}
               >
-                {isListening ? <MicOff className="h-5 w-5" /> : <Mic className="h-5 w-5" />}
+                {transcribing ? (
+                  <Loader2 className="h-5 w-5 animate-spin text-brand-600" />
+                ) : isListening ? (
+                  <MicOff className="h-5 w-5" />
+                ) : (
+                  <Mic className="h-5 w-5" />
+                )}
               </button>
               <textarea
                 rows={2}
@@ -459,12 +564,18 @@ export function CandidateInterviewPortal({ inviteToken }: { inviteToken: string 
                     handleSend();
                   }
                 }}
-                placeholder={isListening ? '正在聆听您的语音回答…' : '像平时聊天一样自然输入回答，或点击左侧麦克风语音作答（Enter 发送，Shift+Enter 换行）'}
+                placeholder={
+                  isListening
+                    ? '正在录音中，说完点击「说完 · 转成文字」或再次点击麦克风按钮…'
+                    : transcribing
+                    ? '正在将您的语音转为文字…'
+                    : '像平时聊天一样自然输入回答，或点击左侧麦克风语音作答（Enter 发送，Shift+Enter 换行）'
+                }
                 className="flex-1 resize-none rounded-xl border border-slate-200 bg-slate-50/50 px-3.5 py-2.5 text-sm text-slate-800 outline-none focus:border-brand-500 focus:bg-white"
               />
               <button
                 type="button"
-                disabled={sending || !input.trim()}
+                disabled={sending || transcribing || !input.trim()}
                 onClick={handleSend}
                 className="inline-flex h-11 shrink-0 items-center gap-1.5 rounded-xl bg-brand-600 px-5 text-sm font-semibold text-white shadow-sm transition hover:bg-brand-700 disabled:opacity-40"
               >

@@ -3966,6 +3966,75 @@ def test_per_jd_hard_criteria_at_create_edit_feishu_card_and_agent(client: TestC
         assert "（）" not in sel_str
 
 
+def test_server_side_asr_endpoints_and_token_isolation(client: TestClient, monkeypatch):
+    """Verify server-side Speech-to-Text endpoints (`/api/asr/transcribe` and
+    `/api/public/interview/{invite_token}/asr`) replace Google-blocked browser speech recognition:
+    1. Rejects tiny/empty audio with clear 400 error.
+    2. Rejects invalid public invite token with 404.
+    3. Valid public token transcribes 16kHz WAV WITHOUT HR API key while `/api/asr/transcribe` enforces auth.
+    """
+    from backend.services import asr as asr_mod
+
+    # Seed candidate and generate an active invite token
+    cands = client.get("/api/candidates").json()["items"]
+    if not cands:
+        client.post("/api/demo/load-samples")
+        cands = client.get("/api/candidates").json()["items"]
+    inv = client.post(
+        "/api/interview/invites",
+        json={"candidate_id": cands[0]["id"], "notify_feishu_chat": False},
+    ).json()
+    token = inv["invite_token"]
+
+    # Fake live ASR gateway client
+    monkeypatch.setattr(settings, "demo_mode", False)
+    monkeypatch.setattr(settings, "llm_api_key", "sk-test-asr")
+    monkeypatch.setattr(settings, "asr_model", "workbuddy/workbuddy-transcribe")
+    monkeypatch.setattr(settings, "api_access_token", "hr-secret-asr-key")
+
+    class _FakeTranscriptions:
+        def create(self, *, model, file, language="zh"):
+            assert model == "workbuddy/workbuddy-transcribe"
+            assert file[0].endswith(".wav")
+            return SimpleNamespace(text="我过去三年负责多智能体编排与后端架构研发。")
+
+    monkeypatch.setattr(
+        asr_mod.llm_gateway,
+        "_build_client",
+        lambda: SimpleNamespace(audio=SimpleNamespace(transcriptions=_FakeTranscriptions())),
+    )
+
+    dummy_wav = b"RIFF" + b"\x00" * 400
+
+    # 1. HR endpoint enforces API auth
+    assert client.post("/api/asr/transcribe", files={"file": ("speech.wav", dummy_wav, "audio/wav")}).status_code == 401
+    r_hr = client.post(
+        "/api/asr/transcribe",
+        headers={"X-API-Key": "hr-secret-asr-key"},
+        files={"file": ("speech.wav", dummy_wav, "audio/wav")},
+    )
+    assert r_hr.status_code == 200
+    assert "多智能体编排" in r_hr.json()["text"]
+
+    # 2. Public invite endpoint rejects bad token (404) & tiny audio (400), succeeds WITHOUT X-API-Key on valid token!
+    assert (
+        client.post("/api/public/interview/bad_tok_xyz/asr", files={"file": ("speech.wav", dummy_wav, "audio/wav")}).status_code
+        == 404
+    )
+    assert (
+        client.post(f"/api/public/interview/{token}/asr", files={"file": ("speech.wav", b"tiny", "audio/wav")}).status_code
+        == 400
+    )
+    r_pub = client.post(
+        f"/api/public/interview/{token}/asr",
+        files={"file": ("speech.wav", dummy_wav, "audio/wav")},
+    )
+    assert r_pub.status_code == 200
+    assert r_pub.json()["ok"] is True
+    assert "多智能体编排" in r_pub.json()["text"]
+
+
+
 
 
 

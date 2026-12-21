@@ -49,6 +49,7 @@ FIELD_TO_ENV_KEY: dict[str, str] = {
     "feishu_calendar_id": "FEISHU_CALENDAR_ID",
     "talent_pool_ttl_days": "TALENT_POOL_TTL_DAYS",
     "enable_edge_tts": "ENABLE_EDGE_TTS",
+    "asr_model": "ASR_MODEL",
     "public_base_url": "PUBLIC_BASE_URL",
 }
 ALLOWED_PERSIST_ENV_KEYS: frozenset[str] = frozenset(FIELD_TO_ENV_KEY.values())
@@ -105,8 +106,9 @@ class Settings(BaseSettings):
     feishu_calendar_id: str = Field(default="", alias="FEISHU_CALENDAR_ID")
     talent_pool_ttl_days: int = Field(default=90, ge=7, le=365, alias="TALENT_POOL_TTL_DAYS")
 
-    # TTS
+    # TTS & ASR
     enable_edge_tts: bool = Field(default=True, alias="ENABLE_EDGE_TTS")
+    asr_model: str = Field(default="", alias="ASR_MODEL")
 
     # Server (safe local loopback by default)
     app_host: str = Field(default="127.0.0.1", alias="APP_HOST")

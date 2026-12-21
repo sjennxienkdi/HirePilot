@@ -18,6 +18,7 @@ import {
   MessageSquare,
 } from 'lucide-react';
 import { api } from '../api';
+import { startWavMicRecording, type WavRecorderHandle } from '../utils/audioRecorder';
 import type {
   CandidateItem,
   InterviewSessionItem,
@@ -77,11 +78,30 @@ export function InterviewView({
   const [ttsEnabled, setTtsEnabled] = useState(true);
   const [isSpeaking, setIsSpeaking] = useState(false);
   const [isListening, setIsListening] = useState(false);
+  const [transcribing, setTranscribing] = useState(false);
+  const [micLevel, setMicLevel] = useState(0);
+  const [recordSec, setRecordSec] = useState(0);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const ttsAbortRef = useRef<AbortController | null>(null);
   const speakTimerRef = useRef<number | null>(null);
-  const recognitionRef = useRef<any>(null);
+  const recorderRef = useRef<WavRecorderHandle | null>(null);
   const chatEndRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!isListening) {
+      setRecordSec(0);
+      return;
+    }
+    const timer = window.setInterval(() => setRecordSec((s) => s + 1), 1000);
+    return () => window.clearInterval(timer);
+  }, [isListening]);
+
+  useEffect(() => {
+    return () => {
+      recorderRef.current?.cancel();
+      recorderRef.current = null;
+    };
+  }, []);
 
   useEffect(() => {
     if (preselectedCandidate) {
@@ -191,36 +211,64 @@ export function InterviewView({
     }
   };
 
-  const toggleVoiceInput = () => {
-    const SpeechRecognition =
-      (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
-    if (!SpeechRecognition) {
-      onToast('当前浏览器不支持原生语音识别，请使用 Chrome/Edge 或直接文字输入', 'info');
-      return;
-    }
-    if (isListening && recognitionRef.current) {
-      recognitionRef.current.stop();
+  const stopAndTranscribeVoice = async () => {
+    const rec = recorderRef.current;
+    if (!rec) {
       setIsListening(false);
       return;
     }
-    const rec = new SpeechRecognition();
-    rec.lang = 'zh-CN';
-    rec.continuous = false;
-    rec.interimResults = false;
-    rec.onstart = () => setIsListening(true);
-    rec.onend = () => setIsListening(false);
-    rec.onerror = () => {
-      setIsListening(false);
-      onToast('语音识别未捕获到有效声音，请重试或改用文字输入', 'info');
-    };
-    rec.onresult = (event: any) => {
-      const text = event.results?.[0]?.[0]?.transcript || '';
+    recorderRef.current = null;
+    setIsListening(false);
+    setMicLevel(0);
+    setTranscribing(true);
+    try {
+      const wav = await rec.stop();
+      if (wav.durationSec < 0.35) {
+        onToast('录音时间太短，请说完再点击停止', 'info');
+        return;
+      }
+      if (wav.peakLevel < 0.002) {
+        onToast('未检测到麦克风声音输入，请确认麦克风未静音', 'error');
+        return;
+      }
+      const res = await api.transcribeAudio(wav.blob);
+      const text = (res.text || '').trim();
       if (text) {
         setInputMsg((prev) => (prev ? `${prev} ${text}` : text));
+      } else {
+        onToast('未识别到清晰语音，请重试或改用文字输入', 'info');
       }
-    };
-    recognitionRef.current = rec;
-    rec.start();
+    } catch (err: any) {
+      onToast(err?.message || '语音识别失败，请重试或改用文字输入', 'error');
+    } finally {
+      setTranscribing(false);
+    }
+  };
+
+  const cancelVoiceInput = () => {
+    recorderRef.current?.cancel();
+    recorderRef.current = null;
+    setIsListening(false);
+    setMicLevel(0);
+  };
+
+  const toggleVoiceInput = async () => {
+    if (transcribing) return;
+    if (isListening) {
+      await stopAndTranscribeVoice();
+      return;
+    }
+    stopSpeaking();
+    try {
+      const handle = await startWavMicRecording({
+        onLevel: (lvl) => setMicLevel(lvl),
+      });
+      recorderRef.current = handle;
+      setIsListening(true);
+    } catch (err: any) {
+      setIsListening(false);
+      onToast(err?.message || '无法启动麦克风录音，请检查浏览器权限', 'error');
+    }
   };
 
   const handleStartSession = async () => {
@@ -838,18 +886,73 @@ export function InterviewView({
                       </div>
                     )}
 
+                  {(isListening || transcribing) && (
+                    <div className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-200 bg-rose-50/70 px-3 py-1.5 text-xs">
+                      {isListening ? (
+                        <>
+                          <div className="flex items-center gap-2 text-rose-700">
+                            <span className="h-2 w-2 animate-pulse rounded-full bg-rose-500" />
+                            <span className="font-semibold">
+                              录音中 {String(Math.floor(recordSec / 60)).padStart(2, '0')}:
+                              {String(recordSec % 60).padStart(2, '0')}
+                            </span>
+                            <div className="flex h-3.5 items-end gap-0.5">
+                              {[0.35, 0.65, 1, 0.75, 0.45].map((scale, i) => {
+                                const h = Math.max(3, Math.min(14, Math.round((micLevel / 100) * 14 * scale + 2)));
+                                return (
+                                  <span
+                                    key={i}
+                                    style={{ height: `${h}px` }}
+                                    className="w-1 rounded-full bg-rose-500 transition-all duration-75"
+                                  />
+                                );
+                              })}
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={cancelVoiceInput}
+                              className="rounded-md border border-slate-200 bg-white px-2 py-0.5 text-[11px] text-slate-600 hover:bg-slate-50"
+                            >
+                              取消
+                            </button>
+                            <button
+                              type="button"
+                              onClick={stopAndTranscribeVoice}
+                              className="rounded-md bg-rose-600 px-2.5 py-0.5 text-[11px] font-semibold text-white hover:bg-rose-700"
+                            >
+                              说完 · 转文字
+                            </button>
+                          </div>
+                        </>
+                      ) : (
+                        <div className="flex items-center gap-1.5 text-brand-700">
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          <span>正在识别语音…</span>
+                        </div>
+                      )}
+                    </div>
+                  )}
                   <form onSubmit={handleSend} className="flex items-end gap-2">
                     <button
                       type="button"
+                      disabled={transcribing || sending}
                       onClick={toggleVoiceInput}
-                      title="语音输入回答 (Web Speech STT)"
-                      className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border transition ${
+                      title={isListening ? '点击停止并转成文字' : '点击麦克风语音作答（服务端 ASR）'}
+                      className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border transition disabled:opacity-50 ${
                         isListening
-                          ? 'animate-pulse border-rose-400 bg-rose-50 text-rose-600'
+                          ? 'border-rose-400 bg-rose-50 text-rose-600 ring-2 ring-rose-200'
                           : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-100'
                       }`}
                     >
-                      {isListening ? <MicOff className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
+                      {transcribing ? (
+                        <Loader2 className="h-4 w-4 animate-spin text-brand-600" />
+                      ) : isListening ? (
+                        <MicOff className="h-4 w-4" />
+                      ) : (
+                        <Mic className="h-4 w-4" />
+                      )}
                     </button>
                     <textarea
                       rows={2}
