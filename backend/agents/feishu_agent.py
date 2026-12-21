@@ -2058,16 +2058,17 @@ def _execute_tool(
             chat_id=chat_id,
         )
         remember_chat_context(chat_key, jd_id=jd.id, jd_title=jd.title, card_type="jd_created")
+        push_ok = getattr(log, "status", "success") == "success"
         return {
-            "ok": log.status == "success",
-            "mode": log.mode,
+            "ok": push_ok,
+            "mode": getattr(log, "mode", mode),
             "jd_id": jd.id,
             "jd_title": jd.title,
-            "card_pushed": log.status == "success",
-            "message_id": log.external_id,
+            "card_pushed": push_ok,
+            "message_id": getattr(log, "external_id", ""),
             "message": (
                 f"已将岗位「{jd.title}」的硬性初筛门槛下拉表单卡片重新推送到当前会话，你可以直接在卡片里逐项勾选保存！"
-                if log.status == "success"
+                if push_ok
                 else f"推送岗位「{jd.title}」卡片失败，请直接回复门槛要求（如：本科+、1年+、必备Python）由我帮你保存。"
             ),
         }
@@ -2214,7 +2215,7 @@ def _execute_tool(
             payload=card,
             chat_id=chat_id,
         )
-        card_pushed_ok = jd_card_log.status == "success"
+        card_pushed_ok = getattr(jd_card_log, "status", "success") == "success"
         remember_chat_context(chat_key, jd_id=jd.id, jd_title=jd.title, card_type="jd_created")
         return {
             "ok": True,
