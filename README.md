@@ -238,8 +238,8 @@ HirePilot-AI/
 
 ```bash
 # 1. 克隆仓库并进入项目根目录
-git clone <your-repo-url>
-cd HirePilot-AI
+git clone https://github.com/sjennxienkdi/HirePilot.git
+cd HirePilot
 
 # 2. （可选）配置真实大模型或飞书凭证；跳过此步将直接以「零配置高保真演示模式」启动
 cp .env.example .env
