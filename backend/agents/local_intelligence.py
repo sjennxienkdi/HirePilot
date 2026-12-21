@@ -1887,6 +1887,7 @@ def demo_interviewer_reply(
     turn_index: int,
     max_turns: int = 11,
     already_asked: list[str] | None = None,
+    already_asked_topics: list[str] | None = None,
     workbook_question: dict[str, Any] | None = None,
     custom_closing_count: int = 0,
     effective_turn: int | None = None,
@@ -2093,8 +2094,12 @@ def demo_interviewer_reply(
             already_asked=already_asked,
             skill_offset=max(0, skill_idx - 1),
         )
-        # With rotated skills + already_asked filtering, index 0 is the freshest hit for the current JD skill!
-        q_title, q_body, q_hints = jd_skill_qs[0] if (already_asked and jd_skill_qs) else jd_skill_qs[(skill_idx - 1) % len(jd_skill_qs)]
+        asked_topic_set = {t.strip() for t in (already_asked_topics or []) if t and t.strip()}
+        unasked_qs = [item for item in jd_skill_qs if item[0] not in asked_topic_set]
+        if unasked_qs:
+            q_title, q_body, q_hints = unasked_qs[0]
+        else:
+            q_title, q_body, q_hints = jd_skill_qs[(skill_idx - 1) % len(jd_skill_qs)]
         if skill_idx == 1:
             intro = (
                 "好呀，这个项目的业务和技术细节我了解得很清楚了！接下来帮技术团队顺便聊几道岗位 JD 里的必备技能问答，轻松答就行——"
@@ -2303,3 +2308,183 @@ def demo_generate_report(
             "如涉及跨部门落地，可邀请业务/产品同事参与交流，评估双方沟通同频度与合作预期。",
         ],
     )
+
+
+def demo_generate_second_round_questions(
+    jd: ParsedJD,
+    resume: ParsedResume,
+    report: dict[str, Any],
+    transcript: list[dict[str, Any]],
+) -> QuestionSetOutput:
+    """Deterministic Demo generator for 10 tailored 2nd-round human interviewer questions based on 1st-round AI interview."""
+    from backend.services.question_bank import retrieve_jd_skill_set, select_diverse_jd_skills
+
+    top_proj = resume.projects[0].name if resume.projects else "最近核心项目"
+    risks = [str(r) for r in (report.get("potential_risks") or []) if str(r).strip()]
+    suggestions = [str(s) for s in (report.get("next_round_suggestions") or []) if str(s).strip()]
+    anomalies = [
+        m for m in transcript if m.get("role") == "interviewer" and m.get("strategy_used") == "clarify_anomaly"
+    ]
+    already_asked = [str(m.get("content") or "") for m in transcript if m.get("role") == "interviewer"]
+    diverse_skills = select_diverse_jd_skills(
+        [*(jd.must_have_skills or []), *(jd.nice_to_have_skills or []), *(resume.skills or [])[:6]],
+        jd.domain_keywords or [],
+        limit=6,
+    )
+    bank_hits = retrieve_jd_skill_set(
+        must_have_skills=diverse_skills,
+        domain_keywords=jd.domain_keywords or [],
+        already_asked=already_asked,
+        prefer_difficulty="进阶",
+        top_k=4,
+    )
+
+    risk1 = risks[0][:42] if risks else "一轮 AI 初面未充分展开工程规模与容错边界"
+    risk2 = risks[1][:42] if len(risks) > 1 else f"与「{jd.title}」核心业务场景的迁移适配深度"
+    sug1 = suggestions[0][:48] if suggestions else f"结合「{jd.title}」核心架构权衡做实战深挖"
+    anomaly_anchor = (
+        f"AI初面第{anomalies[0].get('turn', 1)}轮异常核实：{str(anomalies[0].get('anomaly_evidence') or '')[:32]}"
+        if anomalies
+        else f"AI初面潜在风险：{risk1}"
+    )
+
+    sk_a = diverse_skills[0] if diverse_skills else "系统架构"
+    sk_b = diverse_skills[1] if len(diverse_skills) > 1 else "高可用与容错"
+    sk_c = diverse_skills[2] if len(diverse_skills) > 2 else "性能优化"
+
+    qs: list[InterviewQuestion] = [
+        InterviewQuestion(
+            id=1,
+            category="项目核验",
+            difficulty="进阶",
+            question=f"一轮初面你聊到了「{top_proj}」的主链路，二面想进一步拆解：如果流量放大 10 倍且上游接口出现超时抖动，你会如何重构该架构的并发与隔离边界？",
+            competency_focus="核心项目高并发架构演进与边界思考",
+            resume_anchor=f"AI初面项目亮点拔高 · 围绕「{top_proj}」进阶深挖",
+            expected_good_answer="能拆解瓶颈点，提出队列削峰、超时熔断、状态持久化与可观测指标设计，并说明改动成本。",
+            scoring_rubric="5分：方案系统完整且能量化瓶颈与权衡；3分：提到常见高可用手段但缺少取舍；1分：仅停留在单机或空泛口号。",
+            follow_up_hint="追问降级策略如何保证数据一致性与幂等重试。",
+        ),
+        InterviewQuestion(
+            id=2,
+            category="风险排查",
+            difficulty="专家",
+            question=f"结合一轮初面提到的待关注点（{risk1}），请你举一个真实线上排查复杂故障的例子，说明从现象定位到根因修复与预防机制落地的完整过程。",
+            competency_focus="复杂故障排查深度与工程严谨性",
+            resume_anchor=anomaly_anchor,
+            expected_good_answer="讲清告警指标、日志/Trace 定位路径、止血动作、根因修复以及后续自动化回归防呆。",
+            scoring_rubric="5分：定位链路清晰且沉淀了防复发机制；3分：能解决个案但缺少体系沉淀；1分：归因模糊或回避细节。",
+            follow_up_hint="追问当时如果线上不可复现，是如何构造最小复现用例的。",
+        ),
+        InterviewQuestion(
+            id=3,
+            category="系统设计",
+            difficulty="专家",
+            question=f"贴合我们「{jd.title}」真实场景，如果要从零设计一套可审计、可回放、支持人工介入兜底的生产级方案，核心数据模型与状态机你会怎么设计？",
+            competency_focus="岗位核心场景端到端系统设计能力",
+            resume_anchor=f"AI初面复试建议：{sug1}",
+            expected_good_answer="清晰给出状态流转图、幂等键、失败重试与人工审批接管点、以及端到端监控指标。",
+            scoring_rubric="5分：抽象优雅、容错和业务闭环兼顾；3分：主链路合理但异常处理偏薄；1分：停留在概念拼凑。",
+            follow_up_hint="追问多版本策略灰度上线与回滚怎么控风险。",
+        ),
+        InterviewQuestion(
+            id=4,
+            category="业务场景",
+            difficulty="进阶",
+            question=f"针对一轮初面识别的业务迁移点（{risk2}），如果入职前 30 天要帮研发或职能团队落地一个高价值 AI 提效工具，你会如何拆解需求优先级并定义验收指标？",
+            competency_focus="跨领域业务迁移与 MVP 落地判断力",
+            resume_anchor=f"AI初面待核实风险：{risk2}",
+            expected_good_answer="按高频痛点、容错成本和量化 ROI 排优先级，定义准确率/耗时压缩/留存等硬指标并快速迭代。",
+            scoring_rubric="5分：商业与技术视角兼备、指标可落地；3分：思路合理但偏纯技术视角；1分：缺乏用户与交付意识。",
+            follow_up_hint="追问当业务方提出不合理预期时如何对齐边界。",
+        ),
+    ]
+
+    # Inject up to 3 fresh RAG bank questions (进阶/专家) not asked in Round 1!
+    for idx, hit in enumerate(bank_hits[:3], start=5):
+        sk_tag = hit.get("matched_skill") or (hit.get("tags") or [sk_a])[0]
+        q_raw = str(hit.get("question") or "").strip()
+        qs.append(
+            InterviewQuestion(
+                id=idx,
+                category="技术深挖" if idx % 2 == 1 else "系统设计",
+                difficulty="进阶" if idx < 7 else "专家",
+                question=q_raw if q_raw else f"结合真实生产实践，深入谈谈你在「{sk_tag}」上的核心原理理解与常见踩坑优化。",
+                competency_focus=f"{sk_tag} 进阶原理与实战权衡（真题库 RAG）",
+                resume_anchor=f"AI初面未覆盖/待拔高技能 · RAG 真题库检索（{sk_tag}）",
+                expected_good_answer=str(hit.get("reference_summary") or hit.get("answer_thoughts") or "讲清核心原理、边界条件与线上实战取舍。")[:120],
+                scoring_rubric="5分：原理透彻且能结合线上案例讲清权衡；3分：概念准确但缺少深层边界分析；1分：仅停留在 API 调用层面。",
+                follow_up_hint="追问在资源受限或高并发场景下的替代方案对比。",
+            )
+        )
+
+    fallback_extra = [
+        (
+            "技术深挖",
+            "进阶",
+            f"围绕「{sk_a}」与「{sk_b}」，在实际工程中你是如何平衡推理/响应延迟、输出确定性与成本开销这三个互斥目标的？",
+            f"{sk_a}/{sk_b} 性能、确定性与成本三角权衡",
+            f"AI初面技术深挖延伸 · 结合 JD 核心栈 {sk_a}/{sk_b}",
+            "能结合缓存、模型路由、并行化、Prompt 精简和确定性代码护栏给出可量化收益。",
+            "5分：有真实指标与多手段组合策略；3分：能说出 1-2 个常规优化点；1分：缺乏工程成本意识。",
+            "追问做过最有效的一次延迟优化前后的数据对比。",
+        ),
+        (
+            "技术深挖",
+            "专家",
+            f"针对「{sk_c}」相关的线上质量治理，你会如何构建自动化评测集与防回归机制，确保迭代 Prompt 或升级依赖后不会偷偷退化？",
+            "工程评测体系与防回归治理能力",
+            f"AI初面未充分覆盖 · 生产级可维护性深挖（{sk_c}）",
+            "提出黄金测试集、Badcase 闭环沉淀、离线+在线指标对齐及 CI 门禁校验。",
+            "5分：建立完整评测飞轮与门禁标准；3分：仅靠人工抽检或少量样例；1分：无评测概念。",
+            "追问线上 Badcase 怎么高效回流变成回归用例。",
+        ),
+        (
+            "风险排查",
+            "进阶",
+            "当外部模型接口出现幻觉输出、格式错乱或上游服务不稳定时，你在代码层和产品交互层分别会设哪些确定性兜底防线？",
+            "AI 系统鲁棒性与确定性 Harness 意识",
+            "AI初面能力延伸 · 生产级反幻觉与降级兜底",
+            "Schema 强校验自愈重试、原文溯源、限流熔断、友好降级提示与人工接管机制。",
+            "5分：架构层与体验层兜底兼备；3分：只做简单 try/except 重试；1分：默认上游永远可靠。",
+            "追问重试机制如何避免触发重复写入副作用。",
+        ),
+        (
+            "项目核验",
+            "进阶",
+            f"回顾「{top_proj}」中你做过最艰难的一次技术选型取舍：当时备选方案是什么，最终拍板依据和事后复盘有哪些反思？",
+            "架构决策成熟度与复盘成长力",
+            f"AI初面项目深度复核 · 「{top_proj}」关键选型推演",
+            "能客观对比备选方案利弊、明确约束条件，并坦诚指出事后看来可优化的设计。",
+            "5分：权衡有理有据且复盘深刻；3分：描述结果但缺少备选对比；1分：人云亦云无独立判断。",
+            "追问如果现在从头重做该项目，哪一块最先重构。",
+        ),
+        (
+            "行为与STAR",
+            "基础",
+            "进入团队后，如果发现研发同事或业务方对 AI 工具存在不信任或抵触心理，你会怎样推进试点落地并拿到第一批口碑？",
+            "跨部门推动力、同理心与真实落地韧性",
+            "AI初面协作意向延伸 · 团队融合与推进方式复核",
+            "从最痛的小切口切入、让结果透明可验证、快速收集一线反馈迭代，用实际省时数据赢信任。",
+            "5分：方法务实且有同理心、有成功先例；3分：思路正向但偏理想化；1分：单打独斗忽视业务感受。",
+            "追问过去跨团队推进阻力最大的一次怎么破局。",
+        ),
+    ]
+    for cat, diff, qtxt, focus, anchor, good, rub, hint in fallback_extra:
+        if len(qs) >= 10:
+            break
+        qs.append(
+            InterviewQuestion(
+                id=len(qs) + 1,
+                category=cat,  # type: ignore[arg-type]
+                difficulty=diff,  # type: ignore[arg-type]
+                question=qtxt,
+                competency_focus=focus,
+                resume_anchor=anchor,
+                expected_good_answer=good,
+                scoring_rubric=rub,
+                follow_up_hint=hint,
+            )
+        )
+
+    return QuestionSetOutput(questions=qs[:10])
+

@@ -560,6 +560,16 @@ export const api = {
   getInterviewSession: (sessionId: string) =>
     request<{ session: InterviewSessionItem }>(`/api/interview/sessions/${encodeURIComponent(sessionId)}`),
 
+  generateSecondRoundQuestions: (sessionId: string) =>
+    request<{
+      ok: boolean;
+      question_count: number;
+      second_round_questions: any[];
+      session: InterviewSessionItem;
+    }>(`/api/interview/sessions/${encodeURIComponent(sessionId)}/second-round-questions`, {
+      method: 'POST',
+    }),
+
   quickUploadStartInterview: (payload: {
     jdText: string;
     jdFile?: File | null;

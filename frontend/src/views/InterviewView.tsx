@@ -91,6 +91,8 @@ export function InterviewView({
   const [pushingFeishu, setPushingFeishu] = useState(false);
   const [exportingTranscript, setExportingTranscript] = useState(false);
   const [creatingTranscriptDoc, setCreatingTranscriptDoc] = useState(false);
+  const [generatingRound2, setGeneratingRound2] = useState(false);
+  const [showRound2Questions, setShowRound2Questions] = useState(true);
   const [showFullTranscript, setShowFullTranscript] = useState(false);
   const [copiedField, setCopiedField] = useState<'' | 'url' | 'script'>('');
 
@@ -374,6 +376,22 @@ export function InterviewView({
       onToast(err.message || '生成飞书文字稿云文档失败', 'error');
     } finally {
       setCreatingTranscriptDoc(false);
+    }
+  };
+
+  const handleGenerateRound2Questions = async () => {
+    if (!activeSession || generatingRound2) return;
+    setGeneratingRound2(true);
+    try {
+      const res = await api.generateSecondRoundQuestions(activeSession.id);
+      if (res.session) setActiveSession(res.session);
+      setShowRound2Questions(true);
+      await onRefresh();
+      onToast(`已基于一轮 AI 初面表现定向生成 ${res.question_count} 道真人复试推荐题！`, 'success');
+    } catch (err: any) {
+      onToast(err.message || '生成复试推荐题失败', 'error');
+    } finally {
+      setGeneratingRound2(false);
     }
   };
 
@@ -1205,6 +1223,119 @@ export function InterviewView({
                       </ol>
                     </div>
                   </div>
+                </div>
+
+                {/* AI-Generated 2nd-Round Human Interview Questions tailored to Round-1 AI Interview */}
+                <div className="mt-5 overflow-hidden rounded-2xl border border-indigo-200/80 bg-gradient-to-br from-indigo-50/50 via-white to-brand-50/30">
+                  <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5">
+                    <button
+                      type="button"
+                      onClick={() => setShowRound2Questions((v) => !v)}
+                      className="flex flex-wrap items-center gap-2 text-left"
+                    >
+                      <Sparkles className="h-4 w-4 text-indigo-600" />
+                      <span className="text-xs font-bold text-slate-900">
+                        AI 基于一轮初面生成的真人复试建议面试题（{activeSession.second_round_questions?.length || 0} 道）
+                      </span>
+                      <span className="rounded-full bg-indigo-100/80 px-2 py-0.5 text-[10px] font-semibold text-indigo-700">
+                        避开一轮已问基础题 · 直击短板与进阶深挖
+                      </span>
+                    </button>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={handleGenerateRound2Questions}
+                        disabled={generatingRound2}
+                        className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3 py-1.5 text-[11px] font-semibold text-white shadow-sm transition hover:bg-indigo-700 disabled:opacity-50"
+                      >
+                        {generatingRound2 ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Sparkles className="h-3.5 w-3.5" />
+                        )}
+                        {activeSession.second_round_questions && activeSession.second_round_questions.length > 0
+                          ? '重新生成复试题'
+                          : '生成 10 道真人复试推荐题'}
+                      </button>
+                      {activeSession.second_round_questions && activeSession.second_round_questions.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setShowRound2Questions((v) => !v)}
+                          className="inline-flex items-center gap-1 text-xs font-semibold text-indigo-700 hover:underline"
+                        >
+                          {showRound2Questions ? '收起' : '展开'}
+                          {showRound2Questions ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {activeSession.second_round_questions && activeSession.second_round_questions.length > 0 ? (
+                    showRound2Questions && (
+                      <div className="max-h-[460px] space-y-2.5 overflow-y-auto border-t border-indigo-100 bg-white/90 p-4 text-xs">
+                        {activeSession.second_round_questions.map((q) => (
+                          <div
+                            key={q.id}
+                            className="rounded-xl border border-slate-200/80 bg-slate-50/50 p-3.5 transition hover:border-indigo-200 hover:bg-white"
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="rounded-md bg-indigo-600 px-1.5 py-0.5 text-[10px] font-bold text-white">
+                                  复试 Q{q.id}
+                                </span>
+                                <span className="rounded-md bg-slate-200/80 px-2 py-0.5 text-[10px] font-semibold text-slate-700">
+                                  {q.category}
+                                </span>
+                                <span
+                                  className={`rounded-md px-2 py-0.5 text-[10px] font-semibold ${
+                                    q.difficulty === '专家'
+                                      ? 'bg-rose-100 text-rose-700'
+                                      : q.difficulty === '进阶'
+                                      ? 'bg-amber-100 text-amber-800'
+                                      : 'bg-emerald-100 text-emerald-700'
+                                  }`}
+                                >
+                                  {q.difficulty}
+                                </span>
+                              </div>
+                              {q.resume_anchor && (
+                                <span className="rounded-md bg-indigo-50 px-2 py-0.5 text-[10px] font-medium text-indigo-700">
+                                  📌 {q.resume_anchor}
+                                </span>
+                              )}
+                            </div>
+                            <p className="mt-2 text-[13px] font-semibold leading-relaxed text-slate-900">
+                              {q.question}
+                            </p>
+                            <div className="mt-2 grid grid-cols-1 gap-1.5 text-[11px] text-slate-600 sm:grid-cols-2">
+                              <p>
+                                <strong className="text-slate-800">核心考察点：</strong>
+                                {q.competency_focus}
+                              </p>
+                              <p>
+                                <strong className="text-slate-800">顺势追问：</strong>
+                                {q.follow_up_hint}
+                              </p>
+                              <p className="sm:col-span-2">
+                                <strong className="text-slate-800">高分回答要点：</strong>
+                                {q.expected_good_answer}
+                              </p>
+                              <p className="sm:col-span-2 rounded-lg bg-slate-100/80 px-2.5 py-1.5 text-slate-700">
+                                <strong className="text-slate-900">复试评分标准：</strong>
+                                {q.scoring_rubric}
+                              </p>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )
+                  ) : (
+                    <div className="border-t border-indigo-100 bg-white/70 px-4 py-3 text-xs text-slate-500">
+                      {hasCompleteInterviewReport
+                        ? '当一轮 AI 初面推荐进入真人复试时，系统会自动结合初面暴露短板与 RAG 真题库生成 10 道复试深挖题；也可随时点击右上角按钮立即生成。'
+                        : '待完成完整轮次初面并推荐进入复试后，将自动生成 10 道面向真人复试官的定向深挖题。'}
+                    </div>
+                  )}
                 </div>
 
                 {/* Complete Verbatim Interview Transcript Accordion */}

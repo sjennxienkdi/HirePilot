@@ -31,6 +31,7 @@ from backend.agents.local_intelligence import (
     compute_interview_blueprint,
     demo_analyze_answer,
     demo_generate_report,
+    demo_generate_second_round_questions,
     demo_interviewer_reply,
     demo_opening_turn,
     plan_next_question_stage,
@@ -43,6 +44,7 @@ from backend.models.schemas import (
     InterviewTurnResponse,
     ParsedJD,
     ParsedResume,
+    QuestionSetOutput,
 )
 from backend.prompts.templates import INTERVIEWER_PERSONAS, PROMPTS
 from backend.services.question_bank import (
@@ -464,8 +466,18 @@ def _node_generate_reply(state: InterviewTurnState) -> InterviewTurnState:
         jd.domain_keywords or [],
         limit=8,
     )
+    for _pad_skill in ("Prompt 工程与防幻觉", "数据库与缓存选型", "系统设计与工程实践", "容器化与线上排障"):
+        if len(jd_core_points) >= 4:
+            break
+        if _pad_skill not in jd_core_points:
+            jd_core_points.append(_pad_skill)
     already_asked_skill_texts = [
         m.get("content", "")
+        for m in transcript
+        if m.get("role") == "interviewer" and m.get("strategy_used") == "tech_basics"
+    ]
+    already_asked_skill_topics = [
+        str(m.get("topic_covered") or "").strip()
         for m in transcript
         if m.get("role") == "interviewer" and m.get("strategy_used") == "tech_basics"
     ]
@@ -665,6 +677,7 @@ def _node_generate_reply(state: InterviewTurnState) -> InterviewTurnState:
             turn_index=turn_index,
             max_turns=max_turns,
             already_asked=already_asked_skill_texts,
+            already_asked_topics=already_asked_skill_topics,
             workbook_question=selected_wb_q,
             custom_closing_count=custom_closing_cnt,
             effective_turn=effective_turn,
@@ -896,3 +909,85 @@ def _apply_interview_evidence_guardrail(
             "potential_risks": [coverage_risk],
         }
     )
+
+
+def should_generate_second_round_questions(report: dict[str, Any] | InterviewEvaluationReport | None) -> bool:
+    """Return True when Round-1 AI interview has complete evidence and recommends moving forward to human 2nd-round interview."""
+    if not report:
+        return False
+    rep = report.model_dump() if isinstance(report, InterviewEvaluationReport) else dict(report)
+    if rep.get("coverage_status") != "complete":
+        return False
+    rec = str(rep.get("hiring_recommendation") or "").strip()
+    if not rec or "暂不推荐" in rec or "不建议" in rec or "淘汰" in rec:
+        return False
+    return True
+
+
+def generate_second_round_questions_from_interview(
+    *,
+    jd: ParsedJD,
+    resume: ParsedResume,
+    report: dict[str, Any] | InterviewEvaluationReport,
+    transcript: list[dict[str, Any]],
+    calibration_memory: str = "",
+) -> tuple[list[dict[str, Any]], HarnessStepTrace]:
+    """Generate 10 targeted 2nd-round human interviewer questions grounded in Round-1 AI interview outcomes + RAG bank."""
+    rep_dict = report.model_dump() if isinstance(report, InterviewEvaluationReport) else dict(report)
+    already_asked = [str(m.get("content") or "") for m in transcript if m.get("role") == "interviewer"]
+    diverse_skills = select_diverse_jd_skills(
+        [*(jd.must_have_skills or []), *(jd.nice_to_have_skills or []), *(resume.skills or [])[:6]],
+        jd.domain_keywords or [],
+        limit=8,
+    )
+    bank_hits = retrieve_jd_skill_set(
+        must_have_skills=diverse_skills,
+        domain_keywords=jd.domain_keywords or [],
+        already_asked=already_asked,
+        prefer_difficulty="进阶",
+        top_k=5,
+    )
+    bank_block = format_bank_references_for_prompt(bank_hits, include_rubric=True)
+
+    rep_digest = {
+        "overall_score": rep_dict.get("overall_score"),
+        "hiring_recommendation": rep_dict.get("hiring_recommendation"),
+        "executive_summary": rep_dict.get("executive_summary"),
+        "dimensions": [
+            {"dimension": d.get("dimension"), "score": d.get("score"), "comment": d.get("comment")}
+            for d in (rep_dict.get("dimensions") or [])
+        ],
+        "highlights": rep_dict.get("highlights") or [],
+        "potential_risks": rep_dict.get("potential_risks") or [],
+        "next_round_suggestions": rep_dict.get("next_round_suggestions") or [],
+    }
+    user_prompt = (
+        f"<job_description>{json.dumps(jd.model_dump(), ensure_ascii=False)}</job_description>\n\n"
+        f"<candidate_resume>{json.dumps(resume.model_dump(), ensure_ascii=False)}</candidate_resume>\n\n"
+        f"<ai_first_round_report>{json.dumps(rep_digest, ensure_ascii=False)}</ai_first_round_report>\n\n"
+        f"<ai_first_round_transcript>\n{_format_transcript(transcript, limit=36)}\n</ai_first_round_transcript>\n\n"
+        + (f"{bank_block}\n\n" if bank_block else "")
+        + (f"{calibration_memory}\n\n" if calibration_memory else "")
+        + "请基于以上一轮 AI 初面真实问答、短板风险与复试建议，为下一轮真人复试面试官生成 10 道高含金量定制复试深挖题（严禁重复一轮已问透的基础题）。"
+    )
+    q_output, trace = llm_gateway.invoke_structured(
+        node_name="second_round_question_generator",
+        schema_cls=QuestionSetOutput,
+        system_prompt=PROMPTS["second_round_question_generator"]["system"],
+        user_prompt=user_prompt,
+        demo_builder=lambda: demo_generate_second_round_questions(jd, resume, rep_dict, transcript),
+        temperature=0.35,
+    )
+    questions = []
+    for idx, q in enumerate(q_output.questions, start=1):
+        d = q.model_dump()
+        d["id"] = idx
+        d["source"] = "ai_round2"
+        d["must_ask"] = False
+        questions.append(d)
+    trace = trace.model_copy(
+        update={
+            "detail": f"基于一轮 AI 初面表现定向生成 {len(questions)} 道真人复试推荐题（已避开初面已问基础题 · 融合真题库 RAG）"
+        }
+    )
+    return questions, trace

@@ -4725,6 +4725,66 @@ def test_fast_feishu_two_phase_screening_cache_and_pending_card(client: TestClie
         assert any(q.get("source") == "ai" for q in final_qs)
 
 
+def test_second_round_questions_generated_from_round1_ai_interview(client: TestClient):
+    """When Round-1 AI interview completes with a recommending decision, verify 10 targeted 2nd-round human interviewer questions
+    are automatically generated (citing Round-1 evidence/risks + RAG bank), exposed via API, and embedded in the transcript Markdown & Feishu card."""
+    from backend.core.database import SessionLocal
+    from backend.models.orm import Candidate, InterviewSession, JobDescription
+    from backend.services.feishu import build_interview_report_card
+
+    jds = client.get("/api/jds").json()["items"]
+    cands = client.get("/api/candidates").json()["items"]
+    if not jds or not cands:
+        client.post("/api/demo/load-samples")
+        cands = client.get("/api/candidates").json()["items"]
+    cand = cands[0]
+
+    r_start = client.post(
+        "/api/interview/sessions",
+        json={"jd_id": cand["jd_id"], "candidate_id": cand["id"], "persona_id": "warm_hr", "max_turns": 4},
+    )
+    assert r_start.status_code == 200
+    sid = r_start.json()["session"]["id"]
+
+    # Complete 4 substantive turns -> auto wrap_up + report + 10 targeted 2nd-round questions!
+    for i in range(1, 5):
+        r = client.post(
+            f"/api/interview/sessions/{sid}/message",
+            json={
+                "message": (
+                    f"第{i}轮详细作答：我在核心 AI Agent 平台项目里主导了 LangGraph 状态图编排、Pydantic 强校验与 MCP 工具网关设计，"
+                    f"把端到端处理耗时压缩了 70%，并且落地了全链路 Trace 与降级兜底机制。"
+                )
+            },
+        )
+        assert r.status_code == 200
+    sess = r.json()["session"]
+    assert sess["status"] == "completed"
+    assert sess["report"]["coverage_status"] == "complete"
+    r2_qs = sess.get("second_round_questions") or []
+    assert len(r2_qs) >= 10
+    assert all(q.get("resume_anchor") and q.get("scoring_rubric") and q.get("competency_focus") for q in r2_qs)
+    assert any(t.get("node") == "second_round_question_generator" for t in sess.get("harness_trace", []))
+
+    # Transcript Markdown & Feishu Report Card both include the 2nd-round question bank
+    tx_md = client.get(f"/api/interview/sessions/{sid}/transcript.md").text
+    assert "真人复试建议面试题" in tx_md
+    assert "复试 Q1." in tx_md
+
+    with SessionLocal() as db:
+        s_orm = db.query(InterviewSession).filter(InterviewSession.id == sid).first()
+        c_orm = db.query(Candidate).filter(Candidate.id == cand["id"]).first()
+        j_orm = db.query(JobDescription).filter(JobDescription.id == cand["jd_id"]).first()
+        card = build_interview_report_card(s_orm, c_orm, j_orm, sess["report"])
+        assert "真人复试 AI 建议题库" in json.dumps(card, ensure_ascii=False)
+
+    # On-demand regeneration endpoint works cleanly
+    regen = client.post(f"/api/interview/sessions/{sid}/second-round-questions")
+    assert regen.status_code == 200
+    assert regen.json()["question_count"] >= 10
+
+
+
 
 
 

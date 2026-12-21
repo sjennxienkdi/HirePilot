@@ -272,6 +272,7 @@ export interface InterviewSessionItem {
     [key: string]: any;
   };
   report: InterviewEvaluationReport | null;
+  second_round_questions?: InterviewQuestion[];
   harness_trace: HarnessStepTrace[];
   overall_score: number;
   recommendation: string;

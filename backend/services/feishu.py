@@ -594,6 +594,32 @@ def build_interview_transcript_markdown(
             lines.append(f"**🎙️ 面试官（{session.persona_name}）**：{str(closing_msg['content']).strip()}")
             lines.append("")
 
+    # Section 4: AI-Generated 2nd-Round Human Interview Questions tailored to Round-1 AI Interview outcomes
+    r2_questions: list[dict[str, Any]] = state.get("second_round_questions") or []
+    if r2_questions:
+        r2_sec_num = "四" if wb_rows else "三"
+        lines.extend(
+            [
+                "",
+                f"## {r2_sec_num}、基于本轮 AI 初面表现生成的《真人复试建议面试题（共 {len(r2_questions)} 题）》",
+                "",
+                "> 以下题目由 AI 结合候选人本轮 AI 初面的真实对话表现、暴露短板、异常核实点与企业真题库 RAG 定向生成，已避开一轮已问透的基础题，供下一轮真人技术/业务复试官直接使用。",
+                "",
+            ]
+        )
+        for q in r2_questions:
+            lines.extend(
+                [
+                    f"### 复试 Q{q.get('id')}. [{q.get('category', '技术深挖')} · {q.get('difficulty', '进阶')}] {q.get('question', '')}",
+                    f"- **一轮 AI 面依据**：{q.get('resume_anchor', '')}",
+                    f"- **核心考察点**：{q.get('competency_focus', '')}",
+                    f"- **高分回答要点**：{q.get('expected_good_answer', '')}",
+                    f"- **复试评分标准**：{q.get('scoring_rubric', '')}",
+                    f"- **顺势追问方向**：{q.get('follow_up_hint', '')}",
+                    "",
+                ]
+            )
+
     return "\n".join(lines)
 
 
@@ -1916,6 +1942,13 @@ def build_interview_report_card(
         doc_links_lines.append(f"📎 **简历原件**：[{candidate.source_filename or '点击预览简历原件'}]({candidate.feishu_resume_url})")
     doc_links_block = ("\n\n" + "\n".join(doc_links_lines)) if doc_links_lines else ""
 
+    r2_qs = (json.loads(getattr(session, "state_json", None) or "{}") or {}).get("second_round_questions") or []
+    r2_line = (
+        f"\n\n**🎯 真人复试 AI 建议题库**：已基于一轮 AI 初面表现定向生成 **{len(r2_qs)} 道复试深挖题**（避开初面已问内容，见完整文字稿云文档 / Web 面试报告）"
+        if r2_qs
+        else ""
+    )
+
     elements: list[dict[str, Any]] = [
         {
             "tag": "column_set",
@@ -1958,6 +1991,7 @@ def build_interview_report_card(
                 f"**对话亮点**\n{highlights_md}\n\n"
                 f"**潜在风险**\n{risks_md}\n\n"
                 f"**下一轮考察建议**\n{next_md}"
+                f"{r2_line}"
                 f"{doc_links_block}"
             ),
         },

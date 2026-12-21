@@ -22,7 +22,9 @@ from sqlalchemy.orm import Session
 from backend.agents.interview_graph import (
     generate_final_interview_report,
     generate_opening_turn,
+    generate_second_round_questions_from_interview,
     run_interview_turn,
+    should_generate_second_round_questions,
 )
 from backend.core.config import settings
 from backend.models.orm import Candidate, InterviewSession, JobDescription
@@ -277,7 +279,8 @@ def _auto_deliver_completed_interview_to_hr(
     jd: JobDescription,
     report_dict: dict[str, Any],
 ) -> None:
-    """When candidate completes standalone AI interview, auto-create full transcript Cloud Doc, push 5-dim card to HR DM & sync Bitable."""
+    """When candidate completes standalone AI interview, auto-generate 2nd-round human interview questions (when recommended),
+    create full transcript + 2nd-round guide Cloud Doc, push 5-dim card to HR DM & sync Bitable."""
     from backend.services.feishu import (
         build_interview_report_card,
         create_feishu_transcript_doc_via_openapi,
@@ -286,52 +289,97 @@ def _auto_deliver_completed_interview_to_hr(
         schedule_live_bitable_upsert,
     )
 
-    if settings.is_feishu_app_configured:
-        try:
-            ensure_candidate_feishu_resume_url(db, cand)
-            if not (getattr(session, "transcript_doc_url", "") or "").strip():
-                create_feishu_transcript_doc_via_openapi(
-                    db,
-                    session=session,
-                    candidate=cand,
-                    jd=jd,
-                    sync_bitable=False,
-                )
-        except Exception:
-            pass
+    def _run_delivery(work_db: Session, sess_id: str, cand_id: str, jd_id: str, rep_data: dict[str, Any]) -> None:
+        s_obj = work_db.query(InterviewSession).filter(InterviewSession.id == sess_id).first()
+        c_obj = work_db.query(Candidate).filter(Candidate.id == cand_id).first()
+        j_obj = work_db.query(JobDescription).filter(JobDescription.id == jd_id).first()
+        if not s_obj or not c_obj or not j_obj:
+            return
 
-    schedule_live_bitable_upsert([cand.id], reason="候选人完成AI初面")
-    if settings.is_feishu_app_configured and settings.feishu_default_chat_id.strip():
-        try:
-            has_tx_doc = bool((getattr(session, "transcript_doc_url", "") or "").strip())
-            note = (
-                "🎉 **候选人已完成独立 AI 初面并自动提交**，已自动生成 **5 维评估报告** 与 **完整面试逐字文字稿云文档**，可直接查阅文字稿或一键推进复试约面。"
-                if has_tx_doc
-                else "🎉 **候选人已完成独立 AI 初面并自动提交**，下方已生成 5 维评估报告，可直接推进复试并一键预约飞书视频会议。"
-            )
-            card_payload = build_interview_report_card(
-                session,
-                cand,
-                jd,
-                report_dict,
-                operator_note=note,
-            )
-            is_complete = report_dict.get("coverage_status") == "complete"
-            title = (
-                f"AI 初面完成回传 · {cand.name}（{session.overall_score:.1f} / 10）"
-                if is_complete
-                else f"AI 初面提前结束 · {cand.name}（证据不足）"
-            )
-            push_interactive_card(
-                db,
-                event_type="interview_card",
-                title=title,
-                candidate_id=cand.id,
-                session_id=session.id,
-                payload=card_payload,
-            )
-        except Exception:
-            pass
+        # 1. If Round-1 AI interview recommends moving forward to human 2nd round, auto-generate 10 targeted 2nd-round questions!
+        st = json.loads(s_obj.state_json or "{}")
+        if should_generate_second_round_questions(rep_data) and not st.get("second_round_questions"):
+            try:
+                cal_mem, _, _ = build_calibration_memory_xml(work_db, j_obj.id)
+                r2_qs, r2_trace = generate_second_round_questions_from_interview(
+                    jd=ParsedJD.model_validate(json.loads(j_obj.parsed_json or "{}")),
+                    resume=ParsedResume.model_validate(json.loads(c_obj.parsed_json or "{}")),
+                    report=rep_data,
+                    transcript=json.loads(s_obj.transcript_json or "[]"),
+                    calibration_memory=cal_mem,
+                )
+                st["second_round_questions"] = r2_qs
+                trs = json.loads(s_obj.harness_trace_json or "[]")
+                trs.append(r2_trace.model_dump())
+                s_obj.state_json = json.dumps(st, ensure_ascii=False)
+                s_obj.harness_trace_json = json.dumps(trs, ensure_ascii=False)
+                work_db.commit()
+                work_db.refresh(s_obj)
+            except Exception:
+                pass
+
+        if settings.is_feishu_app_configured:
+            try:
+                ensure_candidate_feishu_resume_url(work_db, c_obj)
+                if not (getattr(s_obj, "transcript_doc_url", "") or "").strip():
+                    create_feishu_transcript_doc_via_openapi(
+                        work_db,
+                        session=s_obj,
+                        candidate=c_obj,
+                        jd=j_obj,
+                        sync_bitable=False,
+                    )
+            except Exception:
+                pass
+
+        schedule_live_bitable_upsert([c_obj.id], reason="候选人完成AI初面")
+        if settings.is_feishu_app_configured and settings.feishu_default_chat_id.strip():
+            try:
+                has_tx_doc = bool((getattr(s_obj, "transcript_doc_url", "") or "").strip())
+                r2_cnt = len(st.get("second_round_questions") or [])
+                r2_part = f"与 **{r2_cnt} 道基于一轮表现生成的真人复试建议题**" if r2_cnt else ""
+                note = (
+                    f"🎉 **候选人已完成独立 AI 初面并自动提交**，已自动生成 **5 维评估报告**、**完整面试文字稿云文档**{r2_part}，可直接查阅或一键推进复试约面。"
+                    if has_tx_doc
+                    else f"🎉 **候选人已完成独立 AI 初面并自动提交**，下方已生成 5 维评估报告{r2_part}，可直接推进复试并一键预约飞书视频会议。"
+                )
+                card_payload = build_interview_report_card(
+                    s_obj,
+                    c_obj,
+                    j_obj,
+                    rep_data,
+                    operator_note=note,
+                )
+                is_complete = rep_data.get("coverage_status") == "complete"
+                title = (
+                    f"AI 初面完成回传 · {c_obj.name}（{s_obj.overall_score:.1f} / 10）"
+                    if is_complete
+                    else f"AI 初面提前结束 · {c_obj.name}（证据不足）"
+                )
+                push_interactive_card(
+                    work_db,
+                    event_type="interview_card",
+                    title=title,
+                    candidate_id=c_obj.id,
+                    session_id=s_obj.id,
+                    payload=card_payload,
+                )
+            except Exception:
+                pass
+
+    # In Live LLM mode, run 2nd-round question generation + Cloud Doc + Feishu Card push in a background thread
+    # so the candidate gets an instant thank-you confirmation without waiting ~20s!
+    if settings.is_llm_configured:
+        import threading
+        from backend.core import database as db_module
+
+        def _bg() -> None:
+            with db_module.SessionLocal() as bg_db:
+                _run_delivery(bg_db, session.id, cand.id, jd.id, dict(report_dict))
+
+        threading.Thread(target=_bg, daemon=True).start()
+    else:
+        _run_delivery(db, session.id, cand.id, jd.id, report_dict)
 
 
 def process_public_candidate_turn(

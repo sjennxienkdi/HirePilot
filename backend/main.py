@@ -32,7 +32,9 @@ from backend.agents.feishu_agent import clear_chat_memory, run_feishu_copilot_ag
 from backend.agents.interview_graph import (
     generate_final_interview_report,
     generate_opening_turn,
+    generate_second_round_questions_from_interview,
     run_interview_turn,
+    should_generate_second_round_questions,
 )
 from backend.agents.screening_graph import (
     generate_questions_for_candidate,
@@ -436,6 +438,7 @@ def _serialize_session(s: InterviewSession, jd_title: str = "") -> dict[str, Any
         if invite_url
         else ""
     )
+    parsed_state = json.loads(s.state_json or "{}")
     return {
         "id": s.id,
         "jd_id": s.jd_id,
@@ -451,8 +454,9 @@ def _serialize_session(s: InterviewSession, jd_title: str = "") -> dict[str, Any
         "invite_url": invite_url,
         "invitation_text": invitation_text,
         "transcript": json.loads(s.transcript_json or "[]"),
-        "state": json.loads(s.state_json or "{}"),
+        "state": parsed_state,
         "report": json.loads(s.report_json or "{}") if s.report_json and s.report_json != "{}" else None,
+        "second_round_questions": parsed_state.get("second_round_questions") or [],
         "harness_trace": json.loads(s.harness_trace_json or "[]"),
         "overall_score": s.overall_score,
         "score_scale": "0-10",
@@ -2114,17 +2118,34 @@ def send_interview_message(
 
     # Auto-complete & generate report if Agent chose wrap_up
     if reply["strategy_used"] == "wrap_up":
+        parsed_jd_obj = ParsedJD.model_validate(json.loads(jd.parsed_json or "{}"))
+        parsed_res_obj = ParsedResume.model_validate(json.loads(cand.parsed_json or "{}"))
         report, rep_trace = generate_final_interview_report(
-            jd=ParsedJD.model_validate(json.loads(jd.parsed_json or "{}")),
-            resume=ParsedResume.model_validate(json.loads(cand.parsed_json or "{}")),
+            jd=parsed_jd_obj,
+            resume=parsed_res_obj,
             persona_id=session.persona_id,
             transcript=transcript,
             turn_analyses=turn_analyses,
         )
         traces.append(rep_trace.model_dump())
+        report_dict = report.model_dump()
+        if should_generate_second_round_questions(report_dict):
+            try:
+                r2_qs, r2_trace = generate_second_round_questions_from_interview(
+                    jd=parsed_jd_obj,
+                    resume=parsed_res_obj,
+                    report=report_dict,
+                    transcript=transcript,
+                    calibration_memory=calibration_memory,
+                )
+                state["second_round_questions"] = r2_qs
+                traces.append(r2_trace.model_dump())
+            except Exception:
+                pass
         session.status = "completed"
         session.completed_at = datetime.now(timezone.utc)
-        session.report_json = json.dumps(report.model_dump(), ensure_ascii=False)
+        session.report_json = json.dumps(report_dict, ensure_ascii=False)
+        session.state_json = json.dumps(state, ensure_ascii=False)
         session.overall_score = report.overall_score
         session.recommendation = report.hiring_recommendation
         session.harness_trace_json = json.dumps(traces, ensure_ascii=False)
@@ -2170,18 +2191,36 @@ def end_interview_and_generate_report(session_id: str, db: Session = Depends(get
     if candidate_turn_count == 0:
         raise HTTPException(status_code=400, detail="请至少完成 1 轮候选人回答后再结束面试")
 
+    parsed_jd_obj = ParsedJD.model_validate(json.loads(jd.parsed_json or "{}"))
+    parsed_res_obj = ParsedResume.model_validate(json.loads(cand.parsed_json or "{}"))
     report, rep_trace = generate_final_interview_report(
-        jd=ParsedJD.model_validate(json.loads(jd.parsed_json or "{}")),
-        resume=ParsedResume.model_validate(json.loads(cand.parsed_json or "{}")),
+        jd=parsed_jd_obj,
+        resume=parsed_res_obj,
         persona_id=session.persona_id,
         transcript=transcript,
         turn_analyses=state.get("turn_analyses", []),
     )
     traces.append(rep_trace.model_dump())
+    report_dict = report.model_dump()
+    if should_generate_second_round_questions(report_dict):
+        try:
+            cal_mem, _, _ = build_calibration_memory_xml(db, jd.id)
+            r2_qs, r2_trace = generate_second_round_questions_from_interview(
+                jd=parsed_jd_obj,
+                resume=parsed_res_obj,
+                report=report_dict,
+                transcript=transcript,
+                calibration_memory=cal_mem,
+            )
+            state["second_round_questions"] = r2_qs
+            traces.append(r2_trace.model_dump())
+        except Exception:
+            pass
 
     session.status = "completed"
     session.completed_at = datetime.now(timezone.utc)
-    session.report_json = json.dumps(report.model_dump(), ensure_ascii=False)
+    session.report_json = json.dumps(report_dict, ensure_ascii=False)
+    session.state_json = json.dumps(state, ensure_ascii=False)
     session.overall_score = report.overall_score
     session.recommendation = report.hiring_recommendation
     session.harness_trace_json = json.dumps(traces, ensure_ascii=False)
@@ -2200,6 +2239,46 @@ def end_interview_and_generate_report(session_id: str, db: Session = Depends(get
             pass
     schedule_live_bitable_upsert([cand.id], reason="AI模拟面试报告生成")
     return {"session": _serialize_session(session, jd_title=jd.title)}
+
+
+@app.post("/api/interview/sessions/{session_id}/second-round-questions", dependencies=[Depends(require_api_auth)])
+def generate_session_second_round_questions(session_id: str, db: Session = Depends(get_db)):
+    """Generate or refresh 10 tailored 2nd-round human interviewer questions based on Round-1 AI interview outcomes."""
+    session = db.query(InterviewSession).filter(InterviewSession.id == session_id).first()
+    if not session:
+        raise HTTPException(status_code=404, detail="面试会话不存在")
+    if session.status != "completed" or not session.report_json or session.report_json == "{}":
+        raise HTTPException(status_code=400, detail="请先完成本场 AI 初面并生成初面评估报告后再生成复试建议面试题")
+    jd = db.query(JobDescription).filter(JobDescription.id == session.jd_id).first()
+    cand = db.query(Candidate).filter(Candidate.id == session.candidate_id).first()
+    if not jd or not cand:
+        raise HTTPException(status_code=404, detail="关联岗位或候选人记录缺失")
+
+    transcript = json.loads(session.transcript_json or "[]")
+    state = json.loads(session.state_json or "{}")
+    traces = json.loads(session.harness_trace_json or "[]")
+    report_dict = json.loads(session.report_json or "{}")
+    cal_mem, _, _ = build_calibration_memory_xml(db, jd.id)
+
+    r2_qs, r2_trace = generate_second_round_questions_from_interview(
+        jd=ParsedJD.model_validate(json.loads(jd.parsed_json or "{}")),
+        resume=ParsedResume.model_validate(json.loads(cand.parsed_json or "{}")),
+        report=report_dict,
+        transcript=transcript,
+        calibration_memory=cal_mem,
+    )
+    state["second_round_questions"] = r2_qs
+    traces.append(r2_trace.model_dump())
+    session.state_json = json.dumps(state, ensure_ascii=False)
+    session.harness_trace_json = json.dumps(traces, ensure_ascii=False)
+    db.commit()
+    db.refresh(session)
+    return {
+        "ok": True,
+        "question_count": len(r2_qs),
+        "second_round_questions": r2_qs,
+        "session": _serialize_session(session, jd_title=jd.title),
+    }
 
 
 @app.post("/api/interview/sessions/{session_id}/resume", dependencies=[Depends(require_api_auth)])

@@ -15,7 +15,7 @@ HirePilot AI 采用 **「版本化结构化 Prompt 契约 + 外围 Harness 确�
 
 ## 一、Prompt 体系总览与四大通用原则
 
-系统内全部 **8 套核心 Prompt** 均集中注册在 [backend/prompts/templates.py](file:///d:/workspace/面试系统2/backend/prompts/templates.py)，带明确语义化版本号，并在前端「模型与 Prompt」页面支持实时只读审计：
+系统内全部 **9 套核心 Prompt** 均集中注册在 [backend/prompts/templates.py](file:///d:/workspace/面试系统2/backend/prompts/templates.py)，带明确语义化版本号，并在前端「模型与 Prompt」页面支持实时只读审计：
 
 | Prompt 键名 | 当前版本 | 职责与所处链路 | 温度策略 |
 | :--- | :---: | :--- | :---: |
@@ -27,6 +27,7 @@ HirePilot AI 采用 **「版本化结构化 Prompt 契约 + 外围 Harness 确�
 | `interview_analyzer` | `v3.5` | 模拟面试每轮客观评价 + 高精准明显矛盾/常识错误检测器 | `0.15` 低温客观 |
 | `interview_reply` | `v3.7` | 5 大拟真人设表达器（五段式动态追问 + 真题库 RAG + HR/技术特别关注点 + 异常温和核实） | `0.45` 自然拟人 |
 | `interview_report` | `v3.3` | 面试后 5 维评估报告（绑定对话轮次引用与异常核实审计清单） | `0.20` 低温客观 |
+| `second_round_question_generator` | `v1.0` | 基于一轮 AI 初面表现的真人复试定向出题（10 题 · 避开初面已问基础题 · 融合 RAG 真题库） | `0.35` 适度多样 |
 
 另外，飞书主线自然语言助手拥有独立的 **Agent-First 36 工具系统提示词**（[backend/agents/feishu_agent.py](file:///d:/workspace/面试系统2/backend/agents/feishu_agent.py)）。
 
