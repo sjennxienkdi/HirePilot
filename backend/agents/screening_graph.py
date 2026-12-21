@@ -501,9 +501,17 @@ def _node_generate_questions(state: ScreeningState) -> ScreeningState:
         trace.status = "reflected"
         trace.detail = f"根据 Critic 反思建议完成第 {reflection_round + 1} 轮题库重写（共 {len(q_output.questions)} 道定制题）"
 
+    normalized_ai_questions = []
+    for q in q_output.questions:
+        d = q.model_dump()
+        d["source"] = "ai"
+        d["must_ask"] = False
+        d["added_by"] = ""
+        normalized_ai_questions.append(d)
+
     traces = list(state.get("traces", [])) + [trace.model_dump()]
     return {
-        "questions": [q.model_dump() for q in q_output.questions],
+        "questions": normalized_ai_questions,
         "traces": traces,
     }
 

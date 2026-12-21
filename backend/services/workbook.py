@@ -111,7 +111,9 @@ def normalize_workbook_questions(raw_questions: list[dict[str, Any]] | str | Non
     for idx, item in enumerate(valid, start=1):
         stage = classify_workbook_question_stage(item, idx, total)
         source = "custom" if str(item.get("source") or "").strip().lower() == "custom" else "ai"
-        must_ask = bool(item.get("must_ask")) or source == "custom"
+        # Only HR/Tech custom-added questions may carry `must_ask=True` so LLM-generated
+        # questions can never accidentally hijack custom must-ask priority or badges.
+        must_ask = bool(item.get("must_ask", True)) if source == "custom" else False
         qid = int(item.get("id") or idx)
         item["id"] = qid
         item["stage"] = stage
@@ -132,11 +134,12 @@ def partition_workbook_by_stage(
     for q in items:
         buckets[q["stage"]].append(q)
 
-    # Guarantee HR/Tech custom must-ask questions always come first within their stage!
+    # Guarantee HR/Tech custom must-ask questions always come strictly first within their stage!
     for stage in WORKBOOK_STAGE_ORDER:
-        custom_first = [q for q in buckets[stage] if q.get("source") == "custom" or q.get("must_ask")]
-        ai_rest = [q for q in buckets[stage] if not (q.get("source") == "custom" or q.get("must_ask"))]
-        buckets[stage] = custom_first + ai_rest
+        custom_must = [q for q in buckets[stage] if q.get("source") == "custom" and q.get("must_ask")]
+        custom_other = [q for q in buckets[stage] if q.get("source") == "custom" and not q.get("must_ask")]
+        ai_rest = [q for q in buckets[stage] if q.get("source") != "custom"]
+        buckets[stage] = custom_must + custom_other + ai_rest
     return buckets
 
 
@@ -147,7 +150,7 @@ def compute_effective_max_turns(
     """Keep requested turns while ensuring extra custom must-ask questions aren't silently dropped (capped at 14)."""
     base = max(3, min(14, int(requested_max_turns or 11)))
     items = normalize_workbook_questions(raw_questions)
-    custom_items = [q for q in items if q.get("source") == "custom" or q.get("must_ask")]
+    custom_items = [q for q in items if q.get("source") == "custom"]
     if not custom_items:
         return base
 
@@ -186,7 +189,7 @@ def select_workbook_question_for_stage(
     # guarantees every custom question is asked first and sequentially covers the rest!
     # For project_probe where there are no unasked custom questions, try to match the facet index
     # (1=biz, 2=arch, 3=impl, 4=pitfalls) when available.
-    if stage == "project_probe" and not (unasked[0].get("source") == "custom" or unasked[0].get("must_ask")):
+    if stage == "project_probe" and unasked[0].get("source") != "custom":
         pos = max(0, stage_idx - 1)
         if pos < len(pool) and int(pool[pos].get("id", 0)) not in asked_set:
             return pool[pos]

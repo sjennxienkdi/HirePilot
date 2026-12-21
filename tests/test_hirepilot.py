@@ -4569,6 +4569,32 @@ def test_anti_inflation_guardrail_and_docx_table_fallback():
     assert "核心技能匹配" in joined
 
 
+def test_custom_must_ask_outranks_ai_question_even_when_llm_sets_must_ask():
+    """Ensure LLM-emitted `must_ask=True` on an AI question can never steal priority from HR/Tech custom questions."""
+    from backend.services.workbook import (
+        compute_effective_max_turns,
+        normalize_workbook_questions,
+        select_workbook_question_for_stage,
+    )
+
+    raw_questions = [
+        {"id": 11, "stage": "jd_skill", "question": "AI 生成的技能题", "source": "ai", "must_ask": True},
+        {"id": 99, "stage": "jd_skill", "question": "技术主管补充的幂等必问题", "source": "custom", "must_ask": True, "added_by": "王工"},
+    ]
+    norm = normalize_workbook_questions(raw_questions)
+    ai_q = next(q for q in norm if q["id"] == 11)
+    custom_q = next(q for q in norm if q["id"] == 99)
+    assert ai_q["must_ask"] is False
+    assert custom_q["must_ask"] is True
+
+    picked = select_workbook_question_for_stage(raw_questions, stage="jd_skill", stage_idx=1, asked_question_ids=set())
+    assert picked is not None
+    assert picked["id"] == 99
+    assert picked["source"] == "custom"
+    assert compute_effective_max_turns(raw_questions, requested_max_turns=11) == 11
+
+
+
 
 
 

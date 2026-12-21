@@ -1902,7 +1902,7 @@ def demo_interviewer_reply(
     wb_source = str((workbook_question or {}).get("source") or "")
     wb_author = str((workbook_question or {}).get("added_by") or "")
     wb_focus = str((workbook_question or {}).get("competency_focus") or "")
-    wb_is_custom = bool(workbook_question and (wb_source == "custom" or workbook_question.get("must_ask")))
+    wb_is_custom = bool(workbook_question and wb_source == "custom")
 
     if action == "clarify_anomaly":
         ev = (analysis.anomaly_evidence or "").strip()

@@ -100,7 +100,7 @@ def _count_custom_closing(workbook_questions: list[dict[str, Any]] | None) -> in
     return sum(
         1
         for q in normalize_workbook_questions(workbook_questions)
-        if q.get("stage") == "closing_fit" and (q.get("source") == "custom" or q.get("must_ask"))
+        if q.get("stage") == "closing_fit" and q.get("source") == "custom"
     )
 
 
@@ -429,7 +429,7 @@ def _node_generate_reply(state: InterviewTurnState) -> InterviewTurnState:
         if (stage != "wrap_up" and action != "clarify_anomaly")
         else None
     )
-    wb_is_custom = bool(selected_wb_q and (selected_wb_q.get("source") == "custom" or selected_wb_q.get("must_ask")))
+    wb_is_custom = bool(selected_wb_q and selected_wb_q.get("source") == "custom")
     wb_author = str((selected_wb_q or {}).get("added_by") or "技术面试官")
     wb_block = ""
 

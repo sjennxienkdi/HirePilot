@@ -369,7 +369,7 @@ def build_interview_guide_markdown(candidate: Candidate, jd: JobDescription) -> 
         stage_titles[key] = title
         grouped[key].append(q)
 
-    custom_qs = [q for q in questions if isinstance(q, dict) and (q.get("source") == "custom" or q.get("must_ask"))]
+    custom_qs = [q for q in questions if isinstance(q, dict) and q.get("source") == "custom"]
     if custom_qs:
         lines.extend(
             [
@@ -388,7 +388,7 @@ def build_interview_guide_markdown(candidate: Candidate, jd: JobDescription) -> 
             continue
         lines.extend([f"### {stage_titles[skey]}", ""])
         for q in bucket:
-            is_custom = bool(q.get("source") == "custom" or q.get("must_ask"))
+            is_custom = bool(q.get("source") == "custom")
             custom_badge = f"★ {q.get('added_by') or '技术面试官'}必问 · " if is_custom else ""
             lines.extend(
                 [
