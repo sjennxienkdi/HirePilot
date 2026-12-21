@@ -23,6 +23,7 @@ Graph topology:
 from __future__ import annotations
 
 import json
+import re
 import time
 from datetime import datetime, timezone
 from typing import Any, Literal, TypedDict
@@ -155,6 +156,155 @@ def _node_structured_index_recall(state: ScreeningState) -> ScreeningState:
     }
 
 
+_CORE_CS_MAJOR_KEYWORDS = (
+    "计算机",
+    "软件工程",
+    "人工智能",
+    "数据科学",
+    "大数据",
+    "自动化",
+    "数学",
+    "统计学",
+    "电子信息",
+    "通信工程",
+    "信息安全",
+    "网络工程",
+    "模式识别",
+    "机器学习",
+    "智能科学",
+    "物理",
+    "核工程",
+    "控制工程",
+    "computer science",
+    "software engineering",
+    "artificial intelligence",
+)
+_HARD_CREDENTIAL_KEYWORDS = (
+    "论文",
+    "acl",
+    "emnlp",
+    "neurips",
+    "icml",
+    "cvpr",
+    "iclr",
+    "aaai",
+    "专利",
+    "acm",
+    "icpc",
+    "kaggle",
+    "国家奖学金",
+    "一等奖",
+    "github",
+    "开源项目",
+    "contributor",
+    "star",
+)
+
+
+def _audit_objective_candidate_facts(
+    jd: ParsedJD,
+    resume: ParsedResume,
+    raw_jd_text: str,
+    raw_resume: str,
+) -> dict[str, Any]:
+    """Deterministically evaluate school tier, major fit, degree gap, and objective credentials before scoring."""
+    from backend.services.hard_filter import detect_university_info, parse_education_rank
+
+    parsed_dict = resume.model_dump()
+    uni_info = detect_university_info(parsed_dict, raw_resume)
+    edu_rank = parse_education_rank(resume.education_level or "")
+    jd_edu_text = f"{jd.education_requirement or ''} {raw_jd_text[:1800]}"
+    jd_min_edu_rank = 3 if ("仅硕士" in jd_edu_text or "硕士及以上" in jd_edu_text) else (2 if "本科" in jd_edu_text else 0)
+    jd_prefers_cs_or_elite = any(
+        k in jd_edu_text.lower()
+        for k in ("计算机", "软件工程", "人工智能", "985", "211", "硕士", "算法", "agent", "llm")
+    )
+
+    majors = [str(e.major or "").strip() for e in (resume.education or []) if str(e.major or "").strip()]
+    major_blob = " ".join(majors).lower()
+    if not majors:
+        major_fit = "unknown"
+    elif any(k in major_blob for k in _CORE_CS_MAJOR_KEYWORDS):
+        major_fit = "core"
+    else:
+        major_fit = "non_core"
+
+    cred_blob = (" ".join(resume.certifications_and_awards or []) + " " + raw_resume).lower()
+    has_hard_credentials = any(k in cred_blob for k in _HARD_CREDENTIAL_KEYWORDS)
+
+    return {
+        "school_name": uni_info.get("school_name") or "",
+        "school_tier": uni_info.get("school_tier") or "未识别",
+        "education_level": resume.education_level or "未注明",
+        "edu_rank": edu_rank,
+        "jd_min_edu_rank": jd_min_edu_rank,
+        "majors": majors,
+        "major_fit": major_fit,
+        "jd_prefers_cs_or_elite": jd_prefers_cs_or_elite,
+        "has_hard_credentials": has_hard_credentials,
+    }
+
+
+def _apply_anti_inflation_guardrail(
+    raw_eval: RawMatchingEvaluation,
+    facts: dict[str, Any],
+) -> tuple[RawMatchingEvaluation, list[str]]:
+    """Deterministic Harness anti-inflation guardrail preventing sycophantic education or boilerplate score inflation."""
+    notes: list[str] = []
+    updated_dims = []
+    tier = facts["school_tier"]
+    edu_rank = facts["edu_rank"]
+    jd_min_rank = facts["jd_min_edu_rank"]
+    major_fit = facts["major_fit"]
+    has_creds = facts["has_hard_credentials"]
+    is_ordinary_school = tier in ("普通院校", "未识别")
+
+    # Compute deterministic ceiling for 教育与基础素质 when objective facts clearly do not support high marks
+    edu_cap: float | None = None
+    edu_cap_reason = ""
+    if jd_min_rank > 0 and 0 < edu_rank < jd_min_rank:
+        edu_cap = 4.5
+        edu_cap_reason = f"学历({facts['education_level']})低于岗位要求，上限封顶 4.5"
+    elif facts["jd_prefers_cs_or_elite"] and is_ordinary_school and edu_rank <= 2 and major_fit == "non_core" and not has_creds:
+        edu_cap = 5.5
+        maj_str = "、".join(facts["majors"][:2]) or "非核心专业"
+        edu_cap_reason = f"普通院校本科+非核心对口专业({maj_str})且无硬核学术/开源背书，教育维度封顶 5.5"
+    elif facts["jd_prefers_cs_or_elite"] and is_ordinary_school and edu_rank == 2 and major_fit == "core" and not has_creds:
+        edu_cap = 6.8
+        edu_cap_reason = "普通院校本科对口专业且无学术/竞赛背书，教育维度封顶 6.8"
+
+    med_or_high_flags = sum(1 for rf in (raw_eval.red_flags or []) if rf.severity in ("medium", "high"))
+    bonus_cap: float | None = None
+    if not has_creds and med_or_high_flags >= 2:
+        bonus_cap = 6.5
+
+    for dim in raw_eval.dimensions:
+        sc = float(dim.score)
+        sc100 = float(dim.score_100) if dim.score_100 > 0 else round(sc * 10.0, 1)
+        reasoning = dim.reasoning
+
+        if dim.dimension == "教育与基础素质" and edu_cap is not None and sc > edu_cap:
+            sc = edu_cap
+            sc100 = round(edu_cap * 10.0, 1)
+            # Strip sycophantic non-core major spin if LLM still emitted it
+            reasoning = re.sub(r"[^，。；]*对多模态[^，。；]*加成[，；。]?", "", reasoning).strip()
+            if not reasoning:
+                reasoning = f"{facts['education_level']}学历（{tier}，专业：{'、'.join(facts['majors']) or '未注明'}），非核心对口专业且缺少竞赛/论文背书。"
+            notes.append(f"教育维度防通胀校准 -> {edu_cap:.1f}（{edu_cap_reason}）")
+        elif dim.dimension == "加分项与成长潜力" and bonus_cap is not None and sc > bonus_cap:
+            sc = bonus_cap
+            sc100 = round(bonus_cap * 10.0, 1)
+            notes.append(f"加分项防通胀校准 -> {bonus_cap:.1f}（无硬核开源/论文/竞赛背书且存在多项业务或工程缺口）")
+
+        updated_dims.append(
+            dim.model_copy(update={"score": sc, "score_100": sc100, "reasoning": reasoning})
+        )
+
+    if not notes:
+        return raw_eval, []
+    return raw_eval.model_copy(update={"dimensions": updated_dims}), notes
+
+
 def _node_match_and_score(state: ScreeningState) -> ScreeningState:
     jd = ParsedJD.model_validate(state["parsed_jd"])
     resume = ParsedResume.model_validate(state["parsed_resume"])
@@ -165,10 +315,25 @@ def _node_match_and_score(state: ScreeningState) -> ScreeningState:
     custom_weights = state.get("custom_weights")
     flywheel_meta = state.get("flywheel_meta") or {}
 
+    fact_audit = _audit_objective_candidate_facts(jd, resume, state["raw_jd_text"], raw_resume)
+    major_fit_cn = {
+        "core": "核心对口理工专业",
+        "non_core": "非核心/边缘专业（严禁牵强解释为对 AI/多模态有加成！）",
+        "unknown": "专业未注明",
+    }[fact_audit["major_fit"]]
+    fact_audit_xml = (
+        "<objective_fact_audit>\n"
+        f"- 院校层次判定：{fact_audit['school_tier']}（学校：{fact_audit['school_name'] or '未注明'}）\n"
+        f"- 学历与专业对口度：{fact_audit['education_level']} · 专业：{'、'.join(fact_audit['majors']) or '未注明'}（{major_fit_cn}）\n"
+        f"- 硬核背书核查（顶会论文/专利/ACM/Kaggle/高星开源）：{'有明确佐证' if fact_audit['has_hard_credentials'] else '未检测到客观硬核背书（严禁把「跟踪前沿技术」等空话当加分项）'}\n"
+        "</objective_fact_audit>\n\n"
+    )
+
     user_prompt = (
         f"<job_description_structured>\n{json.dumps(jd.model_dump(), ensure_ascii=False)}\n</job_description_structured>\n\n"
         f"<resume_structured>\n{json.dumps(resume.model_dump(), ensure_ascii=False)}\n</resume_structured>\n\n"
-        f"<rag_top_evidence_chunks>\n" + "\n---\n".join(rag_chunks) + "\n</rag_top_evidence_chunks>\n\n"
+        + fact_audit_xml
+        + f"<rag_top_evidence_chunks>\n" + "\n---\n".join(rag_chunks) + "\n</rag_top_evidence_chunks>\n\n"
         + (f"{calibration_memory}\n\n" if calibration_memory else "")
         + f"<resume_text>\n{raw_resume[:7500]}\n</resume_text>"
     )
@@ -181,12 +346,14 @@ def _node_match_and_score(state: ScreeningState) -> ScreeningState:
         demo_builder=lambda: demo_match_and_score(jd, resume, raw_resume, rag_chunks, state["raw_jd_text"]),
     )
 
-    # Harness deterministic Evidence Grounding + Score Calibration + Anti-Bias Audit
+    # Harness deterministic Evidence Grounding + Anti-Inflation + Score Calibration + Anti-Bias Audit
     cal_started = time.perf_counter()
-    calibrated, audit_meta = calibrate_evaluation(raw_eval, raw_resume, sim, custom_weights=custom_weights)
+    guarded_eval, inflation_notes = _apply_anti_inflation_guardrail(raw_eval, fact_audit)
+    calibrated, audit_meta = calibrate_evaluation(guarded_eval, raw_resume, sim, custom_weights=custom_weights)
     cal_latency = max(3, int((time.perf_counter() - cal_started) * 1000))
 
     weight_note = "，已启用岗位自定义飞轮权重" if audit_meta.get("custom_weights_applied") else ""
+    inf_note = f"，防通胀校准：{'；'.join(inflation_notes)}" if inflation_notes else ""
     cal_trace = HarnessStepTrace(
         node="harness_grounding_calibrator",
         status="success",
@@ -196,7 +363,7 @@ def _node_match_and_score(state: ScreeningState) -> ScreeningState:
             f"证据链原文核验率 {int(audit_meta['grounding_rate'] * 100)}%"
             f"（{audit_meta['verified_dims']}/{audit_meta['total_dims']} 维度精确命中原文），"
             f"确定性加权校准分 {calibrated.overall_score:.1f}/10（内部精度 {calibrated.overall_score_100}/100，风险校准 -{audit_meta['risk_penalty']}），"
-            f"反偏见护栏={'通过' if audit_meta['bias_guardrail_passed'] else '告警'}{weight_note}"
+            f"反偏见护栏={'通过' if audit_meta['bias_guardrail_passed'] else '告警'}{weight_note}{inf_note}"
         ),
         timestamp=_now_iso(),
     )

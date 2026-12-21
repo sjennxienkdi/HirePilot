@@ -2782,14 +2782,38 @@ def _strip_table_merge_info(blocks: list[dict[str, Any]]) -> list[dict[str, Any]
 
 
 def _markdown_to_plain_docx_blocks(markdown_text: str) -> list[dict[str, Any]]:
-    """Deterministic fallback converter producing valid Feishu Docx heading/bullet/text blocks."""
+    """Deterministic fallback converter producing valid Feishu Docx heading/bullet/text blocks (cleanly renders Markdown tables)."""
     blocks: list[dict[str, Any]] = []
+    table_headers: list[str] = []
     for raw_line in markdown_text.splitlines():
         line = raw_line.strip()
         if not line:
+            table_headers = []
             continue
         plain = re.sub(r"\*\*(.+?)\*\*", r"\1", line)
         plain = re.sub(r"_(.+?)_", r"\1", plain)
+
+        # Cleanly degrade Markdown pipe tables into scannable structured bullets (never print raw `| :--- |`!)
+        if plain.startswith("|") and plain.endswith("|"):
+            cells = [c.strip() for c in plain.strip("|").split("|")]
+            if cells and all(re.fullmatch(r":?-{2,}:?", c or "") for c in cells):
+                continue
+            if not table_headers:
+                table_headers = cells
+                continue
+            if len(cells) >= 2:
+                head = cells[0]
+                rest_parts = []
+                for idx_c, val in enumerate(cells[1:], start=1):
+                    if not val or val == "-":
+                        continue
+                    col_lbl = table_headers[idx_c] if idx_c < len(table_headers) else ""
+                    rest_parts.append(f"{col_lbl}：{val}" if col_lbl and idx_c >= 3 else val)
+                formatted = f"{head} ｜ " + " ｜ ".join(rest_parts) if rest_parts else head
+                blocks.append({"block_type": 12, "bullet": {"elements": [{"text_run": {"content": formatted}}]}})
+            continue
+
+        table_headers = []
         if plain.startswith("### "):
             blocks.append({"block_type": 5, "heading3": {"elements": [{"text_run": {"content": plain[4:].strip()}}]}})
         elif plain.startswith("## "):

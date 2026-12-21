@@ -4446,6 +4446,89 @@ def test_rich_structured_resume_enrichment_and_profile_serialization(client: Tes
     assert isinstance(sample_parsed.get("work_experience"), list)
 
 
+def test_anti_inflation_guardrail_and_docx_table_fallback():
+    """Verify Harness anti-inflation guardrail caps sycophantic non-CS education & empty boilerplate scores,
+    and Feishu Cloud Doc plain-block fallback never emits raw Markdown `| :--- |` pipe syntax.
+    """
+    from backend.agents.screening_graph import _apply_anti_inflation_guardrail, _audit_objective_candidate_facts
+    from backend.models.schemas import DimensionScore, EducationItem, ParsedJD, ParsedResume, RawMatchingEvaluation, RedFlagItem
+    from backend.services.feishu import _markdown_to_plain_docx_blocks
+
+    jd = ParsedJD(
+        title="AI Agent 算法工程师",
+        department="算法部",
+        min_years=3.0,
+        education_requirement="本科及以上（计算机、软件工程、人工智能等相关专业，985/211 优先）",
+        must_have_skills=["Python", "Agent", "RAG", "分布式系统"],
+    )
+    resume = ParsedResume(
+        name="张普通",
+        years_experience=3.0,
+        education_level="本科",
+        education=[EducationItem(school="某普通学院", degree="本科", major="数字媒体技术", period="2019-2023")],
+        skills=["Python", "RAG", "LangGraph"],
+        summary="3年经验，跟踪前沿方向",
+    )
+    raw_jd = "AI Agent 算法工程师 计算机/软件工程/人工智能 985/211 优先"
+    raw_res = "某普通学院 本科 数字媒体技术 3年经验 跟踪前沿方向"
+
+    facts = _audit_objective_candidate_facts(jd, resume, raw_jd, raw_res)
+    assert facts["school_tier"] == "普通院校"
+    assert facts["major_fit"] == "non_core"
+    assert facts["has_hard_credentials"] is False
+
+    inflated = RawMatchingEvaluation(
+        dimensions=[
+            DimensionScore(dimension="核心技能匹配", weight=0.30, score=8.2, reasoning="匹配", evidence_quote="3年经验"),
+            DimensionScore(dimension="项目深度与含金量", weight=0.25, score=7.6, reasoning="项目完整", evidence_quote="3年经验"),
+            DimensionScore(dimension="工作经验契合度", weight=0.20, score=6.8, reasoning="3年经验", evidence_quote="3年经验"),
+            DimensionScore(
+                dimension="教育与基础素质",
+                weight=0.10,
+                score=6.8,
+                reasoning="本科学历达标，数字媒体技术对多模态处理有加成；院校非985/211。",
+                evidence_quote="某普通学院 本科 数字媒体技术",
+            ),
+            DimensionScore(
+                dimension="加分项与成长潜力",
+                weight=0.15,
+                score=7.8,
+                reasoning="跟踪前沿方向积极。",
+                evidence_quote="跟踪前沿方向",
+            ),
+        ],
+        matched_skills=["Python", "RAG"],
+        missing_skills=["分布式系统"],
+        strengths=["有 RAG 经验"],
+        red_flags=[
+            RedFlagItem(severity="medium", category="领域错配", description="缺少目标业务经验"),
+            RedFlagItem(severity="medium", category="工程底座不足", description="缺少分布式消息队列与可观测体系"),
+        ],
+        detailed_rationale="基本匹配。",
+    )
+    guarded, notes = _apply_anti_inflation_guardrail(inflated, facts)
+    edu_dim = next(d for d in guarded.dimensions if d.dimension == "教育与基础素质")
+    bonus_dim = next(d for d in guarded.dimensions if d.dimension == "加分项与成长潜力")
+    assert edu_dim.score <= 5.5
+    assert "对多模态" not in edu_dim.reasoning
+    assert bonus_dim.score <= 6.5
+    assert len(notes) == 2
+
+    # Verify Cloud Doc plain-block fallback strips `| :--- |` and formats table rows cleanly as bullets
+    sample_md = (
+        "### 📊 简历五维匹配表\n\n"
+        "| 评估维度 | 得分（权重） | 核验 | 核心依据简评 |\n"
+        "| :--- | :---: | :---: | :--- |\n"
+        "| **核心技能匹配** | **7.6** (30%) | ✓已核验 | RAG 与多 Agent 落地扎实 |\n"
+    )
+    blocks = _markdown_to_plain_docx_blocks(sample_md)
+    joined = json.dumps(blocks, ensure_ascii=False)
+    assert ":---" not in joined
+    assert "| 评估维度 |" not in joined
+    assert "核心技能匹配" in joined
+
+
+
 
 
 

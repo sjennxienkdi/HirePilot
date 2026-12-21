@@ -853,18 +853,46 @@ def demo_match_and_score(
         1,
     )
 
-    # 4. Education & Fundamentals
-    edu_map = {"博士": 94.0, "硕士": 90.0, "本科": 82.0, "大专": 62.0}
-    edu_base = edu_map.get(resume.education_level, 50.0)
+    # 4. Education & Fundamentals (strictly calibrated by school tier + major fit + degree — zero sycophantic inflation!)
+    from backend.services.hard_filter import detect_university_info
 
-    # 5. Bonus & Growth Potential
+    uni_info = detect_university_info(resume.model_dump(), raw_resume_text)
+    uni_tier = uni_info.get("school_tier") or "未识别"
+    majors_blob = " ".join(str(e.major or "") for e in (resume.education or [])).lower()
+    is_core_cs_major = any(
+        k in majors_blob
+        for k in ("计算机", "软件", "人工智能", "数据科学", "自动化", "数学", "统计", "电子信息", "通信", "物理", "核工程")
+    )
+    has_explicit_non_core_major = bool(majors_blob.strip()) and not is_core_cs_major
+    if resume.education_level == "博士":
+        edu_base = 92.0 if uni_tier in ("985", "海外名校") else 84.0
+    elif resume.education_level == "硕士":
+        if uni_tier in ("985", "海外名校"):
+            edu_base = 88.0 if not has_explicit_non_core_major else 76.0
+        elif uni_tier == "211":
+            edu_base = 82.0 if not has_explicit_non_core_major else 72.0
+        else:
+            edu_base = 74.0 if not has_explicit_non_core_major else 62.0
+    elif resume.education_level == "本科":
+        if uni_tier in ("985", "海外名校"):
+            edu_base = 82.0 if not has_explicit_non_core_major else 70.0
+        elif uni_tier == "211":
+            edu_base = 76.0 if not has_explicit_non_core_major else 64.0
+        else:
+            edu_base = 52.0 if has_explicit_non_core_major else 65.0
+    elif resume.education_level == "大专":
+        edu_base = 44.0
+    else:
+        edu_base = 48.0
+
+    # 5. Bonus & Growth Potential (grounded in real technical/open-source/JD nice-to-have evidence)
     bonus_hits = sum(
         1
         for kw in ("langgraph", "mcp", "a2a", "vllm", "sglang", "ragas", "langsmith", "飞书", "openclaw", "prometheus", "ci/cd", "确定性", "幻觉")
         if kw in raw_lower
     )
     bonus_score = round(
-        min(96.0, max(38.0, 48.0 + bonus_hits * 4.8 + domain_bonus * 0.4 - domain_mismatch_penalty * 0.6)),
+        min(94.0, max(35.0, 44.0 + bonus_hits * 4.5 + domain_bonus * 0.35 - domain_mismatch_penalty * 0.7)),
         1,
     )
 
