@@ -83,6 +83,38 @@ _INFLIGHT_Q_LOCK = threading.Lock()
 _INFLIGHT_QUESTION_EVENTS: dict[str, threading.Event] = {}
 
 
+def _needs_processing_ack(text: str, *, has_images: bool = False) -> bool:
+    """Return whether a natural-language request is likely to run long enough to need progress feedback."""
+    if has_images:
+        return True
+    clean = (text or "").strip()
+    if any(
+        phrase in clean
+        for phrase in ("岗位列表", "招聘岗位列表", "有哪些岗位", "在招岗位", "几份简历", "多少份简历")
+    ):
+        return False
+    if len(clean) >= 40:
+        doc_cls = classify_uploaded_document("", clean)
+        if doc_cls.get("doc_type") == "jd" and float(doc_cls.get("confidence") or 0) >= 0.55:
+            return True
+    if "约" in clean and any(marker in clean for marker in ("一面", "面试", "会议")):
+        return True
+    clean_lower = clean.lower()
+    return any(
+        marker in clean_lower
+        for marker in (
+            "简历",
+            "jd",
+            "约面",
+            "预约",
+            "报告",
+            "云文档",
+            "卡片",
+            "筛选",
+        )
+    )
+
+
 def ensure_candidate_questions_ready(db: Session, candidate_id: str, timeout: float = 95.0) -> int:
     """Wait for any in-flight Phase-2 background question generation (or generate on demand if still empty)."""
     ev: threading.Event | None = None
@@ -362,6 +394,8 @@ def process_incoming_feishu_jd_file(
         remember_chat_context(
             chat_id or f"op:{operator}",
             jd_id=jd.id,
+            jd_title=jd.title,
+            card_type="jd_created",
             system_note=f"已自动识别并新建岗位 JD「{jd.title}」（ID: {jd.id}，部门：{jd.department}，状态：招聘中）。",
         )
 
@@ -998,6 +1032,33 @@ def dispatch_feishu_im_message_payload(
                         reply_im_message(message_id, text=f"❌ 无法解析文件「{file_name}」：{exc}")
                         return {"ok": False, "error": str(exc)}
 
+                    # A JD file has a reliable local classification. Route it directly to
+                    # the structured JD parser so the outer ReAct planner does not spend a
+                    # second model round trip deciding which tool to call.
+                    peek_cls = classify_uploaded_document(doc.filename, doc.text)
+                    if peek_cls.get("doc_type") == "jd" and float(peek_cls.get("confidence") or 0) >= 0.55:
+                        try:
+                            reply_im_message(
+                                message_id,
+                                text=f"📋 已收到岗位 JD「{doc.filename}」，正在结构化建档并生成岗位卡片...",
+                            )
+                        except Exception:
+                            pass
+                        result = process_incoming_feishu_jd_file(
+                            db,
+                            filename=doc.filename,
+                            doc_text=doc.text,
+                            chat_id=chat_id,
+                            reply_message_id=message_id,
+                            operator=operator,
+                            mode=mode,
+                            event_id=event_id,
+                        )
+                        result["attachment_id"] = stage_inbound_attachment(
+                            doc.filename, doc.text, raw_bytes, kind="file"
+                        )
+                        return result
+
                     att_id = stage_inbound_attachment(doc.filename, doc.text, raw_bytes, kind="file")
                     try:
                         reply_im_message(
@@ -1206,6 +1267,24 @@ def dispatch_feishu_im_message_payload(
                 chat_id=chat_id,
             )
         else:
+            # Give HR immediate feedback for long natural-language operations. The
+            # final result is still sent as a reply to the original message below.
+            # This acknowledgement is deliberately separate so a slow model or
+            # Feishu Open API call never looks like a stalled chat.
+            if (
+                mode == "live"
+                and settings.is_feishu_app_configured
+                and message_id
+                and not post_image_data_urls
+                and _needs_processing_ack(text)
+            ):
+                try:
+                    reply_im_message(
+                        message_id,
+                        text="⏳ 已收到，正在处理。完成后我会把结果和可操作链接回传到这里。",
+                    )
+                except Exception:
+                    pass
             if post_image_data_urls and mode == "live" and settings.is_feishu_app_configured and message_id:
                 try:
                     reply_im_message(

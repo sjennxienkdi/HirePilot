@@ -25,19 +25,24 @@ Implements the complete real-world Feishu Enterprise App + Open API v3 recruitin
 
 from __future__ import annotations
 
+import atexit
 import base64
+from copy import deepcopy
 import hashlib
 import hmac
 import json
+import logging
 import mimetypes
 import re
 import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 import httpx
 from sqlalchemy.orm import Session
@@ -91,6 +96,15 @@ _TOKEN_LOCK = threading.Lock()
 _TOKEN_CACHE: dict[str, Any] = {"cache_key": "", "token": "", "expires_at": 0.0}
 _VERIFIED_BITABLES: set[tuple[str, str, int]] = set()
 _BITABLE_SYNC_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="feishu-bitable-sync")
+_CALENDAR_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="feishu-calendar")
+_BOOKING_DOC_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="feishu-booking-doc")
+_FREEBUSY_CACHE_LOCK = threading.Lock()
+_FREEBUSY_CACHE: dict[tuple[str, int, int, int, str], tuple[float, dict[str, Any]]] = {}
+_FREEBUSY_CACHE_TTL_SECONDS = 5.0
+_CLIENT_LOCK = threading.Lock()
+_CLIENTS: dict[tuple[type, float], httpx.Client] = {}
+_CLIENT_STACK = ExitStack()
+atexit.register(_CLIENT_STACK.close)
 _AT_TAG_RE = re.compile(r"<at\b[^>]*>.*?</at>", re.IGNORECASE)
 _PLACEHOLDER_AT_RE = re.compile(r"@_user_\d+")
 
@@ -116,6 +130,23 @@ def _header_template_for_score(score: float) -> str:
     return "red"
 
 
+@contextmanager
+def _feishu_client(timeout: float) -> Iterator[httpx.Client]:
+    """Share thread-safe connection pools across Feishu requests. Auth stays per request."""
+    key = (httpx.Client, timeout)
+    with _CLIENT_LOCK:
+        if key not in _CLIENTS:
+            client = httpx.Client(timeout=timeout, trust_env=False, limits=httpx.Limits(keepalive_expiry=30))
+            _CLIENTS[key] = _CLIENT_STACK.enter_context(client)
+        client = _CLIENTS[key]
+    yield client
+
+
+def _invalidate_freebusy_cache() -> None:
+    with _FREEBUSY_CACHE_LOCK:
+        _FREEBUSY_CACHE.clear()
+
+
 def _get_tenant_access_token(force_refresh: bool = False) -> str:
     """Fetch & cache Feishu Open API `tenant_access_token`."""
     app_id = settings.feishu_app_id.strip()
@@ -135,7 +166,7 @@ def _get_tenant_access_token(force_refresh: bool = False) -> str:
             return str(_TOKEN_CACHE["token"])
 
     url = "https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal"
-    with httpx.Client(timeout=10.0, trust_env=False) as client:
+    with _feishu_client(timeout=10.0) as client:
         r = client.post(url, json={"app_id": app_id, "app_secret": app_secret})
         data = r.json()
         if data.get("code") == 0 and data.get("tenant_access_token"):
@@ -2119,7 +2150,7 @@ def _compute_quick_interview_slots(
     except Exception:
         pass
 
-    if len(slots) < max_slots:
+    if not settings.is_feishu_app_configured and len(slots) < max_slots:
         now = datetime.now(CN_TZ)
         seen_starts = {s["start"] for s in slots}
         candidate_hours = (10, 14, 16)
@@ -2333,7 +2364,10 @@ def build_interview_booked_card(
     if resume_url.startswith(("http://", "https://")):
         doc_row.append(_make_url_button("📎 查看简历原件", resume_url, btn_type="default"))
     if doc_url.startswith(("http://", "https://")):
-        doc_row.append(_make_url_button("📄 打开五段式云文档题本", doc_url, btn_type="default"))
+        doc_btn_label = "📄 打开AI初面文字稿与复试题" if booking.get("doc_is_round2_transcript") else "📄 打开五段式云文档题本"
+        doc_row.append(_make_url_button(doc_btn_label, doc_url, btn_type="default"))
+    elif booking.get("enrichment_deferred"):
+        vc_md += "\n题本正在生成，稍后发送到本会话。"
 
     elements: list[dict[str, Any]] = [
         {
@@ -2362,7 +2396,7 @@ def build_interview_booked_card(
                     "elements": [
                         {
                             "tag": "markdown",
-                            "content": f"**飞书视频会议**\n{vc_md}\n\n**当前流程状态**\n{status_label}（已同步多维表格）",
+                            "content": f"**飞书视频会议**\n{vc_md}\n\n**当前流程状态**\n{status_label}",
                         }
                     ],
                 },
@@ -2495,7 +2529,7 @@ def list_bot_chats() -> dict[str, Any]:
         }
     try:
         headers = _feishu_headers()
-        with httpx.Client(timeout=10.0, trust_env=False) as client:
+        with _feishu_client(timeout=10.0) as client:
             r = client.get(
                 "https://open.feishu.cn/open-apis/im/v1/chats",
                 headers=headers,
@@ -2541,7 +2575,7 @@ def test_feishu_app_connection() -> dict[str, Any]:
         headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json; charset=utf-8"}
         bot_name = ""
         bot_open_id = ""
-        with httpx.Client(timeout=10.0, trust_env=False) as client:
+        with _feishu_client(timeout=10.0) as client:
             r_bot = client.get("https://open.feishu.cn/open-apis/bot/v3/info", headers=headers)
             bot_data = r_bot.json()
             if bot_data.get("code") == 0:
@@ -2610,7 +2644,7 @@ def send_im_message(
     for attempt in range(3):
         try:
             headers = _feishu_headers()
-            with httpx.Client(timeout=20.0, trust_env=False) as client:
+            with _feishu_client(timeout=20.0) as client:
                 r = client.post(
                     f"https://open.feishu.cn/open-apis/im/v1/messages?receive_id_type={eff_id_type}",
                     headers=headers,
@@ -2658,7 +2692,7 @@ def reply_im_message(
     for attempt in range(3):
         try:
             headers = _feishu_headers()
-            with httpx.Client(timeout=20.0, trust_env=False) as client:
+            with _feishu_client(timeout=20.0) as client:
                 r = client.post(
                     f"https://open.feishu.cn/open-apis/im/v1/messages/{message_id.strip()}/reply",
                     headers=headers,
@@ -2687,7 +2721,7 @@ def patch_im_card(message_id: str, card: dict[str, Any]) -> dict[str, Any]:
     for attempt in range(3):
         try:
             headers = _feishu_headers()
-            with httpx.Client(timeout=20.0, trust_env=False) as client:
+            with _feishu_client(timeout=20.0) as client:
                 r = client.patch(
                     f"https://open.feishu.cn/open-apis/im/v1/messages/{message_id.strip()}",
                     headers=headers,
@@ -2709,7 +2743,7 @@ def download_im_file(message_id: str, file_key: str) -> bytes:
     """Download a PDF/DOCX/TXT resume file dropped into a Feishu group or bot DM."""
     headers = {"Authorization": f"Bearer {_get_tenant_access_token()}"}
     url = f"https://open.feishu.cn/open-apis/im/v1/messages/{message_id.strip()}/resources/{file_key.strip()}"
-    with httpx.Client(timeout=30.0, trust_env=False) as client:
+    with _feishu_client(timeout=30.0) as client:
         r = client.get(url, headers=headers, params={"type": "file"})
         if r.status_code >= 400:
             raise RuntimeError(f"下载飞书消息文件失败 ({r.status_code}): {r.text[:240]}")
@@ -4622,6 +4656,41 @@ def _extract_operator_name(body: dict[str, Any]) -> str:
     return "飞书群审批人"
 
 
+@lru_cache(maxsize=128)
+def _workbook_lock(candidate_id: str) -> threading.Lock:
+    # An approval and a booking may request the same workbook a few seconds apart.
+    return threading.Lock()
+
+
+def _ensure_interview_workbook(db: Session, candidate: Candidate, jd: JobDescription) -> str:
+    with _workbook_lock(candidate.id):
+        db.refresh(candidate)
+        if candidate.feishu_doc_url:
+            return candidate.feishu_doc_url
+        result = create_feishu_doc_via_openapi(db, candidate=candidate, jd=jd, sync_bitable=False)
+        if result.get("ok"):
+            schedule_live_bitable_upsert([candidate.id], reason="生成云文档题本")
+        return str(result.get("doc_url") or "")
+
+
+def _send_booking_workbook(candidate_id: str, jd_id: str, chat_id: str) -> None:
+    from backend.core import database as db_module
+
+    try:
+        with db_module.SessionLocal() as db:
+            candidate = db.get(Candidate, candidate_id)
+            jd = db.get(JobDescription, jd_id)
+            if not candidate or not jd or candidate.jd_id != jd.id:
+                return
+            url = _ensure_interview_workbook(db, candidate, jd)
+            if url:
+                send_im_message(chat_id, text=f"📄 {candidate.name} 的面试题本：{url}")
+                return
+    except Exception:
+        logging.exception("Failed to prepare interview workbook for %s", candidate_id)
+    send_im_message(chat_id, text="会议已预约。题本生成失败，可在候选人卡片上重新生成。")
+
+
 def _run_post_approval_background(
     *,
     candidate_id: str,
@@ -4643,6 +4712,19 @@ def _run_post_approval_background(
             return
         jd = db.query(JobDescription).filter(JobDescription.id == cand.jd_id).first()
         if not jd:
+            return
+
+        # After clicking "推进正式面试" (or "预约飞书会议"), push the interactive Feishu VC scheduling card!
+        if (
+            action in ("advance_interview", "open_schedule_card")
+            and settings.is_feishu_app_configured
+            and (chat_id or settings.feishu_default_chat_id.strip())
+        ):
+            target_chat = (chat_id or settings.feishu_default_chat_id).strip()
+            slots = _compute_quick_interview_slots(db, user_open_id=operator_open_id, duration_minutes=60, max_slots=4)
+            sched_card = build_interview_schedule_card(cand, jd, slots)
+            send_im_message(target_chat, card=sched_card)
+        if action == "open_schedule_card":
             return
 
         if settings.is_feishu_app_configured:
@@ -4668,15 +4750,10 @@ def _run_post_approval_background(
             )
         )
         if should_create_doc:
-            doc_res = create_feishu_doc_via_openapi(
-                db,
-                candidate=cand,
-                jd=jd,
-                sync_bitable=settings.feishu_auto_sync_bitable,
-                notify_chat=(action == "generate_doc" and bool(chat_id)),
-                chat_id=chat_id,
-            )
-            if doc_res.get("ok") and doc_res.get("doc_url") and message_id:
+            doc_url = _ensure_interview_workbook(db, cand, jd)
+            if action == "generate_doc" and doc_url and chat_id:
+                send_im_message(chat_id, text=f"📄 {cand.name} 的面试题本：{doc_url}")
+            if doc_url and message_id:
                 eval_data = json.loads(cand.evaluation_json or "{}")
                 questions = json.loads(cand.questions_json or "[]")
                 actor = _format_operator_display(operator)
@@ -4697,16 +4774,6 @@ def _run_post_approval_background(
                     updated = build_screening_card(cand, jd, eval_data, len(questions), operator_note=note)
                     patch_im_card(message_id, updated["card"])
 
-        # After clicking "推进正式面试" (or "预约飞书会议"), push the interactive Feishu VC scheduling card!
-        if (
-            action in ("advance_interview", "open_schedule_card")
-            and settings.is_feishu_app_configured
-            and (chat_id or settings.feishu_default_chat_id.strip())
-        ):
-            target_chat = (chat_id or settings.feishu_default_chat_id).strip()
-            slots = _compute_quick_interview_slots(db, user_open_id=operator_open_id, duration_minutes=60, max_slots=4)
-            sched_card = build_interview_schedule_card(cand, jd, slots)
-            send_im_message(target_chat, card=sched_card)
 
 
 def handle_card_callback(
@@ -5075,6 +5142,7 @@ def handle_card_callback(
                         organizer_open_id=raw_operator_open_id,
                         check_conflict=True,
                         auto_create_doc=True,
+                        background_chat_id=open_chat_id or settings.feishu_default_chat_id,
                     )
                     if res.get("ok"):
                         done_card = build_interview_booked_card(c_bg, j_bg, res)["card"]
@@ -5629,7 +5697,7 @@ def ensure_hiring_calendar() -> dict[str, Any]:
 
     try:
         headers = _feishu_headers()
-        with httpx.Client(timeout=15.0, trust_env=False) as client:
+        with _feishu_client(timeout=15.0) as client:
             # 1. Check if bot already has a HirePilot hiring calendar
             r_list = client.get(
                 "https://open.feishu.cn/open-apis/calendar/v4/calendars",
@@ -5764,7 +5832,7 @@ def list_feishu_calendar_events(
 
     try:
         headers = _feishu_headers()
-        with httpx.Client(timeout=15.0, trust_env=False) as client:
+        with _feishu_client(timeout=15.0) as client:
             r = client.get(
                 f"https://open.feishu.cn/open-apis/calendar/v4/calendars/{cal_id}/events",
                 headers=headers,
@@ -5826,6 +5894,7 @@ def query_feishu_freebusy(
     slot_minutes: int = 60,
     buffer_minutes: int = 15,
     target_date: str = "",
+    refresh: bool = False,
 ) -> dict[str, Any]:
     """Query real Feishu free/busy intervals (`calendar/v4/freebusy/list`) and compute conflict-free interview slots."""
     from backend.services.lark_cli import (
@@ -5845,6 +5914,22 @@ def query_feishu_freebusy(
                 ref_start = parsed_day
                 eff_days = max(eff_days, (parsed_day.date() - now.date()).days + 1)
 
+    slot_minutes_eff = max(15, min(180, int(slot_minutes or 60)))
+    buffer_minutes_eff = max(0, min(60, int(buffer_minutes or 15)))
+    cache_key = (
+        f"{settings.feishu_app_id.strip()}:{user_open_id.strip()}",
+        eff_days,
+        slot_minutes_eff,
+        buffer_minutes_eff,
+        target_date.strip(),
+    )
+    now_ts = time.time()
+    if not refresh:
+        with _FREEBUSY_CACHE_LOCK:
+            cached = _FREEBUSY_CACHE.get(cache_key)
+            if cached and now_ts - cached[0] < _FREEBUSY_CACHE_TTL_SECONDS:
+                return deepcopy(cached[1])
+
     busy_events: list[CalendarBusyEvent] = []
     data_source = "demo_sample"
     permission_missing = False
@@ -5862,11 +5947,13 @@ def query_feishu_freebusy(
         time_max = (now + timedelta(days=eff_days + 2)).replace(hour=23, minute=59, second=59, microsecond=0).isoformat()
         data_source = "real_feishu_calendar"
 
-        # 1. Query user's real primary calendar free/busy via Open API if we have their open_id
-        if user_open_id.strip().startswith("ou_"):
-            try:
-                with httpx.Client(timeout=15.0, trust_env=False) as client:
-                    r = client.post(
+        # Run the two independent calendar reads together. Keep the DB session on this thread.
+        try:
+            with _feishu_client(timeout=15.0) as client:
+                personal = None
+                if user_open_id.strip().startswith("ou_"):
+                    personal = _CALENDAR_EXECUTOR.submit(
+                        client.post,
                         "https://open.feishu.cn/open-apis/calendar/v4/freebusy/list",
                         headers=headers,
                         params={"user_id_type": "open_id"},
@@ -5878,46 +5965,38 @@ def query_feishu_freebusy(
                             "only_busy": True,
                         },
                     )
-                    data = r.json() if r.headers.get("content-type", "").startswith("application/json") else {}
-                    if r.status_code >= 400 or data.get("code") != 0:
-                        if _is_feishu_permission_error(data):
-                            permission_missing = True
-                            return {
-                                "ok": False,
-                                "mode": "live",
-                                "permission_missing": True,
-                                "required_scope": "calendar:calendar",
-                                "busy_events": [],
-                                "recommended_slots": [],
-                                "message": "飞书应用尚未开通日历忙闲权限 `calendar:calendar`，请在飞书开放平台「权限管理」勾选 `calendar:calendar` 并发布新版本后即可实时查空档约面。",
-                            }
-                    else:
-                        fb_list = (data.get("data") or {}).get("freebusy_list") or []
-                        for blk in fb_list:
-                            s_dt = _parse_event_dt(blk.get("start_time"))
-                            e_dt = _parse_event_dt(blk.get("end_time"))
-                            if s_dt and e_dt and e_dt > s_dt:
-                                busy_events.append(CalendarBusyEvent("飞书个人忙碌时段", s_dt, e_dt))
-            except Exception as exc:
-                return {
-                    "ok": False,
-                    "mode": "live",
-                    "busy_events": [],
-                    "recommended_slots": [],
-                    "message": f"查询飞书日历忙闲失败: {exc}",
-                }
-
-        # 2. Merge existing HirePilot hiring calendar events
-        ev_res = list_feishu_calendar_events(db, days_ahead=eff_days + 2)
-        if not ev_res.get("ok") and ev_res.get("permission_missing"):
+                ev_res = list_feishu_calendar_events(db, days_ahead=eff_days + 2)
+                if not ev_res.get("ok"):
+                    return {**ev_res, "busy_events": [], "recommended_slots": []}
+                if personal is not None:
+                    response = personal.result()
+                    data = response.json()
+                    if response.status_code >= 400 or data.get("code") != 0:
+                        permission_missing = _is_feishu_permission_error(data)
+                        return {
+                            "ok": False,
+                            "mode": "live",
+                            "permission_missing": permission_missing,
+                            "required_scope": "calendar:calendar",
+                            "busy_events": [],
+                            "recommended_slots": [],
+                            "message": (
+                                "飞书应用缺少日历忙闲权限 calendar:calendar，请开通权限并发布新版本。"
+                                if permission_missing else "查询飞书个人日历失败，请稍后重试。"
+                            ),
+                        }
+                    for block in (data.get("data") or {}).get("freebusy_list") or []:
+                        start = _parse_event_dt(block.get("start_time"))
+                        end = _parse_event_dt(block.get("end_time"))
+                        if start and end and end > start:
+                            busy_events.append(CalendarBusyEvent("飞书个人忙碌时段", start, end))
+        except Exception as exc:
             return {
                 "ok": False,
                 "mode": "live",
-                "permission_missing": True,
-                "required_scope": "calendar:calendar",
                 "busy_events": [],
                 "recommended_slots": [],
-                "message": ev_res.get("message", "缺少 calendar:calendar 权限"),
+                "message": f"查询飞书日历忙闲失败: {exc}",
             }
         for ev in ev_res.get("events") or []:
             s_dt = _parse_dt_cn(ev.get("start_time", ""))
@@ -5927,18 +6006,16 @@ def query_feishu_freebusy(
 
     slots = compute_free_slots_from_busy(
         busy_events,
-        reference_now=now,
+        reference_now=ref_start,
         days_ahead=eff_days,
-        slot_minutes=max(15, min(180, int(slot_minutes or 60))),
-        buffer_minutes=max(0, min(60, int(buffer_minutes or 15))),
+        slot_minutes=slot_minutes_eff,
+        buffer_minutes=buffer_minutes_eff,
         max_slots=8,
     )
     if target_date.strip():
-        day_slots = [s for s in slots if s["start"].startswith(target_date.strip())]
-        if day_slots:
-            slots = day_slots
+        slots = [s for s in slots if s["start"].startswith(target_date.strip())]
 
-    return {
+    result = {
         "ok": True,
         "mode": "live" if settings.is_feishu_app_configured else "simulated",
         "data_source": data_source,
@@ -5947,9 +6024,12 @@ def query_feishu_freebusy(
         "recommended_slots": slots[:6],
         "message": (
             f"已扫描{'真实飞书日历' if settings.is_feishu_app_configured else '演示日历'}，"
-            f"检测到 {len(busy_events)} 个忙碌时段，推荐 {len(slots[:6])} 个无冲突 {slot_minutes} 分钟面试空档。"
+            f"检测到 {len(busy_events)} 个忙碌时段，推荐 {len(slots[:6])} 个无冲突 {slot_minutes_eff} 分钟面试空档。"
         ),
     }
+    with _FREEBUSY_CACHE_LOCK:
+        _FREEBUSY_CACHE[cache_key] = (time.time(), deepcopy(result))
+    return result
 
 
 def create_feishu_interview_event(
@@ -5966,8 +6046,9 @@ def create_feishu_interview_event(
     auto_create_doc: bool = True,
     notes: str = "",
     check_conflict: bool = True,
+    background_chat_id: str = "",
 ) -> dict[str, Any]:
-    """Create a real Feishu Calendar v4 interview event with VC link, Cloud Doc workbook & attendee invite."""
+    """Book a meeting. IM callers can receive a missing workbook separately in the same chat."""
     from backend.services.lark_cli import CalendarBusyEvent, _parse_dt_cn, validate_interview_slot
 
     dt_start = _parse_dt_cn(start_str)
@@ -5987,8 +6068,9 @@ def create_feishu_interview_event(
             db,
             user_open_id=organizer_open_id,
             days_ahead=max(3, (dt_start.date() - datetime.now(CN_TZ).date()).days + 1),
+            refresh=True,
         )
-        if not fb.get("ok") and fb.get("permission_missing"):
+        if not fb.get("ok"):
             return fb
         for b in fb.get("busy_events") or []:
             bs = _parse_dt_cn(b.get("start", ""))
@@ -6000,25 +6082,48 @@ def create_feishu_interview_event(
     if val_err:
         return {"ok": False, **val_err}
 
-    if settings.is_feishu_app_configured:
+    # If candidate already completed a Round-1 AI interview with a transcript + 10 2nd-round questions Cloud Doc,
+    # reuse that doc directly for the human 2nd-round interview instead of redundantly generating a Scenario-1 workbook!
+    completed_tx_doc_url = ""
+    if not (candidate.feishu_doc_url or "").strip():
+        latest_done_sess = (
+            db.query(InterviewSession)
+            .filter(
+                InterviewSession.candidate_id == candidate.id,
+                InterviewSession.status == "completed",
+                InterviewSession.transcript_doc_url != "",
+            )
+            .order_by(InterviewSession.completed_at.desc())
+            .first()
+        )
+        if latest_done_sess and str(getattr(latest_done_sess, "transcript_doc_url", "") or "").startswith(("http://", "https://")):
+            completed_tx_doc_url = str(latest_done_sess.transcript_doc_url).strip()
+
+    has_existing_doc = bool((candidate.feishu_doc_url or "").strip() or completed_tx_doc_url)
+    defer_doc = bool(background_chat_id and auto_create_doc and not has_existing_doc)
+    if settings.is_feishu_app_configured and not defer_doc:
         ensure_candidate_feishu_resume_url(db, candidate)
 
-    # Auto-create real Cloud Doc interview workbook if missing and live app is active
-    if auto_create_doc and not candidate.feishu_doc_url and settings.is_feishu_app_configured:
+    if auto_create_doc and not defer_doc and not has_existing_doc and settings.is_feishu_app_configured:
         try:
             create_feishu_doc_via_openapi(db, candidate=candidate, jd=jd, sync_bitable=False, notify_chat=False)
             db.refresh(candidate)
         except Exception:
             pass
 
-    doc_url = (candidate.feishu_doc_url or "").strip()
+    doc_url = (candidate.feishu_doc_url or "").strip() or completed_tx_doc_url
+    doc_is_round2_transcript = bool(completed_tx_doc_url and not (candidate.feishu_doc_url or "").strip())
     resume_url = (getattr(candidate, "feishu_resume_url", "") or "").strip()
     summary = f"【正式面试】{candidate.name} - {jd.title}"
     desc_lines = [
         f"候选人：{candidate.name}（AI 匹配分 {candidate.overall_score:.1f} / 10 · {candidate.recommendation}）",
         f"应聘岗位：{jd.title}（{jd.department}）",
         f"面试官：{interviewer_name}",
-        f"五段式面试题本云文档：{doc_url or '可在 HirePilot 一键生成'}",
+        (
+            f"AI初面逐字稿与真人复试建议题云文档：{doc_url}"
+            if doc_is_round2_transcript
+            else f"五段式面试题本云文档：{doc_url or '可在 HirePilot 一键生成'}"
+        ),
     ]
     if resume_url:
         desc_lines.append(f"候选人简历原件：{resume_url}")
@@ -6065,6 +6170,7 @@ def create_feishu_interview_event(
             "vc_url": "",
             "app_link": "",
             "doc_url": doc_url,
+            "doc_is_round2_transcript": doc_is_round2_transcript,
             "resume_url": resume_url,
             "pipeline_status": candidate.pipeline_status,
             "pipeline_status_label": PIPELINE_STATUS_LABELS.get(candidate.pipeline_status, candidate.pipeline_status),
@@ -6087,7 +6193,7 @@ def create_feishu_interview_event(
             "vchat": {"vc_type": "vc"},
             "attendee_ability": "can_modify_event",
         }
-        with httpx.Client(timeout=20.0, trust_env=False) as client:
+        with _feishu_client(timeout=20.0) as client:
             r = client.post(
                 f"https://open.feishu.cn/open-apis/calendar/v4/calendars/{cal_id}/events",
                 headers=headers,
@@ -6161,12 +6267,19 @@ def create_feishu_interview_event(
         db.add(log)
         db.commit()
         db.refresh(candidate)
+        _invalidate_freebusy_cache()
 
-        if settings.is_feishu_app_configured:
-            ensure_candidate_feishu_resume_url(db, candidate)
-
-        if settings.feishu_auto_sync_bitable and settings.is_feishu_bitable_configured:
-            sync_candidate_to_bitable(db, candidate, jd, reason="飞书日历约面")
+        # A completed booking must stay successful even if a follow-up service is unavailable.
+        try:
+            if background_chat_id:
+                schedule_live_bitable_upsert([candidate.id], reason="飞书日历约面")
+                if defer_doc:
+                    _BOOKING_DOC_EXECUTOR.submit(_send_booking_workbook, candidate.id, jd.id, background_chat_id)
+            elif settings.feishu_auto_sync_bitable and settings.is_feishu_bitable_configured:
+                sync_candidate_to_bitable(db, candidate, jd, reason="飞书日历约面")
+        except Exception:
+            defer_doc = False
+            logging.exception("Failed to start post-booking work for %s", candidate.id)
 
         return {
             "ok": True,
@@ -6180,14 +6293,16 @@ def create_feishu_interview_event(
             "vc_url": vc_url,
             "app_link": app_link,
             "doc_url": doc_url,
+            "doc_is_round2_transcript": doc_is_round2_transcript,
             "resume_url": resume_url,
             "invited_ok": invited_ok,
+            "enrichment_deferred": defer_doc,
             "pipeline_status": candidate.pipeline_status,
             "pipeline_status_label": PIPELINE_STATUS_LABELS.get(candidate.pipeline_status, candidate.pipeline_status),
             "message": (
                 f"已成功创建真实飞书面试日程「{summary}」（{start_fmt} ~ {end_fmt}），"
                 f"{'已发送飞书日程邀请至你的日历，' if invited_ok else ''}"
-                f"并已同步推进多维表格状态为「{PIPELINE_STATUS_LABELS.get(candidate.pipeline_status, candidate.pipeline_status)}」。"
+                f"当前状态为「{PIPELINE_STATUS_LABELS.get(candidate.pipeline_status, candidate.pipeline_status)}」。"
             ),
         }
     except Exception as exc:
@@ -6253,6 +6368,7 @@ def update_feishu_calendar_event(
         )
         db.add(log)
         db.commit()
+        _invalidate_freebusy_cache()
         return {
             "ok": True,
             "mode": "simulated",
@@ -6269,7 +6385,7 @@ def update_feishu_calendar_event(
 
     try:
         headers = _feishu_headers()
-        with httpx.Client(timeout=15.0, trust_env=False) as client:
+        with _feishu_client(timeout=15.0) as client:
             r = client.patch(
                 f"https://open.feishu.cn/open-apis/calendar/v4/calendars/{cal_id}/events/{clean_id}",
                 headers=headers,
@@ -6297,6 +6413,7 @@ def update_feishu_calendar_event(
         )
         db.add(log)
         db.commit()
+        _invalidate_freebusy_cache()
         return {
             "ok": True,
             "mode": "live",
@@ -6342,7 +6459,7 @@ def delete_feishu_calendar_event(
 
     try:
         headers = _feishu_headers()
-        with httpx.Client(timeout=15.0, trust_env=False) as client:
+        with _feishu_client(timeout=15.0) as client:
             r = client.delete(
                 f"https://open.feishu.cn/open-apis/calendar/v4/calendars/{cal_id}/events/{clean_id}",
                 headers=headers,
@@ -6370,6 +6487,7 @@ def delete_feishu_calendar_event(
         )
         db.add(log)
         db.commit()
+        _invalidate_freebusy_cache()
         return {"ok": True, "mode": "live", "event_id": clean_id, "message": f"已成功取消真实飞书面试日程（{clean_id}）并通知参会人。"}
     except Exception as exc:
         return {"ok": False, "mode": "live", "message": f"取消飞书日程异常: {exc}"}

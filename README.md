@@ -226,7 +226,7 @@ HirePilot-AI/
 | **飞书 Copilot 与降级** | `feishu_agent.py`、`local_intelligence.py` | 飞书 37 工具多模态 ReAct Agent + 无损附件句柄 + 24 小时 SQLite 持久化多轮记忆；免 API Key 高保真本地确定性降级引擎 |
 | **业务与协同服务** | `workbook.py`、`hard_filter.py`、`asr.py`、`tts.py`、`interview_invite.py`、`feishu.py`、`feishu_ws.py`、`flywheel.py`、`lifecycle.py`、`question_bank.py`、`lark_cli.py` | 五段式规划与自定义必问题、硬性门槛过滤、16kHz WAV 服务端 ASR + Edge TTS、免登录候选人门户、Card 2.0/22 列多维表格/云文档/VC 约面、WS 长连接、HR 校准飞轮与 90 天人才库治理 |
 | **前端 SPA** | `frontend/src/views/`、`components/`、`utils/audioRecorder.ts` | HR 工作台（总览 / 智能筛选 / AI 模拟面试只读回放与复试题库 / 飞书协同中心 / 模型与 Prompt）、候选人独立面试门户与零依赖 WAV 录音器 |
-| **文档与测试** | `docs/*.md`、`tests/test_hirepilot.py` | 交付物 4（Prompt 设计）、交付物 5（9 大难点复盘）、演示分镜、飞书接入指南与 **45 项端到端自动化回归测试** |
+| **文档与测试** | `docs/*.md`、`tests/test_hirepilot.py` | 交付物 4（Prompt 设计）、交付物 5（9 大难点复盘）、演示分镜、飞书接入指南与 **47 项端到端自动化回归测试** |
 
 ---
 
@@ -307,7 +307,7 @@ uv run python run.py
 uv run pytest -v
 ```
 
-当前共包含 **45 项自动化回归测试**，完整覆盖：
+当前共包含 **47 项自动化回归测试**，完整覆盖：
 1. **文档解析与结构化档案**：PDF 视觉坐标重排 / Word 表格提取 / 扫描件拦截 / 完整结构化简历字段与分组技能自动补全；
 2. **Harness 防幻觉与跨行业防通胀评分**：JSON 清洗与校验自愈、原文精确/4-gram 核验、0–10 全链路分数统一、JD 驱动多学科客观事实审计（CS/AI、理工交叉、硬件、设计、商科等无偏见防拍马屁校准）、五维权重零 LLM 即时重算；
 3. **场景一与硬性筛选**：每岗位结构化硬门槛（年限/学历/985·211/技能）持久化与一键淘汰、按需触发 12 题五段式定制题本 + Critic 自反思、HR/技术自定义必问题 CRUD 且严格优先于 AI 题、并发 SSE + ROI 按需出题、HR 校准数据飞轮；

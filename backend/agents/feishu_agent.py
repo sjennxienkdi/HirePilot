@@ -151,6 +151,8 @@ def get_inbound_attachment(attachment_id: str) -> dict[str, Any] | None:
             return None
         return item
 
+
+
 _STATUS_ALIAS_MAP: dict[str, str] = {
     "screened": "screened",
     "待评审": "screened",
@@ -2111,6 +2113,7 @@ def _execute_tool(
             organizer_open_id=operator_open_id,
             interviewer_name=str(args.get("interviewer_name") or "面试官"),
             auto_create_doc=True,
+            background_chat_id=chat_id if mode == "live" else "",
             notes=str(args.get("notes") or ""),
             check_conflict=True,
         )
@@ -2904,42 +2907,63 @@ def _execute_tool(
 # 5. Deterministic Natural-Language Fallback (Demo / No-Tools Mode)
 # ============================================================
 
-def _extract_chinese_datetime(text: str, now: datetime) -> str:
-    """Extract common Chinese relative/absolute date-time expressions into `YYYY-MM-DD HH:MM`."""
-    m_abs = re.search(r"(20\d{2}[-/]\d{1,2}[-/]\d{1,2})\s*(\d{1,2})[:点时](\d{2})?", text)
-    if m_abs:
-        d_part = m_abs.group(1).replace("/", "-")
-        hh = int(m_abs.group(2))
-        mm = int(m_abs.group(3) or 0)
-        return f"{d_part} {hh:02d}:{mm:02d}"
+_DAY_PATTERN = r"20\d{2}[-/]\d{1,2}[-/]\d{1,2}|大后天|后天|明天|明日|今天|今日"
+_TIME_PATTERN = r"(上午|下午|晚上|中午)?\s*(\d{1,2})\s*(?:[:：](\d{2})|[点时]\s*(半|\d{1,2})?分?)"
+_DURATION_PATTERN = r"(\d{1,3})\s*分钟|半小时|([一两二三四1-4])\s*(?:个)?小时"
 
-    day_offset = 1
-    if "今天" in text or "今日" in text:
-        day_offset = 0
-    elif "后天" in text:
-        day_offset = 2
-    elif "大后天" in text:
-        day_offset = 3
-    elif "明天" in text or "明日" in text:
-        day_offset = 1
-    else:
+
+def _requested_day(text: str, now: datetime) -> str:
+    match = re.search(_DAY_PATTERN, text)
+    if not match:
+        return ""
+    day = match.group()
+    offsets = {"今日": 0, "今天": 0, "明天": 1, "明日": 1, "后天": 2, "大后天": 3}
+    if day in offsets:
+        return (now + timedelta(days=offsets[day])).date().isoformat()
+    try:
+        return datetime.strptime(day.replace("/", "-"), "%Y-%m-%d").date().isoformat()
+    except ValueError:
         return ""
 
-    target_day = now + timedelta(days=day_offset)
-    m_time = re.search(r"(上午|下午|晚上)?\s*(\d{1,2})\s*(?:点|:|时)\s*(半|\d{1,2})?", text)
-    if m_time:
-        period = m_time.group(1) or ""
-        hh = int(m_time.group(2))
-        mm_raw = m_time.group(3) or "0"
-        mm = 30 if mm_raw == "半" else int(mm_raw)
-        if period in ("下午", "晚上") and hh < 12:
-            hh += 12
-        return f"{target_day.strftime('%Y-%m-%d')} {hh:02d}:{mm:02d}"
-    if "下午" in text:
-        return f"{target_day.strftime('%Y-%m-%d')} 15:00"
-    if "上午" in text:
-        return f"{target_day.strftime('%Y-%m-%d')} 10:00"
-    return f"{target_day.strftime('%Y-%m-%d')} 14:30"
+
+def _duration_minutes(text: str) -> int:
+    match = re.search(_DURATION_PATTERN, text)
+    if not match:
+        return 60
+    if match[1]:
+        return int(match[1])
+    if not match[2]:
+        return 30
+    hours = {"一": 1, "两": 2, "二": 2, "三": 3, "四": 4}
+    return int(hours.get(match[2], match[2])) * 60
+
+
+def _extract_chinese_datetime(text: str, now: datetime) -> str:
+    """Keep '10点30分' as a clock time and '10点30分钟一面' as a duration."""
+    day = _requested_day(text, now)
+    clock = re.search(_TIME_PATTERN, re.sub(_DURATION_PATTERN, "", text))
+    if not day or not clock:
+        return ""
+    period, hour, colon_minutes, point_minutes = clock.groups()
+    hour = int(hour)
+    minutes = 30 if point_minutes == "半" else int(colon_minutes or point_minutes or 0)
+    if period in ("下午", "晚上") and hour < 12 or period == "中午" and hour < 6:
+        hour += 12
+    if hour > 23 or minutes > 59:
+        return ""
+    return f"{day} {hour:02d}:{minutes:02d}"
+
+
+def _booking_reply(result: dict[str, Any]) -> str:
+    if not result.get("ok"):
+        return f"⚠️ {result.get('message') or result.get('error')}"
+    lines = [f"📅 {result['message']}"]
+    for key, label in (("vc_url", "飞书视频会议"), ("app_link", "查看日程"), ("doc_url", "面试题本")):
+        if result.get(key):
+            lines.append(f"• {label}：{result[key]}")
+    if result.get("enrichment_deferred"):
+        lines.append("• 题本正在生成，稍后发到这里。")
+    return "\n".join(lines)
 
 
 def _find_mentioned_candidate_name(db: Session, text: str) -> str:
@@ -3201,7 +3225,10 @@ def _run_deterministic_agent_fallback(
         return (f"✅ {res['message']}" if res.get("ok") else f"⚠️ {res.get('message') or res.get('error')}"), tools_used
 
     # 3. Schedule interview
-    if any(k in text for k in ("预约", "约面", "约一", "约个", "安排面试", "订个面试")):
+    schedule_words = any(k in text for k in ("预约", "约面", "约一", "约个", "安排面试", "订个面试")) or (
+        "约" in text and any(k in text for k in ("一面", "面试", "会议"))
+    )
+    if schedule_words:
         start_dt = _extract_chinese_datetime(text, now)
         if not start_dt:
             fb = _call("check_calendar_freebusy", {"days_ahead": 3, "slot_minutes": 60})
@@ -3219,13 +3246,9 @@ def _run_deterministic_agent_fallback(
                 )
         res = _call(
             "schedule_interview",
-            {"name": mentioned_name, "jd_keyword": mentioned_jd_kw, "start_time": start_dt, "duration_minutes": 60},
+            {"name": mentioned_name, "jd_keyword": mentioned_jd_kw, "start_time": start_dt, "duration_minutes": _duration_minutes(text)},
         )
-        if res.get("ok"):
-            extra = f"\n• 飞书视频会议：{res['vc_url']}" if res.get("vc_url") else ""
-            doc_line = f"\n• 面试题本云文档：{res['doc_url']}" if res.get("doc_url") else ""
-            return f"📅 {res['message']}{extra}{doc_line}", tools_used
-        return f"⚠️ {res.get('message') or res.get('error')}", tools_used
+        return _booking_reply(res), tools_used
 
     # 4. Check free/busy or list calendar events
     if any(k in text for k in ("空档", "有空", "什么时候空", "忙闲", "空闲")):
@@ -3366,6 +3389,184 @@ def _run_deterministic_agent_fallback(
 # 6. Main ReAct Agent Runner (Live LLM Tool-Calling + Fallback)
 # ============================================================
 
+
+def _run_confident_fast_path(
+    db: Session,
+    text: str,
+    *,
+    chat_key: str,
+    chat_id: str,
+    operator_open_id: str,
+    mode: str,
+) -> tuple[str, list[dict[str, Any]]] | None:
+    """Handle high-confidence, low-ambiguity requests without an LLM round trip."""
+    clean = (text or "").strip()
+    if not clean:
+        return None
+
+    tools_used: list[dict[str, Any]] = []
+
+    def call(name: str, args: dict[str, Any]) -> dict[str, Any]:
+        result = _execute_tool(
+            db,
+            name,
+            args,
+            chat_key=chat_key,
+            chat_id=chat_id,
+            operator_open_id=operator_open_id,
+            mode=mode,
+        )
+        tools_used.append({"tool": name, "args": args, "ok": bool(result.get("ok", True))})
+        return result
+
+    mutation_markers = ("关闭", "暂停", "重新开启", "重启", "切换", "删除", "淘汰", "移入", "批量")
+    compound_or_extra_markers = (
+        *mutation_markers,
+        "顺便",
+        "同时",
+        "并且",
+        "另外",
+        "以及",
+        "然后",
+        "取消",
+        "删掉",
+        "撤销",
+        "改期",
+        "改到",
+        "挪到",
+        "门槛",
+        "设定",
+        "设置",
+        "修改",
+        "改为",
+        "推进",
+        "录用",
+        "人才库",
+        "必问",
+        "追加",
+        "对比",
+        "推给我",
+        "最高",
+        "排序",
+        "匹配",
+        "筛选",
+        "捞人",
+        "重发",
+    )
+
+    # A pasted JD has a high-confidence keyword classification. Skip fast path if the
+    # user explicitly appended extra instructions (e.g. hard criteria or locking active JD).
+    has_jd_extra_directive = bool(
+        re.search(
+            r"(?:设[定置]?[^。\n]{0,12}门槛|硬性?门槛|设为默认|锁[定为][^。\n]{0,8}岗位|顺便[^。\n]{0,12}(?:设|捞|筛|改))",
+            clean,
+        )
+    )
+    if len(clean) >= 40 and not any(k in clean for k in mutation_markers) and not has_jd_extra_directive:
+        doc_cls = classify_uploaded_document("", clean)
+        if doc_cls.get("doc_type") == "jd" and float(doc_cls.get("confidence") or 0) >= 0.55:
+            result = call("create_job_description", {"raw_text": clean, "set_as_active": False})
+            if not result.get("ok"):
+                return f"⚠️ 建岗失败：{result.get('error') or '请检查 JD 内容'}", tools_used
+            skills = ", ".join(result.get("must_have_skills") or []) or "已解析"
+            education = result.get("education_requirement") or "不限"
+            title = str(result.get("title") or "新岗位")
+            message = str(result.get("message") or f"已建立岗位 JD「{title}」")
+            return (
+                f"📋 {message}\n"
+                f"• 必备技能：{skills}\n"
+                f"• 经验/学历：{result.get('min_years', 0)}年+ / {education}",
+                tools_used,
+            )
+
+    # Listing jobs and simple recruiting counts are local database reads. Only take the
+    # fast path for concise, single-intent read queries so compound/action requests stay on the LLM Agent.
+    asks_for_jobs = any(k in clean for k in ("岗位", "招聘", "职位"))
+    asks_for_job_list = asks_for_jobs and any(
+        k in clean for k in ("列表", "有哪些", "在招", "招聘中", "收到", "几份简历", "多少份简历")
+    )
+    if asks_for_job_list and len(clean) <= 60 and not any(k in clean for k in compound_or_extra_markers):
+        only_active = any(k in clean for k in ("在招", "招聘中"))
+        jobs_result = call("list_jobs", {"only_active": only_active})
+        jobs = jobs_result.get("jobs") or []
+        if not jobs:
+            return "当前没有符合条件的招聘岗位。", tools_used
+
+        asks_for_counts = any(k in clean for k in ("收到", "几份简历", "多少份简历", "人数", "情况"))
+        if asks_for_counts:
+            overview = call("get_recruiting_overview", {})
+            lines = [
+                f"• {job['title']}（{job.get('department') or '无部门标注'}）：收到 {job.get('candidate_count', 0)} 份简历，计划招聘 {job.get('headcount', 1)} 人，已录用 {job.get('hired_count', 0)} 人"
+                for job in jobs
+            ]
+            reply = f"目前有 {len(jobs)} 个岗位{'正在招聘' if only_active else ''}，各岗位简历情况如下：\n\n" + "\n".join(lines)
+            if overview.get("total_candidates") is not None:
+                reply += f"\n\n候选人总数：{overview.get('total_candidates', 0)} 人"
+            return reply, tools_used
+
+        status_labels = {"active": "招聘中", "paused": "暂停招聘", "closed": "已结束"}
+        lines = [
+            f"• {job['title']} — {status_labels.get(job.get('status', 'active'), job.get('status_label', '招聘中'))}，计划 {job.get('headcount', 1)} 人／已录用 {job.get('hired_count', 0)} 人，候选人 {job.get('candidate_count', 0)} 人"
+            for job in jobs
+        ]
+        default_title = next((job["title"] for job in jobs if job.get("is_active")), "未锁定")
+        return (
+            f"📋 招聘岗位列表（共 {len(jobs)} 个）\n"
+            + "\n".join(lines)
+            + f"\n\n当前默认筛选岗位：{default_title}。",
+            tools_used,
+        )
+
+    # An explicit date and time make this single-intent scheduling request unambiguous.
+    # Leave cancellations, reschedules, and multi-step requests on the full Agent path.
+    schedule_blockers = ("取消", "删掉", "撤销", "改期", "改到", "挪到", "顺便", "同时", "并且", "另外")
+    schedule_words = any(k in clean for k in ("预约", "约面", "安排面试", "约一面", "订个面试")) or (
+        "约" in clean and any(k in clean for k in ("一面", "面试", "会议"))
+    )
+    if schedule_words and not any(k in clean for k in schedule_blockers):
+        if _extract_chinese_datetime(clean, datetime.now(CN_TZ)):
+            return _run_deterministic_agent_fallback(
+                db,
+                clean,
+                chat_key=chat_key,
+                chat_id=chat_id,
+                operator_open_id=operator_open_id,
+                mode=mode,
+            )
+
+    # Pure calendar reads have deterministic output; compound/mutation requests stay on the full Agent path.
+    cal_read_blockers = (
+        "取消",
+        "删掉",
+        "撤销",
+        "改期",
+        "改到",
+        "挪到",
+        "预约",
+        "约面",
+        "安排面试",
+        "推进",
+        "淘汰",
+        "人才库",
+        "顺便",
+        "同时",
+        "并且",
+        "另外",
+    )
+    if any(
+        k in clean for k in ("空档", "有空", "什么时候空", "忙闲", "空闲", "近期日程", "有哪些面试", "面试安排", "我的会议")
+    ) and not any(k in clean for k in cal_read_blockers):
+        return _run_deterministic_agent_fallback(
+            db,
+            clean,
+            chat_key=chat_key,
+            chat_id=chat_id,
+            operator_open_id=operator_open_id,
+            mode=mode,
+        )
+
+    return None
+
 def _build_agent_system_prompt(db: Session, chat_key: str, operator_open_id: str) -> str:
     now = datetime.now(CN_TZ)
     weekday_cn = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"][now.weekday()]
@@ -3460,6 +3661,7 @@ def run_feishu_copilot_agent(
     image_data_urls: list[str] | None = None,
 ) -> dict[str, Any]:
     """Run the natural-language & multimodal Feishu Hiring Copilot Agent with native LLM Tool Calling."""
+    started_at = time.perf_counter()
     clean_text = re.sub(r"<at\b[^>]*>.*?</at>", " ", text or "", flags=re.IGNORECASE)
     clean_text = re.sub(r"@_user_\d+", " ", clean_text).replace("@HirePilot", " ").replace("@招聘助手", " ")
     # Preserve newlines so multi-line pasted JDs & resumes parse titles/sections cleanly!
@@ -3501,7 +3703,22 @@ def run_feishu_copilot_agent(
     reply_text = ""
     vision_error_msg = ""
 
-    if settings.is_llm_configured:
+    # Keep high-confidence requests off the slow ReAct path. Images and staged
+    # attachments always stay on the multimodal/full Agent path.
+    if not valid_images and not attachment_id:
+        fast_result = _run_confident_fast_path(
+            db,
+            clean_text,
+            chat_key=chat_key,
+            chat_id=chat_id,
+            operator_open_id=operator_open_id,
+            mode=mode,
+        )
+        if fast_result is not None:
+            reply_text, tools_trace = fast_result
+            engine_used = "deterministic_fast_path"
+
+    if not reply_text and settings.is_llm_configured:
         try:
             client = llm_gateway._build_client()
             sys_prompt = _build_agent_system_prompt(db, chat_key, operator_open_id)
@@ -3616,6 +3833,7 @@ def run_feishu_copilot_agent(
 
     clean_event_id = (event_id or "").strip()
     tool_names = [t["tool"] for t in tools_trace]
+    duration_ms = max(1, int((time.perf_counter() - started_at) * 1000))
     log = FeishuEventLog(
         event_type="feishu_agent",
         direction="inbound",
@@ -3625,11 +3843,21 @@ def run_feishu_copilot_agent(
         title=f"飞书自然语言 Agent · {clean_text[:32]}" + (f" [{len(tool_names)}工具]" if tool_names else ""),
         status="success",
         payload_json=json.dumps(
-            {"operator": operator, "text": clean_text, "chat_id": chat_id, "engine": engine_used},
+            {
+                "operator": operator,
+                "text": clean_text,
+                "chat_id": chat_id,
+                "engine": engine_used,
+                "duration_ms": duration_ms,
+            },
             ensure_ascii=False,
         ),
         response_json=json.dumps(
-            {"reply": reply_text, "tools_used": tools_trace},
+            {
+                "reply": reply_text,
+                "tools_used": tools_trace,
+                "duration_ms": duration_ms,
+            },
             ensure_ascii=False,
         ),
     )

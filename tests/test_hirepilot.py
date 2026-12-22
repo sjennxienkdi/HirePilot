@@ -2149,6 +2149,12 @@ def test_feishu_natural_language_agent_reports_bitable_calendar_and_react_loop(
     """
     from backend.agents import feishu_agent as agent_mod
 
+    parse_now = datetime.now(feishu_service.CN_TZ)
+    expected_start = (parse_now + timedelta(days=1)).strftime("%Y-%m-%d") + " 10:00"
+    assert agent_mod._extract_chinese_datetime("帮刘XX约明天上午10点60分钟一面", parse_now) == expected_start
+    assert agent_mod._duration_minutes("60分钟一面") == 60
+    assert agent_mod._duration_minutes("90分钟技术面试") == 90
+
     agent_mod.clear_chat_memory()
     ensure_sample_files_generated()
     cands = client.get("/api/candidates").json()["items"]
@@ -2159,6 +2165,28 @@ def test_feishu_natural_language_agent_reports_bitable_calendar_and_react_loop(
     target_name = target["name"]
     jds_map = {j["id"]: j["title"] for j in client.get("/api/jds").json()["items"]}
     target_jd_title = jds_map.get(target["jd_id"], "")
+
+    r_jobs = client.post(
+        "/api/feishu/agent/chat",
+        json={
+            "text": "现在有哪些岗位在招？每个岗位分别收到了几份简历？",
+            "operator": "ou_hr_boss_1",
+            "chat_id": "oc_dm_test_001",
+        },
+    )
+    assert r_jobs.status_code == 200
+    jobs_data = r_jobs.json()
+    assert jobs_data["engine"] == "deterministic_fast_path"
+    assert [tool["tool"] for tool in jobs_data["tools_used"]] == ["list_jobs", "get_recruiting_overview"]
+    assert "**" not in jobs_data["reply"]
+    assert "收到" in jobs_data["reply"]
+    pasted_jd = (
+        "岗位名称：测试用-多模态招聘 Agent 工程师\n"
+        "岗位职责：负责招聘 Agent 与飞书开放平台集成能力的开发和维护。\n"
+        "任职要求：具备 3 年以上 Python 服务端开发经验，熟悉 FastAPI、LLM Agent 和结构化数据。"
+    )
+    assert feishu_ws_service._needs_processing_ack(pasted_jd) is True
+    assert feishu_ws_service._needs_processing_ack("查一下招聘岗位列表") is False
 
     # Configure mock live Feishu App + Bitable + Calendar Open APIs
     monkeypatch.setattr(settings, "feishu_app_id", "cli_agent_test_001")
@@ -2326,10 +2354,29 @@ def test_feishu_natural_language_agent_reports_bitable_calendar_and_react_loop(
     assert r_book.status_code == 200
     d_book = r_book.json()
     assert any(t["tool"] == "schedule_interview" and t["ok"] for t in d_book["tools_used"])
+    booking_tool = next(t for t in d_book["tools_used"] if t["tool"] == "schedule_interview")
+    assert booking_tool["args"]["duration_minutes"] == 60
     assert "https://vc.feishu.cn/j/evt_cal_1" in d_book["reply"]
     assert len(cal_events_store) == 1
     assert any(a["user_id"] == "ou_hr_boss_1" for att in invited_attendees for a in att.get("attendees", []))
     assert settings.feishu_calendar_id == "feishu.cn_hirepilot_cal_001"
+
+    # A second request for the same start time, now with a 90-minute duration,
+    # must preserve that duration and reject the conflict without creating a duplicate.
+    r_conflict = client.post(
+        "/api/feishu/agent/chat",
+        json={
+            "text": f"帮{target_jd_title}岗位的{target_name}约 {future_day} 15:00 90分钟技术一面",
+            "operator": "ou_hr_boss_1",
+            "chat_id": "oc_dm_test_001",
+        },
+    )
+    assert r_conflict.status_code == 200
+    conflict_data = r_conflict.json()
+    conflict_tool = next(t for t in conflict_data["tools_used"] if t["tool"] == "schedule_interview")
+    assert conflict_tool["args"]["duration_minutes"] == 90
+    assert conflict_tool["ok"] is False
+    assert len(cal_events_store) == 1
 
     r_list = client.get("/api/feishu/calendar/events")
     assert r_list.status_code == 200
@@ -3319,6 +3366,69 @@ def test_feishu_rich_text_post_jd_message_extraction_and_auto_create(client: Tes
     after_jds = client.get("/api/jds").json()["items"]
     assert len(after_jds) == before_jds + 1
     assert any("Agent" in j["title"] or "后端" in j["title"] for j in after_jds)
+
+
+def test_feishu_live_jd_file_bypasses_outer_agent(client: TestClient, monkeypatch):
+    """A high-confidence JD file should reach the existing structured JD/card flow directly."""
+    from backend.agents import feishu_agent as agent_mod
+    from backend.services import feishu_ws as ws_mod
+
+    monkeypatch.setattr(settings, "demo_mode", False)
+    monkeypatch.setattr(settings, "llm_api_key", "sk-test-live-jd-file")
+    monkeypatch.setattr(settings, "feishu_app_id", "cli_test_live_jd_file")
+    monkeypatch.setattr(settings, "feishu_app_secret", "sec_test_live_jd_file")
+    jd_text = (
+        "岗位名称：测试 JD 文件 Agent 工程师\n"
+        "岗位职责：负责招聘自动化 Agent 和工具调用服务建设。\n"
+        "任职要求：3 年以上 Python 经验，熟悉 MCP、LangGraph 与飞书开放平台。\n"
+        "加分项：具备生产环境故障排查和服务优化经验。"
+    )
+    received: list[dict] = []
+    replies: list[dict] = []
+
+    monkeypatch.setattr(ws_mod, "download_im_file", lambda message_id, file_key: jd_text.encode("utf-8"))
+    monkeypatch.setattr(
+        ws_mod,
+        "reply_im_message",
+        lambda message_id, text=None, card=None: replies.append({"message_id": message_id, "text": text, "card": card})
+        or {"ok": True, "message_id": "om_test_jd_ack"},
+    )
+
+    def process_jd(db, **kwargs):
+        received.append(kwargs)
+        return {"ok": True, "doc_type": "jd", "jd_id": "jd_test_live_file", "jd_title": "测试 JD 文件 Agent 工程师"}
+
+    monkeypatch.setattr(ws_mod, "process_incoming_feishu_jd_file", process_jd)
+    monkeypatch.setattr(
+        agent_mod.llm_gateway,
+        "_build_client",
+        lambda: pytest.fail("the outer Agent should not be called for a high-confidence JD file"),
+    )
+
+    result = ws_mod.dispatch_feishu_im_message_payload(
+        {
+            "header": {"event_id": f"evt_live_jd_{uuid4().hex[:10]}"},
+            "event": {
+                "sender": {"sender_type": "user", "sender_id": {"open_id": "ou_test_jd_uploader"}},
+                "message": {
+                    "message_id": f"om_live_jd_{uuid4().hex[:10]}",
+                    "chat_id": "oc_test_live_jd_file",
+                    "chat_type": "p2p",
+                    "message_type": "file",
+                    "content": json.dumps({"file_key": "fk_test_jd_file", "file_name": "新岗位JD.txt"}),
+                },
+            },
+        },
+        mode="live",
+    )
+
+    assert result["ok"] is True
+    assert result["doc_type"] == "jd"
+    assert len(received) == 1
+    assert received[0]["filename"] == "新岗位JD.txt"
+    assert received[0]["doc_text"] == jd_text
+    assert replies[0]["message_id"].startswith("om_live_jd_")
+    assert "结构化建档" in replies[0]["text"]
 
 
 def test_agent_first_unified_llm_tool_calling_for_greetings_files_and_ai_invite(
@@ -4851,6 +4961,123 @@ def test_feishu_chat_memory_24h_sqlite_persistence_and_push_jd_card(client: Test
         assert res["ok"] is True
         assert res["card_pushed"] is True
         assert res["jd_id"] == jd_id
+
+
+def test_feishu_fast_path_guards_and_round2_doc_reuse_on_booking(client: TestClient):
+    """Verify fast-path never hijacks compound/action queries, ack handles lowercase 'jd',
+    reschedule invalidates freebusy cache, and booking reuses completed AI interview transcript+R2 doc."""
+    from datetime import datetime, timedelta
+    from backend.agents import feishu_agent as fa
+    from backend.core.database import SessionLocal
+    from backend.models.orm import Candidate, InterviewSession, JobDescription
+    from backend.services import feishu as fs
+    from backend.services import feishu_ws as ws
+
+    # 1. Lowercase 'jd' triggers processing ack cleanly
+    assert ws._needs_processing_ack("帮我看下这个 jd") is True
+
+    with SessionLocal() as db:
+        # 2. Compound / action queries MUST return None from fast path so full 37-tool LLM Agent handles them
+        for complex_q in (
+            "给招聘中的算法岗位设硬门槛：本科 3 年+",
+            "看看在招岗位里分数最高的 3 位候选人推给我",
+            "查下明天有没有空档，顺便把张三放入人才库",
+            "把明天下午 3 点预约的面试改期到后天上午 10 点",
+        ):
+            assert (
+                fa._run_confident_fast_path(
+                    db,
+                    complex_q,
+                    chat_key="oc_guard_test",
+                    chat_id="oc_guard_test",
+                    operator_open_id="",
+                    mode="simulated",
+                )
+                is None
+            ), f"Fast path unexpectedly hijacked compound query: {complex_q}"
+
+        # Pure single-intent job list still hits fast path
+        if not db.query(JobDescription).first():
+            client.post("/api/demo/load-samples")
+        fast_jobs = fa._run_confident_fast_path(
+            db,
+            "当前有哪些在招岗位？",
+            chat_key="oc_guard_test",
+            chat_id="oc_guard_test",
+            operator_open_id="",
+            mode="simulated",
+        )
+        assert fast_jobs is not None
+        assert "招聘岗位列表" in fast_jobs[0]
+
+        # 3. Booking a 2nd-round human interview after a completed AI interview reuses its transcript+R2 Cloud Doc
+        jd = db.query(JobDescription).first()
+        assert jd is not None
+        cand = Candidate(
+            jd_id=jd.id,
+            name="复试复核候选人",
+            source_filename="r2_test.pdf",
+            raw_text="Python LangGraph 4年经验",
+            parsed_json="{}",
+            evaluation_json="{}",
+            questions_json="[]",
+            overall_score=8.1,
+            recommendation="建议安排一面",
+            feishu_doc_url="",
+        )
+        db.add(cand)
+        db.commit()
+        db.refresh(cand)
+        sess = InterviewSession(
+            jd_id=jd.id,
+            candidate_id=cand.id,
+            persona_id="warm_hr",
+            persona_name="林婉",
+            status="completed",
+            current_turn=11,
+            max_turns=11,
+            overall_score=8.7,
+            recommendation="推荐推进下一轮",
+            transcript_doc_url="https://feishu.cn/docx/Round2TranscriptDoc888",
+        )
+        db.add(sess)
+        db.commit()
+
+        # Pick a clean future weekday at 10:00
+        d = datetime.now(fs.CN_TZ) + timedelta(days=2)
+        while d.weekday() >= 5:
+            d += timedelta(days=1)
+        start_s = d.strftime("%Y-%m-%d 10:00")
+        end_s = d.strftime("%Y-%m-%d 11:00")
+
+        book_res = fs.create_feishu_interview_event(
+            db,
+            candidate=cand,
+            jd=jd,
+            start_str=start_s,
+            end_str=end_s,
+            auto_create_doc=True,
+            check_conflict=False,
+        )
+        assert book_res["ok"] is True
+        assert book_res["doc_url"] == "https://feishu.cn/docx/Round2TranscriptDoc888"
+        assert book_res.get("doc_is_round2_transcript") is True
+        card = fs.build_interview_booked_card(cand, jd, book_res)
+        assert "打开AI初面文字稿与复试题" in json.dumps(card, ensure_ascii=False)
+
+        # 4. Rescheduling an event invalidates _FREEBUSY_CACHE cleanly
+        with fs._FREEBUSY_CACHE_LOCK:
+            fs._FREEBUSY_CACHE[("dummy", 3, 60, 15, "")] = (9e18, {"ok": True})
+        upd = fs.update_feishu_calendar_event(
+            db,
+            event_id=book_res["event_id"],
+            start_str=d.strftime("%Y-%m-%d 14:00"),
+            end_str=d.strftime("%Y-%m-%d 15:00"),
+        )
+        assert upd["ok"] is True
+        with fs._FREEBUSY_CACHE_LOCK:
+            assert len(fs._FREEBUSY_CACHE) == 0
+
 
 
 
