@@ -223,10 +223,61 @@ def test_recommendation_flag_overrides_score_threshold_for_auto_advance():
         overall_score=8.8,
         evaluation_json='{"should_advance": false}',
     )
-    legacy_candidate = SimpleNamespace(overall_score=6.9, evaluation_json="{}")
+    legacy_below_7 = SimpleNamespace(overall_score=6.9, evaluation_json="{}")
+    legacy_at_7 = SimpleNamespace(overall_score=7.0, evaluation_json="{}")
 
     assert _candidate_should_advance(manual_review_candidate) is False
-    assert _candidate_should_advance(legacy_candidate) is True
+    assert _candidate_should_advance(legacy_below_7) is False
+    assert _candidate_should_advance(legacy_at_7) is True
+
+    # Verify calibration avoids double-counting ordinary gap flags & low lexical drag,
+    # while still firmly penalizing severe cross-domain mismatch and gating auto-advance at >=7.0.
+    source = "负责 Python、LangGraph 多 Agent 平台 0 到 1 研发，处理 6800+ 案件，本科。"
+    solid_raw = RawMatchingEvaluation(
+        dimensions=[
+            DimensionScore(dimension="核心技能匹配", weight=0.30, score=7.6, reasoning="核心扎实", evidence_quote="负责 Python、LangGraph 多 Agent 平台"),
+            DimensionScore(dimension="项目深度与含金量", weight=0.25, score=7.5, reasoning="落地完整", evidence_quote="0 到 1 研发，处理 6800+ 案件"),
+            DimensionScore(dimension="工作经验契合度", weight=0.20, score=7.0, reasoning="角色一致", evidence_quote="多 Agent 平台 0 到 1 研发"),
+            DimensionScore(dimension="教育与基础素质", weight=0.10, score=6.5, reasoning="本科达标", evidence_quote="本科"),
+            DimensionScore(dimension="加分项与成长潜力", weight=0.15, score=7.0, reasoning="加分项清晰", evidence_quote="处理 6800+ 案件"),
+        ],
+        matched_skills=["Python", "LangGraph"],
+        missing_skills=["Kubernetes"],
+        strengths=["多 Agent 落地扎实"],
+        red_flags=[
+            RedFlagItem(severity="high", category="技能缺口", description="缺少 Kubernetes 生产经验", evidence_quote="负责 Python、LangGraph"),
+            RedFlagItem(severity="medium", category="基础设施缺口", description="缺少消息队列证据", evidence_quote="处理 6800+ 案件"),
+        ],
+        detailed_rationale="核心匹配。",
+    )
+    solid_cal, _ = calibrate_evaluation(solid_raw, source, semantic_similarity=42.0)
+    assert solid_cal.risk_penalty == 0.0
+    assert solid_cal.overall_score >= 7.2
+    assert solid_cal.should_advance is True
+    assert solid_cal.recommendation == "建议安排一面"
+
+    cross_raw = RawMatchingEvaluation(
+        dimensions=[
+            DimensionScore(dimension="核心技能匹配", weight=0.30, score=4.2, reasoning="跨行", evidence_quote="负责 Python、LangGraph"),
+            DimensionScore(dimension="项目深度与含金量", weight=0.25, score=6.8, reasoning="技术扎实但跨领域", evidence_quote="处理 6800+ 案件"),
+            DimensionScore(dimension="工作经验契合度", weight=0.20, score=5.0, reasoning="完全跨领域", evidence_quote="0 到 1 研发"),
+            DimensionScore(dimension="教育与基础素质", weight=0.10, score=6.0, reasoning="本科", evidence_quote="本科"),
+            DimensionScore(dimension="加分项与成长潜力", weight=0.15, score=6.0, reasoning="一般", evidence_quote="多 Agent 平台"),
+        ],
+        matched_skills=["Agent"],
+        missing_skills=["建筑设计"],
+        strengths=["技术基础好"],
+        red_flags=[
+            RedFlagItem(severity="high", category="核心业务领域错配", description="完全缺少设计行业经验", evidence_quote="负责 Python、LangGraph"),
+            RedFlagItem(severity="medium", category="岗位职责不符", description="研发转产品跨度大", evidence_quote="0 到 1 研发"),
+        ],
+        detailed_rationale="跨领域明显。",
+    )
+    cross_cal, _ = calibrate_evaluation(cross_raw, source, semantic_similarity=40.0)
+    assert cross_cal.risk_penalty == 0.5
+    assert cross_cal.overall_score < 5.5
+    assert cross_cal.should_advance is False
+    assert cross_cal.recommendation == "暂不推进"
 
 
 def test_short_interview_report_is_marked_as_incomplete_evidence():
@@ -2161,9 +2212,16 @@ def test_feishu_natural_language_agent_reports_bitable_calendar_and_react_loop(
     if not cands:
         client.post("/api/demo/load-samples")
         cands = client.get("/api/candidates").json()["items"]
-    target = cands[0]
-    target_name = target["name"]
     jds_map = {j["id"]: j["title"] for j in client.get("/api/jds").json()["items"]}
+    pair_counts: dict[tuple[str, str], int] = {}
+    for _c in cands:
+        _k = (_c["name"], jds_map.get(_c["jd_id"], ""))
+        pair_counts[_k] = pair_counts.get(_k, 0) + 1
+    target = next(
+        (_c for _c in cands if pair_counts.get((_c["name"], jds_map.get(_c["jd_id"], "")), 0) == 1),
+        cands[0],
+    )
+    target_name = target["name"]
     target_jd_title = jds_map.get(target["jd_id"], "")
 
     r_jobs = client.post(

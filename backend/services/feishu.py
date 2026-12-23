@@ -123,7 +123,7 @@ def _sign_webhook(timestamp: str, secret: str) -> str:
 def _header_template_for_score(score: float) -> str:
     if score >= 8.2:
         return "green"
-    if score >= 6.8:
+    if score >= 7.0:
         return "blue"
     if score >= 5.5:
         return "orange"

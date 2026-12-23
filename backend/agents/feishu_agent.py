@@ -3159,11 +3159,18 @@ def _find_mentioned_candidate_name(db: Session, text: str) -> str:
 
 def _find_mentioned_jd_keyword(db: Session, text: str) -> str:
     low = text.lower()
-    for j in db.query(JobDescription).order_by(JobDescription.created_at.desc()).all():
+    jds = db.query(JobDescription).order_by(JobDescription.created_at.desc()).all()
+    # Prefer longest exact title/department match first so specific JDs beat short substrings
+    tokens: list[str] = []
+    for j in jds:
         for token in (j.title, j.department):
             clean = (token or "").strip()
-            if clean and clean.lower() in low:
-                return clean
+            if clean:
+                tokens.append(clean)
+    for clean in sorted(set(tokens), key=len, reverse=True):
+        if clean.lower() in low:
+            return clean
+    for j in jds:
         for kw in ("核聚变", "聚变", "钉钉", "harness", "产品经理", "后端", "前端", "算法"):
             if kw in low and (kw in j.title.lower() or kw in (j.department or "").lower()):
                 return kw

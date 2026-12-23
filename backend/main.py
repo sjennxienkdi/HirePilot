@@ -416,7 +416,7 @@ def _candidate_should_advance(c: Candidate) -> bool:
     except json.JSONDecodeError:
         evaluation = {}
     flag = evaluation.get("should_advance")
-    return bool(flag) if isinstance(flag, bool) else c.overall_score >= 6.8
+    return bool(flag) if isinstance(flag, bool) else c.overall_score >= 7.0
 
 
 def _serialize_session(s: InterviewSession, jd_title: str = "") -> dict[str, Any]:

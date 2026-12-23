@@ -24,7 +24,18 @@ _SPACE_RE = re.compile(r"\s+")
 
 BIAS_KEYWORDS = ("已婚未育", "未婚女性", "年龄偏大", "大龄", "性别不符", "属相", "星座", "户籍限制")
 ABSENCE_MARKERS = ("缺口", "缺少", "缺失", "未提供", "未提及", "未列", "未注明", "不足", "断层", "空白", "未展示", "无相关", "缺少证据")
-SEVERE_MISMATCH_MARKERS = ("错配", "严重不符", "跨界", "造假", "虚假", "伪造", "完全不匹配")
+SEVERE_MISMATCH_MARKERS = (
+    "错配",
+    "严重不符",
+    "跨界",
+    "造假",
+    "虚假",
+    "伪造",
+    "完全不匹配",
+    "岗位职责不符",
+    "学历不达标",
+    "低于最低学历",
+)
 
 # Strip LLM self-reported total score prefixes to prevent score/rationale contradiction
 _SELF_REPORTED_SCORE_PREFIX_RE = re.compile(
@@ -138,34 +149,33 @@ def calibrate_evaluation(
     verified_dims = sum(d.verification_status == "verified" for d in calibrated_dims)
     grounding_rate = round(verified_dims / len(calibrated_dims), 3)
 
-    # Deterministic weighted total on internal 0–100 precision
+    # Deterministic weighted total on internal 0–100 precision.
+    # Avoid dragging down strong candidates whose verbose JDs yield low lexical overlap (~40%):
+    # only apply a bounded positive alignment boost when structured overlap exceeds the 5-dim base.
     weighted_base_100 = sum(d.score_100 * d.weight for d in calibrated_dims)
-    blended_100 = weighted_base_100 * 0.92 + semantic_similarity * 0.08
+    overlap_bonus_100 = max(0.0, (semantic_similarity - weighted_base_100) * 0.08)
+    blended_100 = min(100.0, weighted_base_100 + overlap_bonus_100)
 
-    # Severity-capped risk penalty (prevents double-counting soft gaps already priced into dimension scores,
-    # while still firmly penalizing severe cross-domain mismatches or hard blockers).
-    has_severe_mismatch = any(_is_severe_mismatch_flag(f.category, f.description) for f in calibrated_flags)
+    # Avoid double-counting ordinary skill/experience gaps already priced into the 5 dimension scores.
+    # Only deduct extra penalty for severe cross-domain mismatch, integrity risks, or hard blockers.
     penalty_100 = 0.0
     for f in calibrated_flags:
-        if f.severity == "high":
-            if _is_severe_mismatch_flag(f.category, f.description):
-                penalty_100 += 4.5
-            else:
-                penalty_100 += 2.5
-        elif f.severity == "medium":
-            penalty_100 += 0.8
-    penalty_cap = 12.0 if has_severe_mismatch else 6.5
-    penalty_100 = min(penalty_cap, round(penalty_100, 1))
+        if _is_severe_mismatch_flag(f.category, f.description):
+            if f.severity == "high":
+                penalty_100 += 3.5
+            elif f.severity == "medium":
+                penalty_100 += 1.5
+    penalty_100 = min(8.0, round(penalty_100, 1))
 
     final_100 = round(max(0.0, min(100.0, blended_100 - penalty_100)), 1)
     final_10 = round(final_100 / 10.0, 1)
     penalty_10 = round(penalty_100 / 10.0, 2)
 
-    # Deterministic recommendation mapping on unified 0–10 scale
+    # Deterministic recommendation mapping on unified 0–10 scale (>=7.0 recommends interview & auto-pushes Feishu)
     if final_10 >= 8.2:
         recommendation = "强烈推荐推进面试"
         should_advance = True
-    elif final_10 >= 6.8:
+    elif final_10 >= 7.0:
         recommendation = "建议安排一面"
         should_advance = True
     elif final_10 >= 5.5:
@@ -277,14 +287,15 @@ def recalculate_evaluation_with_weights(
     penalty_100 = round(penalty_10 * 10.0, 1)
 
     weighted_base_100 = sum(float(d["score_100"]) * float(d["weight"]) for d in updated_dims)
-    blended_100 = weighted_base_100 * 0.92 + semantic_similarity * 0.08
+    overlap_bonus_100 = max(0.0, (semantic_similarity - weighted_base_100) * 0.08)
+    blended_100 = min(100.0, weighted_base_100 + overlap_bonus_100)
     final_100 = round(max(0.0, min(100.0, blended_100 - penalty_100)), 1)
     final_10 = round(final_100 / 10.0, 1)
 
     if final_10 >= 8.2:
         recommendation = "强烈推荐推进面试"
         should_advance = True
-    elif final_10 >= 6.8:
+    elif final_10 >= 7.0:
         recommendation = "建议安排一面"
         should_advance = True
     elif final_10 >= 5.5:

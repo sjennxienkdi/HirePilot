@@ -1420,7 +1420,7 @@ export function ScreeningView({
                 onChange={(e) => setAutoPushFeishu(e.target.checked)}
                 className="rounded border-slate-300 text-brand-600 focus:ring-brand-500"
               />
-              高潜自动推飞书
+              ≥7.0 自动推飞书
             </label>
             <input
               ref={resumeInputRef}
