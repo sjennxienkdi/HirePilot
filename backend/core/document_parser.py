@@ -100,18 +100,15 @@ def _vision_ocr_pdf_pages(doc: "fitz.Document", max_pages: int = 5) -> str:
     if not settings.is_llm_configured:
         return ""
     try:
-        from openai import OpenAI
+        from backend.harness.llm_gateway import llm_gateway
 
-        client = OpenAI(
-            api_key=settings.llm_api_key,
-            base_url=settings.llm_base_url,
-            timeout=float(settings.llm_timeout),
-        )
+        client = llm_gateway._build_client()
         extracted_pages: list[str] = []
         for idx in range(min(len(doc), max_pages)):
             pix = doc[idx].get_pixmap(dpi=150)
             b64 = base64.b64encode(pix.tobytes("png")).decode("ascii")
-            resp = client.chat.completions.create(
+            resp = llm_gateway.chat_completions_create(
+                client,
                 model=settings.llm_model,
                 messages=[
                     {
@@ -129,6 +126,7 @@ def _vision_ocr_pdf_pages(doc: "fitz.Document", max_pages: int = 5) -> str:
                     }
                 ],
                 temperature=0.0,
+                reasoning_effort="none",
             )
             page_txt = (resp.choices[0].message.content or "").strip()
             if page_txt:

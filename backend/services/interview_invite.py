@@ -21,17 +21,21 @@ from sqlalchemy.orm import Session
 
 from backend.agents.interview_graph import (
     generate_final_interview_report,
-    generate_opening_turn,
     generate_second_round_questions_from_interview,
     run_interview_turn,
     should_generate_second_round_questions,
 )
+from backend.agents.local_intelligence import demo_opening_turn
 from backend.core.config import settings
 from backend.models.orm import Candidate, InterviewSession, JobDescription
 from backend.models.schemas import HarnessStepTrace, ParsedJD, ParsedResume
 from backend.prompts.templates import INTERVIEWER_PERSONAS
 from backend.services.flywheel import build_calibration_memory_xml
-from backend.services.workbook import compute_effective_max_turns, normalize_workbook_questions
+from backend.services.workbook import (
+    compute_effective_max_turns,
+    normalize_workbook_questions,
+    select_workbook_question_for_stage,
+)
 
 
 def _resolve_invite_base_url(override_base: str = "") -> str:
@@ -156,12 +160,22 @@ def create_candidate_ai_invite(
         calibration_memory, _, flywheel_meta = build_calibration_memory_xml(db, jd.id)
         workbook_questions = normalize_workbook_questions(cand.questions_json)
         eff_max_turns = compute_effective_max_turns(workbook_questions, max_turns)
-        opening, trace = generate_opening_turn(
-            jd=parsed_jd,
-            resume=parsed_resume,
-            persona_id=eff_persona_id,
-            calibration_memory=calibration_memory,
-            workbook_questions=workbook_questions,
+        # Stage-1 self-intro greeting is generated instantaneously via persona template (preserving any
+        # HR/Tech custom `intro` must-ask question), avoiding a ~4s blocking LLM wait when HR clicks
+        # "发起 AI 初面". All candidate Q&A turns and final evaluation still run full live LLM!
+        custom_qs = [q for q in workbook_questions if q.get("source") == "custom"]
+        intro_q = select_workbook_question_for_stage(custom_qs, stage="intro", stage_idx=1) if custom_qs else None
+        opening = demo_opening_turn(parsed_jd, parsed_resume, eff_persona_id, workbook_question=intro_q)
+        trace = HarnessStepTrace(
+            node="interview_init_persona",
+            status="success",
+            latency_ms=2,
+            retries=0,
+            detail=(
+                f"已极速初始化「{persona.name}」人设开场白"
+                + (f" | ★ 执行开场必问 Q{intro_q['id']}" if intro_q else "")
+            ),
+            timestamp=datetime.now(timezone.utc).isoformat(),
         )
         init_traces = [trace.model_dump()]
         if flywheel_meta.get("active"):

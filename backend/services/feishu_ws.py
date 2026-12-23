@@ -46,7 +46,7 @@ from backend.agents.screening_graph import (
 )
 from backend.core import database as db_module
 from backend.core.config import persist_env_values, settings
-from backend.core.document_parser import DocumentParseError, extract_document
+from backend.core.document_parser import DocumentParseError, ExtractedDocument, extract_document
 from backend.models.orm import Candidate, FeishuEventLog, JobDescription, PendingResumeUpload
 from backend.services.feishu import (
     build_jd_created_card,
@@ -81,6 +81,8 @@ _BG_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="feishu-work
 _POST_SCREEN_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="feishu-post-screen")
 _INFLIGHT_Q_LOCK = threading.Lock()
 _INFLIGHT_QUESTION_EVENTS: dict[str, threading.Event] = {}
+_PENDING_DRIVE_LOCK = threading.Lock()
+_PENDING_DRIVE_FUTURES: dict[str, Any] = {}
 
 
 def _needs_processing_ack(text: str, *, has_images: bool = False) -> bool:
@@ -195,8 +197,26 @@ def schedule_async_post_screening(
                         logger.debug("Initial async Bitable sync skipped for %s: %s", candidate_id, exc)
 
                 if not generate_questions:
-                    if settings.is_feishu_app_configured:
-                        ensure_candidate_feishu_resume_url(bg_db, cand)
+                    if settings.is_feishu_app_configured and not (cand.feishu_resume_url or "").strip():
+                        new_url = ensure_candidate_feishu_resume_url(bg_db, cand)
+                        if new_url and card_message_id:
+                            try:
+                                bg_db.expire_all()
+                                cand_r = bg_db.query(Candidate).filter(Candidate.id == candidate_id).first()
+                                jd_r = bg_db.query(JobDescription).filter(JobDescription.id == jd_id).first()
+                                if cand_r and jd_r:
+                                    ev_data = json.loads(cand_r.evaluation_json or "{}")
+                                    cur_qs = json.loads(cand_r.questions_json or "[]")
+                                    refreshed = build_screening_card(
+                                        cand_r,
+                                        jd_r,
+                                        ev_data,
+                                        len(cur_qs),
+                                        questions_pending=False,
+                                    )
+                                    patch_im_card(card_message_id, refreshed["card"])
+                            except Exception:
+                                pass
                     return
 
                 # 2. Generate 12-question 5-stage workbook + Critic self-reflection
@@ -448,10 +468,23 @@ def stage_pending_resume_for_jd_selection(
             pend.file_path = saved_path
             db.commit()
 
-    # Speculative background pre-parse while HR reads the JD dropdown card (~5-15s free overlap!)
+    # Speculative background pre-parse & Drive upload while HR reads the JD dropdown card (~5-15s free overlap!)
     if mode == "live" and settings.is_llm_configured:
         try:
             prefetch_parsed_resume(raw_text, filename)
+        except Exception:
+            pass
+    if mode == "live" and settings.is_feishu_app_configured and raw_bytes:
+        try:
+            fut = _POST_SCREEN_EXECUTOR.submit(
+                upload_resume_bytes_to_feishu_drive,
+                filename or f"{pend.id}.pdf",
+                raw_bytes,
+            )
+            with _PENDING_DRIVE_LOCK:
+                if len(_PENDING_DRIVE_FUTURES) >= 32:
+                    _PENDING_DRIVE_FUTURES.clear()
+                _PENDING_DRIVE_FUTURES[pend.id] = fut
         except Exception:
             pass
 
@@ -568,6 +601,8 @@ def finalize_pending_resume_screening(
         operator=operator or pend.operator,
         mode=mode,
         force_direct_screen=True,
+        pre_extracted_text=pend.raw_text or "",
+        pending_id=pend.id,
     )
     if res.get("ok") and res.get("candidate_id"):
         pend.created_candidate_id = str(res["candidate_id"])
@@ -590,6 +625,8 @@ def process_incoming_feishu_resume_file(
     mode: str = "live",
     event_id: str = "",
     force_direct_screen: bool = False,
+    pre_extracted_text: str = "",
+    pending_id: str = "",
 ) -> dict[str, Any]:
     """Process an uploaded file dropped into Feishu:
     1. Automatically classifies JD vs Resume (auto-creates JD + talent rediscovery if JD!).
@@ -597,13 +634,25 @@ def process_incoming_feishu_resume_file(
        and replies with an interactive Card JSON 2.0 asking HR which JD to target (with match scores & %)!
     3. Otherwise runs full Scenario-1 LangGraph screening, syncs Bitable, and pushes Screening Card 2.0.
     """
-    try:
-        doc = extract_document(filename, raw_bytes)
-    except DocumentParseError as exc:
-        err = f"文档「{filename}」解析失败：{exc}"
-        if mode == "live" and reply_message_id:
-            reply_im_message(reply_message_id, text=f"⚠️ {err}")
-        return {"ok": False, "error": err}
+    if (pre_extracted_text or "").strip():
+        clean_fn = Path(filename or "resume.pdf").name
+        clean_txt = pre_extracted_text.strip()
+        doc = ExtractedDocument(
+            filename=clean_fn,
+            extension=Path(clean_fn).suffix.lower() or ".pdf",
+            text=clean_txt,
+            page_count=1,
+            char_count=len(clean_txt),
+            warnings=[],
+        )
+    else:
+        try:
+            doc = extract_document(filename, raw_bytes)
+        except DocumentParseError as exc:
+            err = f"文档「{filename}」解析失败：{exc}"
+            if mode == "live" and reply_message_id:
+                reply_im_message(reply_message_id, text=f"⚠️ {err}")
+            return {"ok": False, "error": err}
 
     # Step 1: Auto-classify JD vs Resume unless caller explicitly forced direct resume screening
     if not force_direct_screen and not jd_id.strip():
@@ -662,7 +711,10 @@ def process_incoming_feishu_resume_file(
     # Overlap Feishu Cloud Drive resume upload WITH LLM screening (~0s extra wall time!)
     use_fast_two_phase = mode == "live" and settings.is_llm_configured
     drive_fut = None
-    if mode == "live" and settings.is_feishu_app_configured and raw_bytes:
+    if pending_id:
+        with _PENDING_DRIVE_LOCK:
+            drive_fut = _PENDING_DRIVE_FUTURES.pop(pending_id, None)
+    if drive_fut is None and mode == "live" and settings.is_feishu_app_configured and raw_bytes:
         drive_fut = _POST_SCREEN_EXECUTOR.submit(
             upload_resume_bytes_to_feishu_drive,
             doc.filename or f"{candidate_id}.pdf",
@@ -693,7 +745,7 @@ def process_incoming_feishu_resume_file(
     pre_drive_url = ""
     if drive_fut is not None:
         try:
-            pre_drive_url = str(drive_fut.result(timeout=4.0) or "").strip()
+            pre_drive_url = str(drive_fut.result(timeout=0.5) or "").strip()
         except Exception:
             pre_drive_url = ""
 
@@ -1060,6 +1112,11 @@ def dispatch_feishu_im_message_payload(
                         return result
 
                     att_id = stage_inbound_attachment(doc.filename, doc.text, raw_bytes, kind="file")
+                    if peek_cls.get("doc_type") == "resume":
+                        try:
+                            prefetch_parsed_resume(doc.text, doc.filename)
+                        except Exception:
+                            pass
                     try:
                         reply_im_message(
                             message_id,
@@ -1114,7 +1171,7 @@ def dispatch_feishu_im_message_payload(
                     if peek_cls["doc_type"] == "jd":
                         reply_im_message(
                             message_id,
-                            text=f"📋 识别到你发送的是**岗位 JD 文件**「{file_name}」，正在结构化解析并建立新岗位 JD...",
+                            text=f"📋 识别到你发送的是岗位 JD 文件「{file_name}」，正在结构化解析并建立新岗位 JD...",
                         )
                     elif locked_active or len(active_peek_jds) == 1:
                         active_jd = resolve_feishu_active_jd(db)

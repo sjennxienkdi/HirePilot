@@ -2649,7 +2649,7 @@ export function ScreeningView({
                               ★ 技术面试官 / HR 补充必问题（与 AI 初面实时联动）
                             </span>
                             <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-semibold text-amber-800">
-                              AI 面试官开面时严格按此题本出题，自定义加题 100% 优先必问
+                              AI 模拟初面按五段式动态追问，在此补充的自定义必问题 100% 优先融入必问
                             </span>
                           </div>
                           <p className="mt-0.5 text-[11px] text-slate-500">

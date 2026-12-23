@@ -9,7 +9,11 @@ from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 from backend.core.config import settings
 
 
-connect_args = {"check_same_thread": False} if settings.database_url.startswith("sqlite") else {}
+connect_args = (
+    {"check_same_thread": False, "timeout": 15}
+    if settings.database_url.startswith("sqlite")
+    else {}
+)
 engine = create_engine(
     settings.database_url,
     connect_args=connect_args,
@@ -28,6 +32,12 @@ def init_db() -> None:
     # Import ORM models so SQLAlchemy metadata registers all tables
     from sqlalchemy import text
     from backend.models import orm  # noqa: F401
+
+    if settings.database_url.startswith("sqlite"):
+        with engine.begin() as conn:
+            conn.execute(text("PRAGMA journal_mode=WAL"))
+            conn.execute(text("PRAGMA synchronous=NORMAL"))
+            conn.execute(text("PRAGMA busy_timeout=15000"))
 
     Base.metadata.create_all(bind=engine)
 

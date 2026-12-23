@@ -119,6 +119,18 @@ class DimensionScore(BaseModel):
     def coerce_score_to_10(cls, v: Any) -> float:
         return _normalize_score_to_10(v)
 
+    @field_validator("verification_status", mode="before")
+    @classmethod
+    def coerce_verification_status(cls, v: Any) -> str:
+        raw = str(v or "").strip().lower()
+        if raw in ("verified", "partial", "unverified"):
+            return raw
+        if any(k in raw for k in ("part", "部分")):
+            return "partial"
+        if any(k in raw for k in ("unver", "未", "fail")):
+            return "unverified"
+        return "verified"
+
 
 class RedFlagItem(BaseModel):
     """Risk or discrepancy detected by the RedFlag Critic Agent."""
@@ -128,6 +140,30 @@ class RedFlagItem(BaseModel):
     description: str = Field(..., description="具体风险描述与核验建议")
     evidence_quote: str = Field(default="", description="对应简历原文片段或缺失项说明")
     verification_status: Literal["verified", "partial", "unverified"] = Field(default="verified")
+
+    @field_validator("severity", mode="before")
+    @classmethod
+    def coerce_severity(cls, v: Any) -> str:
+        raw = str(v or "").strip().lower()
+        if raw in ("high", "medium", "low"):
+            return raw
+        if any(k in raw for k in ("high", "crit", "sev", "高", "严重")):
+            return "high"
+        if any(k in raw for k in ("low", "minor", "低", "轻")):
+            return "low"
+        return "medium"
+
+    @field_validator("verification_status", mode="before")
+    @classmethod
+    def coerce_rf_verification_status(cls, v: Any) -> str:
+        raw = str(v or "").strip().lower()
+        if raw in ("verified", "partial", "unverified"):
+            return raw
+        if any(k in raw for k in ("part", "部分")):
+            return "partial"
+        if any(k in raw for k in ("unver", "未", "fail")):
+            return "unverified"
+        return "verified"
 
 
 class RawMatchingEvaluation(BaseModel):
@@ -177,6 +213,47 @@ class InterviewQuestion(BaseModel):
     added_by: str = Field(default="", description="补充人角色（如 技术面试官 / HR）")
     must_ask: bool = Field(default=False, description="是否标记为 AI 面试必问加题")
 
+    @field_validator("category", mode="before")
+    @classmethod
+    def coerce_category(cls, v: Any) -> str:
+        raw = str(v or "").strip()
+        valid = ("技术深挖", "项目核验", "系统设计", "行为与STAR", "风险排查", "业务场景")
+        if raw in valid:
+            return raw
+        low = raw.lower()
+        if any(k in low for k in ("项目", "经历", "履历", "project")):
+            return "项目核验"
+        if any(k in low for k in ("设计", "架构", "system", "design")):
+            return "系统设计"
+        if any(k in low for k in ("行为", "star", "沟通", "协作", "意向", "文化", "破冰", "自我介绍", "behavior")):
+            return "行为与STAR"
+        if any(k in low for k in ("风险", "缺口", "短板", "排查", "核验", "risk", "gap")):
+            return "风险排查"
+        if any(k in low for k in ("业务", "场景", "行业", "产品", "business", "domain", "scenario")):
+            return "业务场景"
+        return "技术深挖"
+
+    @field_validator("difficulty", mode="before")
+    @classmethod
+    def coerce_difficulty(cls, v: Any) -> str:
+        raw = str(v or "").strip()
+        if raw in ("基础", "进阶", "专家"):
+            return raw
+        low = raw.lower()
+        if any(k in low for k in ("基础", "简单", "入门", "低", "easy", "basic", "junior")):
+            return "基础"
+        if any(k in low for k in ("专家", "困难", "高", "难", "hard", "expert", "senior", "staff")):
+            return "专家"
+        return "进阶"
+
+    @field_validator("source", mode="before")
+    @classmethod
+    def coerce_source(cls, v: Any) -> str:
+        raw = str(v or "").strip().lower()
+        if raw in ("custom", "hr", "human", "manual", "interviewer"):
+            return "custom"
+        return "ai"
+
 
 class QuestionSetOutput(BaseModel):
     """Strict output enforcing at least 10 customized interview questions."""
@@ -199,6 +276,31 @@ class QuestionCritiqueResult(BaseModel):
     resume_grounding_ratio: float = Field(..., ge=0.0, le=1.0, description="与候选人真实经历挂钩的题目占比")
     issues: list[str] = Field(default_factory=list, description="发现的问题列表")
     improvement_instructions: str = Field(default="", description="给生成 Agent 的具体修改指令")
+
+    @field_validator("quality_score", mode="before")
+    @classmethod
+    def coerce_quality_score(cls, v: Any) -> int:
+        if isinstance(v, str):
+            v = v.strip().split("/")[0].replace("分", "").strip()
+        val = float(v)
+        if val > 10.0:
+            val = val / 10.0
+        return max(1, min(10, int(round(val))))
+
+    @field_validator("resume_grounding_ratio", mode="before")
+    @classmethod
+    def coerce_grounding_ratio(cls, v: Any) -> float:
+        if isinstance(v, str):
+            s = v.strip()
+            if s.endswith("%"):
+                val = float(s[:-1].strip()) / 100.0
+            else:
+                val = float(s)
+        else:
+            val = float(v)
+        if val > 1.0:
+            val = val / 100.0
+        return round(max(0.0, min(1.0, val)), 4)
 
 
 # ============================================================

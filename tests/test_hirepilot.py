@@ -5079,6 +5079,379 @@ def test_feishu_fast_path_guards_and_round2_doc_reuse_on_booking(client: TestCli
             assert len(fs._FREEBUSY_CACHE) == 0
 
 
+def test_feishu_card_latency_and_nl_agent_optimizations(client: TestClient, monkeypatch):
+    """Verify card-click latency optimizations & NL Agent UX guards:
+    1. Schema pre-validators coerce minor LLM drift (float quality_score, % grounding ratio, Chinese/English enums) with zero retries.
+    2. `_pack_docx_markdown_chunks` batches 20+ markdown sections into compact <=3.2KB chunks.
+    3. `generate_doc` callback returns an immediate disabled loading card inline; `set_active_jd` formats operator display cleanly.
+    4. `finalize_pending_resume_screening` reuses staged `pend.raw_text` without re-calling `extract_document()`.
+    5. `push_schedule_card` tool is exposed & pushes clickable empty-slot card; NL freebusy respects target_date + afternoon filter & strips raw `**`.
+    """
+    from backend.agents import feishu_agent as fa
+    from backend.core.database import SessionLocal
+    from backend.models.orm import Candidate, JobDescription, PendingResumeUpload
+    from backend.models.schemas import InterviewQuestion, QuestionCritiqueResult, RedFlagItem
+    from backend.services import feishu as fs
+    from backend.services import feishu_ws as ws_mod
+
+    # 1. Lenient schema pre-validators eliminate wasted validation retries
+    q_coerced = InterviewQuestion.model_validate(
+        {
+            "id": 1,
+            "category": "行为面试",
+            "difficulty": "中等",
+            "question": "请介绍你在最近一个多智能体项目中如何解决延迟问题？",
+            "competency_focus": "性能优化",
+            "expected_good_answer": "定位瓶颈、量化延迟前后对比",
+            "scoring_rubric": "1-5分按量化证据评定",
+            "source": "AI",
+        }
+    )
+    assert q_coerced.category == "行为与STAR"
+    assert q_coerced.difficulty == "进阶"
+    assert q_coerced.source == "ai"
+
+    crit_coerced = QuestionCritiqueResult.model_validate(
+        {
+            "approved": True,
+            "quality_score": 8.6,
+            "resume_grounding_ratio": "88%",
+            "issues": [],
+            "improvement_instructions": "",
+        }
+    )
+    assert crit_coerced.quality_score == 9
+    assert crit_coerced.resume_grounding_ratio == 0.88
+
+    rf_coerced = RedFlagItem.model_validate(
+        {
+            "severity": "高",
+            "category": "技能缺口",
+            "description": "缺少相关生产经验",
+            "verification_status": "部分核验",
+        }
+    )
+    assert rf_coerced.severity == "high"
+    assert rf_coerced.verification_status == "partial"
+
+    # 2. Markdown chunk packing batches 15 sections into far fewer Docx HTTP round-trips
+    md_sections = "\n\n".join(f"#### Q{i} 面试题 {i}\n- 考察点：架构与稳定性设计\n- 追问：压测指标" for i in range(1, 16))
+    packed = fs._pack_docx_markdown_chunks(md_sections, max_chars=500)
+    assert 2 <= len(packed) < 10
+    assert sum(len(g) for g in packed) == 15
+
+    # 3. `generate_doc` inline loading card + `set_active_jd` friendly operator display
+    with SessionLocal() as db:
+        jd = JobDescription(
+            title="延迟优化验证岗",
+            department="AI 工程部",
+            status="active",
+            raw_text="负责 Agent 编排、延迟优化与飞书深度协同集成，要求熟练掌握 Python 与 LangGraph。",
+            parsed_json=json.dumps({"title": "延迟优化验证岗", "department": "AI 工程部", "must_have_skills": ["Python", "LangGraph"]}, ensure_ascii=False),
+        )
+        db.add(jd)
+        db.commit()
+        db.refresh(jd)
+
+        cand = Candidate(
+            jd_id=jd.id,
+            name="测试加速候选人",
+            source_filename="fast_resume.pdf",
+            raw_text="Python LangGraph FastAPI 3年开发经验，负责多智能体系统落地。",
+            parsed_json=json.dumps({"name": "测试加速候选人", "skills": ["Python", "LangGraph"]}, ensure_ascii=False),
+            evaluation_json=json.dumps({"overall_score": 8.2, "recommendation": "推荐面试", "dimensions": []}, ensure_ascii=False),
+            questions_json="[]",
+            overall_score=8.2,
+            recommendation="推荐面试",
+        )
+        db.add(cand)
+        db.commit()
+        db.refresh(cand)
+
+        monkeypatch.setattr(settings, "feishu_app_id", "cli_test_opt")
+        monkeypatch.setattr(settings, "feishu_app_secret", "sec_test_opt")
+
+        # `set_active_jd` should not leak raw open_id `ou_...`
+        res_active = fs.handle_card_callback(
+            db,
+            {
+                "header": {"event_id": "evt_opt_act"},
+                "event": {
+                    "operator": {"open_id": "ou_raw_secret_id_123456"},
+                    "action": {"value": {"action": "set_active_jd", "jd_id": jd.id}},
+                },
+            },
+            mode="live",
+            run_background_post_actions=False,
+        )
+        assert res_active["ok"] is True
+        card_active_str = json.dumps(res_active["card"], ensure_ascii=False)
+        assert "ou_raw_secret_id_123456" not in card_active_str
+
+        # `generate_doc` returns immediate disabled loading button inline
+        res_doc_click = fs.handle_card_callback(
+            db,
+            {
+                "header": {"event_id": "evt_opt_doc"},
+                "event": {
+                    "operator": {"open_id": "ou_test_hr"},
+                    "action": {"value": {"action": "generate_doc", "candidate_id": cand.id, "decision_stage": "screening"}},
+                },
+            },
+            mode="live",
+            run_background_post_actions=False,
+        )
+        assert res_doc_click["ok"] is True
+        assert "card" in res_doc_click
+        loading_card_str = json.dumps(res_doc_click["card"], ensure_ascii=False)
+        assert "正在生成 12 题云文档" in loading_card_str
+
+        # 4. `finalize_pending_resume_screening` never re-runs `extract_document` when `pend.raw_text` exists
+        pend = PendingResumeUpload(
+            chat_id="oc_test_no_reextract",
+            operator="ou_test_hr",
+            filename="scanned_cv.pdf",
+            raw_text="王五 5年 Python LangGraph 后端与多智能体架构师，主导飞书招聘系统落地。",
+            candidate_preview_name="王五",
+            ranked_jds_json="[]",
+            status="pending",
+        )
+        db.add(pend)
+        db.commit()
+        db.refresh(pend)
+
+        def _boom_extract(*args, **kwargs):
+            raise AssertionError("extract_document should NOT be re-called when pend.raw_text is already staged")
+
+        monkeypatch.setattr(ws_mod, "extract_document", _boom_extract)
+        fin = ws_mod.finalize_pending_resume_screening(
+            db,
+            pending_id=pend.id,
+            jd_id=jd.id,
+            operator="ou_test_hr",
+            chat_id="oc_test_no_reextract",
+            mode="simulated",
+        )
+        assert fin["ok"] is True
+        assert fin["candidate_id"]
+
+        # 5. `push_schedule_card` tool + NL freebusy target_date & afternoon filter + no raw `**`
+        assert any(t["function"]["name"] == "push_schedule_card" for t in fa.AGENT_TOOL_SPECS)
+        monkeypatch.setattr(settings, "feishu_app_id", "")
+        monkeypatch.setattr(settings, "feishu_app_secret", "")
+        monkeypatch.setattr(settings, "llm_api_key", "")
+
+        sched_res = fa._execute_tool(
+            db,
+            "push_schedule_card",
+            {"name": "测试加速候选人"},
+            chat_key="oc_test_sched",
+            chat_id="oc_test_sched",
+            operator_open_id="ou_test_hr",
+            mode="simulated",
+        )
+        assert sched_res["ok"] is True
+        assert sched_res["card_pushed"] is True
+        assert len(sched_res["recommended_slots"]) >= 1
+
+        # Verify NL freebusy filters specifically to tomorrow afternoon and strips raw `**`
+        tomorrow_iso = (datetime.now(fs.CN_TZ) + timedelta(days=1)).date().isoformat()
+        monkeypatch.setattr(
+            fa,
+            "query_feishu_freebusy",
+            lambda _db, **kw: {
+                "ok": True,
+                "message": "扫描完成",
+                "recommended_slots": [
+                    {"start": f"{tomorrow_iso} 10:00", "end": f"{tomorrow_iso} 11:00", "label": f"{tomorrow_iso} 10:00-11:00"},
+                    {"start": f"{tomorrow_iso} 14:30", "end": f"{tomorrow_iso} 15:30", "label": f"{tomorrow_iso} 14:30-15:30"},
+                ],
+            },
+        )
+        nl_fb = fa.run_feishu_copilot_agent(
+            db,
+            "看看我明天下午有什么空档？",
+            operator="ou_test_hr",
+            chat_id="oc_test_fb_pm",
+            mode="simulated",
+        )
+        assert nl_fb["ok"] is True
+        assert "**" not in nl_fb["reply"]
+        assert "14:30" in nl_fb["reply"]
+        assert "10:00" not in nl_fb["reply"]
+
+
+def test_p0_end_preserving_slice_calendar_exact_disambiguation_and_match_card_staging(
+    client,
+    monkeypatch,
+):
+    """Regression suite for P0 fixes:
+    1. Long resumes (>7500 chars) never silently lose end-of-document Education sections;
+    2. `update_or_cancel_calendar_event` uses exact candidate boundary matching + `last_event_id`
+       preference + multi-match disambiguation (never lets 'xxx' hijack 'XXXX');
+    3. `match_resume_to_jds` on a fresh resume genuinely stages & pushes Card 2.0 (no hallucination),
+       while `push_card=False` explicitly marks `staged=False, card_pushed=False`.
+    """
+    from backend.agents import feishu_agent as fa
+    from backend.agents.screening_graph import _slice_preserve_ends
+    from backend.core.config import settings
+    from backend.core.database import SessionLocal
+    from backend.models.orm import JobDescription, PendingResumeUpload
+
+    # 1. End-preserving resume slicing: <=18000 intact; >18000 preserves both head and tail Education
+    mid_resume = ("项目经验：负责多 Agent 平台开发。\n" * 450) + "\n教育经历\nXx大学 本科 2011 — 2015"
+    assert len(mid_resume) > 7700
+    sliced_mid = _slice_preserve_ends(mid_resume, max_chars=18000, tail_chars=5000)
+    assert sliced_mid == mid_resume
+    assert "Xx大学 本科 2011 — 2015" in sliced_mid
+
+    huge_resume = "姓名：张三\n" + ("详细项目流水记录与性能压测数据。\n" * 1600) + "\n教育经历\n清华大学 硕士 计算机科学"
+    assert len(huge_resume) > 22000
+    sliced_huge = _slice_preserve_ends(huge_resume, max_chars=18000, tail_chars=5000)
+    assert len(sliced_huge) <= 18000
+    assert "姓名：张三" in sliced_huge
+    assert "清华大学 硕士 计算机科学" in sliced_huge
+
+    # 2. Calendar exact candidate matching + `last_event_id` preference + disambiguation guard
+    fake_events = [
+        {
+            "event_id": "evt_other_XXXX",
+            "summary": "【正式面试】XXXX - AI Agent 产品经理（设计行业方向）",
+            "start_time": "2026-12-25 13:30",
+            "end_time": "2026-12-25 14:30",
+        },
+        {
+            "event_id": "evt_target_xxx",
+            "summary": "【正式面试】xxx - Agent 后端工程师",
+            "start_time": "2026-12-28 15:00",
+            "end_time": "2026-12-28 15:30",
+        },
+    ]
+    updated_ids: list[str] = []
+    deleted_ids: list[str] = []
+
+    monkeypatch.setattr(fa, "list_feishu_calendar_events", lambda _db, days_ahead=14: {"ok": True, "events": list(fake_events)})
+    monkeypatch.setattr(
+        fa,
+        "update_feishu_calendar_event",
+        lambda _db, **kw: (updated_ids.append(kw["event_id"]), {"ok": True, "event_id": kw["event_id"]})[1],
+    )
+    monkeypatch.setattr(
+        fa,
+        "delete_feishu_calendar_event",
+        lambda _db, **kw: (deleted_ids.append(kw["event_id"]), {"ok": True, "event_id": kw["event_id"]})[1],
+    )
+
+    chat_k = "oc_p0_cal_disambig"
+    fa.clear_chat_memory(chat_k)
+    with SessionLocal() as db:
+        # Even WITHOUT last_event_id, 'xxx' must match ONLY '【正式面试】xxx - ...', NEVER 'XXXX'!
+        res_upd = fa._execute_tool(
+            db,
+            "update_or_cancel_calendar_event",
+            {"action": "reschedule", "candidate_name": "xxx", "new_start_time": "2026-12-28 16:30", "duration_minutes": 30},
+            chat_key=chat_k,
+            chat_id=chat_k,
+            operator_open_id="ou_test_hr",
+            mode="simulated",
+        )
+        assert res_upd["ok"] is True
+        assert updated_ids == ["evt_target_xxx"]
+
+        # When the SAME candidate has 2 events and no last_event_id matches, refuse silent mutation & disambiguate!
+        fake_events.append(
+            {
+                "event_id": "evt_target_xxx_round2",
+                "summary": "【正式面试】xxx - Agent 后端工程师",
+                "start_time": "2026-12-29 10:00",
+                "end_time": "2026-12-29 11:00",
+            }
+        )
+        fa.clear_chat_memory(chat_k)
+        res_amb = fa._execute_tool(
+            db,
+            "update_or_cancel_calendar_event",
+            {"action": "cancel", "candidate_name": "xxx"},
+            chat_key=chat_k,
+            chat_id=chat_k,
+            operator_open_id="ou_test_hr",
+            mode="simulated",
+        )
+        assert res_amb["ok"] is False
+        assert res_amb.get("needs_disambiguation") is True
+        assert len(res_amb.get("matched_events") or []) == 2
+        assert deleted_ids == []
+
+        # When `last_event_id` points to the 2nd event, cancel hits the exact one and clears `last_event_id`!
+        fa.remember_chat_context(chat_k, event_id="evt_target_xxx_round2")
+        res_del = fa._execute_tool(
+            db,
+            "update_or_cancel_calendar_event",
+            {"action": "cancel", "candidate_name": "xxx"},
+            chat_key=chat_k,
+            chat_id=chat_k,
+            operator_open_id="ou_test_hr",
+            mode="simulated",
+        )
+        assert res_del["ok"] is True
+        assert deleted_ids == ["evt_target_xxx_round2"]
+        assert fa._get_memory_bucket(chat_k).get("last_event_id") == ""
+
+        # 3. `match_resume_to_jds` stages & pushes Card 2.0 by default for fresh resumes; `push_card=False` stays read-only
+        monkeypatch.setattr(settings, "feishu_app_id", "")
+        monkeypatch.setattr(settings, "feishu_app_secret", "")
+        jd_a = JobDescription(
+            id="jd_p0_match_a",
+            title="Agent 后端工程师",
+            department="工程部",
+            raw_text="Python FastAPI LangGraph PostgreSQL Agent",
+            parsed_json='{"title":"Agent 后端工程师","must_have_skills":["Python","FastAPI","LangGraph"]}',
+            status="active",
+        )
+        jd_b = JobDescription(
+            id="jd_p0_match_b",
+            title="室内设计产品经理",
+            department="设计部",
+            raw_text="建筑学 室内设计 酷家乐 ComfyUI",
+            parsed_json='{"title":"室内设计产品经理","must_have_skills":["室内设计","产品规划"]}',
+            status="active",
+        )
+        db.add_all([jd_a, jd_b])
+        db.commit()
+
+        sample_cv = "李四 4年工作经验 本科 Python FastAPI LangGraph Milvus 多Agent系统研发"
+        res_staged = fa._execute_tool(
+            db,
+            "match_resume_to_jds",
+            {"resume_text": sample_cv},
+            chat_key="oc_p0_match_card",
+            chat_id="oc_p0_match_card",
+            operator_open_id="ou_test_hr",
+            mode="simulated",
+        )
+        assert res_staged["ok"] is True
+        assert res_staged["staged"] is True
+        assert res_staged["card_pushed"] is True
+        assert res_staged.get("pending_id")
+        pend = db.query(PendingResumeUpload).filter(PendingResumeUpload.id == res_staged["pending_id"]).first()
+        assert pend is not None and pend.status == "pending"
+
+        res_ro = fa._execute_tool(
+            db,
+            "match_resume_to_jds",
+            {"resume_text": sample_cv, "push_card": False},
+            chat_key="oc_p0_match_card",
+            chat_id="oc_p0_match_card",
+            operator_open_id="ou_test_hr",
+            mode="simulated",
+        )
+        assert res_ro["ok"] is True
+        assert res_ro["staged"] is False
+        assert res_ro["card_pushed"] is False
+
+
+
+
 
 
 

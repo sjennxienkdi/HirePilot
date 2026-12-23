@@ -44,7 +44,9 @@ from backend.models.orm import (
 from backend.services.feishu import (
     CN_TZ,
     PIPELINE_STATUS_LABELS,
+    _compute_quick_interview_slots,
     build_decision_packet_markdown,
+    build_interview_schedule_card,
     build_jd_created_card,
     build_recruiting_summary_markdown,
     build_screening_card,
@@ -319,6 +321,7 @@ def remember_chat_context(
     jd_id: str = "",
     jd_title: str = "",
     event_id: str = "",
+    clear_event_id: bool = False,
     pending_id: str = "",
     card_type: str = "",
     system_note: str = "",
@@ -337,7 +340,9 @@ def remember_chat_context(
             bucket["last_jd_id"] = jd_id
         if jd_title:
             bucket["last_jd_title"] = jd_title
-        if event_id:
+        if clear_event_id:
+            bucket["last_event_id"] = ""
+        elif event_id:
             bucket["last_event_id"] = event_id
         if pending_id:
             bucket["last_pending_id"] = pending_id
@@ -355,12 +360,23 @@ def remember_chat_context(
 
 
 def clear_chat_memory(chat_key: str = "") -> None:
-    """Clear conversation memory for a specific chat (or all chats if omitted)."""
+    """Clear conversation memory for a specific chat (or all chats if omitted) in both RAM and SQLite."""
     with _MEMORY_LOCK:
         if chat_key:
             _CHAT_MEMORY.pop(chat_key, None)
         else:
             _CHAT_MEMORY.clear()
+    try:
+        from backend.core import database as db_module
+
+        with db_module.SessionLocal() as mem_db:
+            if chat_key:
+                mem_db.query(FeishuChatMemory).filter(FeishuChatMemory.chat_key == chat_key).delete()
+            else:
+                mem_db.query(FeishuChatMemory).delete()
+            mem_db.commit()
+    except Exception:
+        pass
 
 
 # ============================================================
@@ -715,8 +731,25 @@ AGENT_TOOL_SPECS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "push_schedule_card",
+            "description": "向当前飞书会话推送候选人的「飞书视频会议预约卡片（Card JSON 2.0）」，展示未来无冲突推荐空档一键按钮和自定义日期时间选择器。当用户想给候选人约飞书会议/一面但【未给出具体日期时间】时，务必优先调用本工具，绝不要擅自挑时间直接调用 schedule_interview 建日程！",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "候选人姓名（留空则尝试使用上文候选人）"},
+                    "candidate_id": {"type": "string", "description": "候选人 ID（可选）"},
+                    "jd_keyword": {"type": "string", "description": "岗位关键词（可选）"},
+                    "target_date": {"type": "string", "description": "可选：指定日期 YYYY-MM-DD（如用户提到明天/后天但没给具体几点）"},
+                    "duration_minutes": {"type": "integer", "description": "每场面试时长（分钟），默认 60"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "schedule_interview",
-            "description": "在真实飞书日历为候选人预约正式面试日程（自带飞书视频会议 VC 链接 + 自动附带面试题本云文档 + 邀请当前 HR 为参会人直达其飞书日历 + 自动推进多维表格状态）。",
+            "description": "在真实飞书日历为候选人预约正式面试日程（自带飞书视频会议 VC 链接 + 自动附带面试题本云文档 + 邀请当前 HR 为参会人直达其飞书日历 + 自动推进多维表格状态）。仅在用户明确给出了具体日期和时间（或明确说「直接约最早空档」）时才调用！",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -838,7 +871,7 @@ AGENT_TOOL_SPECS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "match_resume_to_jds",
-            "description": "快速评估一份简历（上传文件/粘贴文本/已有候选人）与系统内全部在招岗位的匹配度，按 0-10 分和百分比排序返回 Top 4 最匹配岗位选项。",
+            "description": "快速评估一份简历（上传文件/粘贴文本/已有候选人）与系统内全部在招岗位的匹配度，按 0-10 分和百分比排序返回 Top 4 最匹配岗位选项；对新收到的简历默认同时暂存并推送 Card 2.0 选岗下拉卡片。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -846,6 +879,7 @@ AGENT_TOOL_SPECS: list[dict[str, Any]] = [
                     "resume_text": {"type": "string", "description": "待评估的简历正文（与 attachment_id / candidate_name 任选其一）"},
                     "candidate_name": {"type": "string", "description": "已有候选人姓名（与 attachment_id / resume_text 任选其一）"},
                     "top_k": {"type": "integer", "description": "返回前几个最匹配岗位，默认 4"},
+                    "push_card": {"type": "boolean", "description": "对新收到的简历是否同时暂存并推送 Card 2.0 选岗下拉卡片，默认 true"},
                 },
             },
         },
@@ -1318,21 +1352,39 @@ def _execute_tool(
                 hits = [h for h in hits if h.get("pipeline_status") != "expired"]
             if len(hits) == 1:
                 remember_chat_context(chat_key, candidate_id=hits[0]["candidate_id"], candidate_name=hits[0]["name"])
-            return {
-                "ok": True,
-                "total": len(hits),
-                "parsed_filters": [f.get("label") for f in (res.get("parsed_filters") or [])],
-                "candidates": [
+            top_hits = hits[:limit]
+            hit_ids = [h["candidate_id"] for h in top_hits if h.get("candidate_id")]
+            cand_map = (
+                {c.id: c for c in db.query(Candidate).filter(Candidate.id.in_(hit_ids)).all()}
+                if hit_ids
+                else {}
+            )
+            enriched_items: list[dict[str, Any]] = []
+            for h in top_hits:
+                c_obj = cand_map.get(h["candidate_id"])
+                eval_d = json.loads(c_obj.evaluation_json or "{}") if c_obj else {}
+                parsed_d = json.loads(c_obj.parsed_json or "{}") if c_obj else {}
+                matched_sk = (eval_d.get("matched_skills") or parsed_d.get("skills") or [])[:6]
+                enriched_items.append(
                     {
                         "candidate_id": h["candidate_id"],
                         "name": h["name"],
                         "jd_title": h.get("jd_title", ""),
                         "overall_score": round(float(h.get("overall_score", 0.0)), 1),
+                        "years_experience": round(float(c_obj.years_experience), 1) if c_obj else 0.0,
+                        "education_level": (c_obj.education_level or "") if c_obj else "",
+                        "matched_skills": matched_sk,
+                        "matched_terms": (h.get("matched_terms") or [])[:6],
+                        "summary": str(parsed_d.get("summary") or "")[:90],
                         "recommendation": h.get("recommendation", ""),
                         "pipeline_status_label": PIPELINE_STATUS_LABELS.get(h.get("pipeline_status", ""), h.get("pipeline_status", "")),
                     }
-                    for h in hits[:limit]
-                ],
+                )
+            return {
+                "ok": True,
+                "total": len(hits),
+                "parsed_filters": [f.get("label") for f in (res.get("parsed_filters") or [])],
+                "candidates": enriched_items,
             }
 
         rows = db.query(Candidate).order_by(Candidate.overall_score.desc()).all()
@@ -1539,7 +1591,7 @@ def _execute_tool(
         pre_drive_url = ""
         if drive_fut is not None:
             try:
-                pre_drive_url = str(drive_fut.result(timeout=4.0) or "").strip()
+                pre_drive_url = str(drive_fut.result(timeout=0.5) or "").strip()
             except Exception:
                 pre_drive_url = ""
 
@@ -2090,6 +2142,60 @@ def _execute_tool(
             remember_chat_context(chat_key, event_id=str(res["events"][0].get("event_id") or ""))
         return res
 
+    if tool_name == "push_schedule_card":
+        cand, err = _resolve_candidate(
+            db,
+            candidate_id=str(args.get("candidate_id") or ""),
+            name=str(args.get("name") or ""),
+            jd_keyword=str(args.get("jd_keyword") or ""),
+            fallback_candidate_id=fallback_cid,
+        )
+        if err or not cand:
+            return err or {"ok": False, "error": "请指明要预约面试的候选人姓名"}
+        jd = db.query(JobDescription).filter(JobDescription.id == cand.jd_id).first()
+        if not jd:
+            return {"ok": False, "error": "未找到关联岗位 JD"}
+        dur = max(15, min(240, int(args.get("duration_minutes") or 60)))
+        t_date = str(args.get("target_date") or "").strip()
+        slots = _compute_quick_interview_slots(
+            db,
+            user_open_id=operator_open_id,
+            duration_minutes=dur,
+            max_slots=4,
+            target_date=t_date,
+        )
+        sched_card = build_interview_schedule_card(cand, jd, slots)
+        card_log = push_interactive_card(
+            db,
+            event_type="schedule_card",
+            title=f"飞书会议预约卡片 · {cand.name}",
+            candidate_id=cand.id,
+            payload=sched_card,
+            chat_id=chat_id,
+        )
+        card_ok = getattr(card_log, "status", "success") == "success"
+        remember_chat_context(
+            chat_key,
+            candidate_id=cand.id,
+            candidate_name=cand.name,
+            jd_id=jd.id,
+            card_type="schedule",
+        )
+        return {
+            "ok": True,
+            "candidate_id": cand.id,
+            "candidate_name": cand.name,
+            "jd_title": jd.title,
+            "card_pushed": card_ok,
+            "recommended_slots": slots,
+            "agent_reply_hint": (
+                f"已为「{cand.name}」推送交互式飞书会议预约卡片（含 {len(slots)} 个无冲突空档一键预约按钮和自定义时间选择器），"
+                "请用 1 句简短中文提示 HR 直接在卡片点选空档或回复具体时间即可，切勿重复罗列全部空档明细。"
+                if card_ok
+                else f"已查到 {len(slots)} 个无冲突空档，请简洁列出空档并询问 HR 确认哪一个时间。"
+            ),
+        }
+
     if tool_name == "schedule_interview":
         cand, err = _resolve_candidate(
             db,
@@ -2131,6 +2237,13 @@ def _execute_tool(
         action = str(args.get("action") or "").strip().lower()
         event_id = str(args.get("event_id") or "").strip()
         cand_name = str(args.get("candidate_name") or "").strip()
+        last_ev_id = str(bucket.get("last_event_id") or "").strip()
+
+        def _extract_summary_candidate(summary: str) -> str:
+            """Extract the exact candidate name segment from titles like '【正式面试】xxx - Agent 后端工程师'."""
+            s = re.sub(r"^\s*【[^】]{1,20}】\s*", "", (summary or "").strip())
+            s = re.split(r"\s+[-—–|｜]\s+", s, maxsplit=1)[0].strip()
+            return s
 
         if not event_id:
             ev_list = list_feishu_calendar_events(db, days_ahead=14)
@@ -2138,18 +2251,47 @@ def _execute_tool(
                 return ev_list
             events = ev_list.get("events") or []
             if cand_name:
-                matched_ev = [e for e in events if cand_name.lower() in str(e.get("summary") or "").lower()]
+                cand_low = cand_name.lower()
+                exact_ev = [
+                    e for e in events
+                    if _extract_summary_candidate(str(e.get("summary") or "")).lower() == cand_low
+                ]
+                matched_ev = exact_ev or [
+                    e for e in events if cand_low in str(e.get("summary") or "").lower()
+                ]
                 if not matched_ev:
                     return {"ok": False, "error": f"未来 14 天内未找到与「{cand_name}」相关的飞书面试日程。"}
-                event_id = str(matched_ev[0].get("event_id") or "")
-            elif bucket.get("last_event_id"):
-                event_id = str(bucket["last_event_id"])
+                # Always prefer the current conversation's recently booked/referenced event when it matches!
+                if last_ev_id and any(str(e.get("event_id") or "") == last_ev_id for e in matched_ev):
+                    event_id = last_ev_id
+                elif len(matched_ev) == 1:
+                    event_id = str(matched_ev[0].get("event_id") or "")
+                else:
+                    return {
+                        "ok": False,
+                        "needs_disambiguation": True,
+                        "error": f"找到 {len(matched_ev)} 场与「{cand_name}」相关的飞书面试日程，为避免误操作，请指明要修改/取消的具体日期时段或 event_id。",
+                        "matched_events": [
+                            {
+                                "event_id": str(e.get("event_id") or ""),
+                                "summary": str(e.get("summary") or ""),
+                                "start_time": str(e.get("start_time") or ""),
+                                "end_time": str(e.get("end_time") or ""),
+                            }
+                            for e in matched_ev[:6]
+                        ],
+                    }
+            elif last_ev_id:
+                event_id = last_ev_id
             else:
                 return {"ok": False, "error": "请提供需要修改/取消的候选人姓名或日程 event_id。"}
 
         if action == "cancel":
-            return delete_feishu_calendar_event(db, event_id=event_id, reason=str(args.get("reason") or ""))
-        return update_feishu_calendar_event(
+            res = delete_feishu_calendar_event(db, event_id=event_id, reason=str(args.get("reason") or ""))
+            if res.get("ok") and event_id and event_id == last_ev_id:
+                remember_chat_context(chat_key, clear_event_id=True)
+            return res
+        res = update_feishu_calendar_event(
             db,
             event_id=event_id,
             start_str=str(args.get("new_start_time") or ""),
@@ -2158,6 +2300,9 @@ def _execute_tool(
             summary=str(args.get("new_summary") or ""),
             description=str(args.get("reason") or ""),
         )
+        if res.get("ok") and event_id:
+            remember_chat_context(chat_key, event_id=event_id)
+        return res
 
     if tool_name == "create_job_description":
         from backend.services.hard_filter import (
@@ -2321,19 +2466,58 @@ def _execute_tool(
         }
 
     if tool_name == "match_resume_to_jds":
-        res_text, filename, _ = _resolve_payload_text("resume_text", "简历匹配评估.txt")
+        res_text, filename, raw_bytes = _resolve_payload_text("resume_text", "简历匹配评估.txt")
         cand_name = str(args.get("candidate_name") or "").strip()
+        is_existing_candidate = False
         if not res_text and (cand_name or fallback_cid):
             cand, err = _resolve_candidate(db, name=cand_name, fallback_candidate_id=fallback_cid)
             if err or not cand:
                 return err or {"ok": False, "error": "请提供简历正文或已有候选人姓名"}
             res_text = cand.raw_text
             filename = cand.source_filename or cand.name
+            is_existing_candidate = True
         if not res_text:
             return {"ok": False, "error": "请提供待匹配的简历内容或候选人姓名。"}
+
+        want_push_card = bool(args.get("push_card", True)) and not is_existing_candidate and bool(chat_id)
+        active_jds = (
+            db.query(JobDescription)
+            .filter(JobDescription.status == "active")
+            .order_by(JobDescription.created_at.desc())
+            .all()
+        )
+        if want_push_card and active_jds:
+            from backend.services.feishu_ws import stage_pending_resume_for_jd_selection
+
+            staged = stage_pending_resume_for_jd_selection(
+                db,
+                filename=filename,
+                raw_text=res_text,
+                raw_bytes=raw_bytes,
+                chat_id=chat_id,
+                operator=operator_open_id or "飞书用户",
+                mode=mode,
+            )
+            if staged.get("pending_id"):
+                remember_chat_context(
+                    chat_key,
+                    pending_id=str(staged["pending_id"]),
+                    card_type="jd_selection",
+                )
+            return {
+                **staged,
+                "staged": True,
+                "ok": bool(staged.get("ok", True)),
+                "card_pushed": bool(staged.get("card_pushed", True)),
+            }
+
+        ranked = rank_jds_for_resume(db, res_text, filename, top_k=int(args.get("top_k") or 4))
         return {
             "ok": True,
-            **rank_jds_for_resume(db, res_text, filename, top_k=int(args.get("top_k") or 4)),
+            "staged": False,
+            "card_pushed": False,
+            **ranked,
+            "agent_reply_hint": "注意：本次仅返回各岗预匹配评分，未推送选岗卡片、也未暂存简历，请直接简洁展示匹配排名，严禁声称已推送选岗卡片。",
         }
 
     if tool_name == "confirm_pending_resume_jd":
@@ -3252,12 +3436,40 @@ def _run_deterministic_agent_fallback(
 
     # 4. Check free/busy or list calendar events
     if any(k in text for k in ("空档", "有空", "什么时候空", "忙闲", "空闲")):
-        fb = _call("check_calendar_freebusy", {"days_ahead": 3, "slot_minutes": 60})
+        target_date = _requested_day(text, now)
+        days_ahead = 3
+        if target_date:
+            try:
+                delta_days = (datetime.strptime(target_date, "%Y-%m-%d").date() - now.date()).days
+                days_ahead = max(3, min(14, delta_days + 1))
+            except ValueError:
+                pass
+        fb_args: dict[str, Any] = {"days_ahead": days_ahead, "slot_minutes": _duration_minutes(text)}
+        if target_date:
+            fb_args["target_date"] = target_date
+        fb = _call("check_calendar_freebusy", fb_args)
         if not fb.get("ok"):
             return f"⚠️ {fb.get('message')}", tools_used
-        slots = fb.get("recommended_slots") or []
-        lines = [f"• {s['label']}" for s in slots[:5]] or ["• 近期暂无符合 60 分钟缓冲条件的空闲时段"]
-        return f"📅 {fb['message']}\n" + "\n".join(lines), tools_used
+        slots = list(fb.get("recommended_slots") or [])
+        if target_date:
+            day_slots = [s for s in slots if str(s.get("start") or "").startswith(target_date)]
+            if day_slots:
+                slots = day_slots
+        want_am = "上午" in text or "早上" in text
+        want_pm = "下午" in text or "午后" in text
+        if want_am and not want_pm:
+            am_slots = [s for s in slots if int(str(s.get("start") or "0000-00-00 12:00")[11:13]) < 12]
+            if am_slots:
+                slots = am_slots
+        elif want_pm and not want_am:
+            pm_slots = [s for s in slots if int(str(s.get("start") or "0000-00-00 00:00")[11:13]) >= 12]
+            if pm_slots:
+                slots = pm_slots
+        period_lbl = "上午" if (want_am and not want_pm) else ("下午" if (want_pm and not want_am) else "")
+        day_lbl = f"{target_date} {period_lbl}".strip()
+        header = f"📅 {day_lbl} 无冲突空档如下：" if day_lbl else f"📅 {fb['message']}"
+        lines = [f"• {s['label']}" for s in slots[:5]] or [f"• {day_lbl or '近期'}暂无符合缓冲条件的空闲时段"]
+        return f"{header}\n" + "\n".join(lines), tools_used
 
     if any(k in text for k in ("日程", "有哪些面试", "面试安排", "我的会议")):
         ev = _call("list_calendar_events", {"days_ahead": 7})
@@ -3468,9 +3680,14 @@ def _run_confident_fast_path(
             result = call("create_job_description", {"raw_text": clean, "set_as_active": False})
             if not result.get("ok"):
                 return f"⚠️ 建岗失败：{result.get('error') or '请检查 JD 内容'}", tools_used
+            title = str(result.get("title") or "新岗位")
+            if result.get("card_pushed"):
+                return (
+                    f"📋 已建立岗位「{title}」，建岗与硬门槛配置卡片已推送到当前会话，可在卡片中直接勾选门槛或设为默认筛岗岗位。",
+                    tools_used,
+                )
             skills = ", ".join(result.get("must_have_skills") or []) or "已解析"
             education = result.get("education_requirement") or "不限"
-            title = str(result.get("title") or "新岗位")
             message = str(result.get("message") or f"已建立岗位 JD「{title}」")
             return (
                 f"📋 {message}\n"
@@ -3629,7 +3846,7 @@ def _build_agent_system_prompt(db: Session, chat_key: str, operator_open_id: str
 
     return (
         "你是 **HirePilot AI 飞书自主招聘 Agent**，正在飞书私聊/群聊中直接为 HR 与面试官服务。\n"
-        "一切请求均由你自主理解语义与意图，并按需调用你的 37 个工具完成闭环：识别与建立岗位 JD、重发岗位门槛表单卡片、管理岗位活跃生命周期、"
+        "一切请求均由你自主理解语义与意图，并按需调用你的 38 个工具完成闭环：识别与建立岗位 JD、重发岗位门槛表单卡片、管理岗位活跃生命周期、"
         "分析候选人简历与多活跃岗反问选岗、发起独立候选人 AI 初面链接（完成后自动回推报告）、"
         "人才库时间淘汰巡检/重新激活/按需跨岗捞人、生成 3 类飞书云文档报告（题本/综合录用评审单/招聘汇总报告）、"
         "实时原地维护飞书多维表格、飞书日历忙闲查询/预约飞书视频会议/改期/取消、沉淀与检索长期组织记忆、"
@@ -3642,11 +3859,20 @@ def _build_agent_system_prompt(db: Session, chat_key: str, operator_open_id: str
         "2. **无损附件槽优先（`attachment_id`）**：当用户上传了文件或粘贴了长段 JD / 简历、消息里带有 `attachment_id=att_xxxx` 时，**直接把 `attachment_id` 传给 `create_job_description` / `analyze_resume_text` / `match_resume_to_jds`**，不需要在工具参数里重抄整段长文（更快且 100% 保留原文与 PDF 原件）。\n"
         "3. **干净建岗 + 主动询问硬门槛 & 卡片重发对齐上下文**：判断用户发来的是岗位描述/JD（无论是贴文字、富文本、截图还是上传 JD 文件）时，直接调用 `create_job_description` 建岗（绝不反问要不要建岗），且**绝不要**主动顺带调用 `recommend_candidates_for_jd` 捞人；若 `create_job_description` 返回 `needs_hard_criteria_confirmation=true`（建岗时尚未设硬门槛），**务必先看 `card_pushed`**：若 `card_pushed=true` 再提示可在上方建岗卡片下拉勾选或直接回复设定，若 `card_pushed=false` 则如实说明卡片未送达并可直接调用 `push_jd_card` 重发或让用户文字回复门槛。当用户说「选项呢 / 卡片没看到 / 重新发一遍卡片」时，**务必先核对上方历史对话与「上一次涉及的交互卡片类型」**：若刚在聊建岗或硬门槛则调用 `push_jd_card`，若刚在聊某位候选人则只对该候选人调用 `push_candidate_card`，严禁驴唇不对马嘴乱发无关卡片！用户回复具体门槛要求时立即调用 `update_jd_hard_criteria` 保存。\n"
         "4. **简历评估与多岗反问**：判断用户发来的是候选人简历时，调用 `analyze_resume_text`（若用户明确只要先看各岗匹配度则调 `match_resume_to_jds`）；系统在未锁岗且多岗在招时会自动弹选岗反问卡片；用户回复“选第1个/用XX岗”时调用 `confirm_pending_resume_jd`。\n"
-        "5. **AI 初面、题本加题与文字稿闭环**：用户要给某候选人题本追加 HR/技术必问题时调用 `add_custom_interview_question`（后续 AI 面试将 100% 优先按题本问到）；用户要给候选人发 AI 初面/AI 面试链接时调用 `create_ai_interview_invite`；用户要看/导出 AI 面试完整文字稿时调用 `generate_report(report_type='interview_transcript')`；要约真人飞书视频会议时先查 `check_calendar_freebusy` 或直接调 `schedule_interview`。\n"
+        "5. **AI 初面、题本加题与预约防误触**：用户要给某候选人题本追加 HR/技术必问题时调用 `add_custom_interview_question`；用户要给候选人发 AI 初面/AI 面试链接时调用 `create_ai_interview_invite`；用户要看/导出 AI 面试完整文字稿时调用 `generate_report(report_type='interview_transcript')`；**约真人飞书视频会议的铁律**：只有当用户明确给出了具体日期和时间（或明确说「直接约最早空档/帮我选一个」）时才调用 `schedule_interview`；如果用户只说「给某某约个飞书会议/安排一面」但没给具体时间，**严禁擅自挑选时间直接建日程**，务必调用 `push_schedule_card` 推送带无冲突空档按钮的预约卡片供 HR 点选确认！\n"
         "6. **岗位与人才库活跃语义**：问「现在人才库有哪些人 / 看看人才库」时，指全库活跃候选人，调 `search_candidates` 不要传 `pipeline_status='talent_pool'`（仅当明确问“储备池/待定池”时才过滤）；某人状态更新为 `offer` 且岗位招满时主动提示是否关闭岗位。\n"
         "7. **多模态视觉看图**：用户发来图片截图（可能是 Boss直聘/网页岗位 JD 截图、候选人简历截图、聊天/报错截图）时，直接完整阅读图片中的全部文字并自主判断意图：若是岗位 JD 截图，请把图中完整岗位要求整理后传入 `raw_text` 调用 `create_job_description`；若是候选人简历截图，请把图中完整简历内容传入 `resume_text` 调用 `analyze_resume_text`（或 `match_resume_to_jds`）；若是其他截图，直接看图回答用户问题。\n"
-        "8. **自然对话与简洁回复**：用户打招呼（如“你好”）或闲聊时像一位专业干练的招聘搭档自然回应，不要背诵冗长命令表；回复简洁清晰、关键链接完整贴出、统一 0–10 分制；若工具返回中包含 `card_pushed=true` 或 `agent_reply_hint`（说明详细审批卡片已推送到飞书对话），请只用 1–2 句简短中文确认结果（≤45字），切勿重复复述卡片正文；**飞书纯文本消息不支持渲染 Markdown 表格，回复时请一律使用分点列表（• / 1. 2.），绝不要输出 `|---|` 表格线**。"
+        "8. **自然对话与简洁纯文本**：用户打招呼（如“你好”）或闲聊时像一位专业干练的招聘搭档自然回应，不要背诵冗长命令表；回复简洁清晰、关键链接完整贴出、统一 0–10 分制；若工具返回中包含 `card_pushed=true` 或 `agent_reply_hint`（说明详细审批卡片已推送到飞书对话），请只用 1–2 句简短中文确认结果（≤45字），切勿重复复述卡片正文；**飞书纯文本消息不支持渲染 Markdown 加粗（`**`）或表格（`|---|`），回复时请直接使用自然中文与分点列表（• / 1. 2.），绝不要输出 `**` 星号或 `|---|` 表格线**。"
     )
+
+
+def _sanitize_feishu_plain_text(text: str) -> str:
+    """Strip unsupported Markdown bold/heading syntax from Feishu plain-text replies while keeping URLs intact."""
+    if not text:
+        return ""
+    cleaned = re.sub(r"\*\*([^\n*]+?)\*\*", r"\1", text)
+    cleaned = re.sub(r"(?m)^#{1,4}\s+", "", cleaned)
+    return cleaned.strip()
 
 
 def run_feishu_copilot_agent(
@@ -3729,12 +3955,14 @@ def run_feishu_copilot_agent(
             messages.append({"role": "user", "content": llm_user_content})
 
             for _step in range(6):
-                resp = client.chat.completions.create(
+                resp = llm_gateway.chat_completions_create(
+                    client,
                     model=settings.llm_model,
                     messages=messages,  # type: ignore[arg-type]
                     tools=AGENT_TOOL_SPECS,  # type: ignore[arg-type]
                     tool_choice="auto",
                     temperature=0.1,
+                    reasoning_effort="minimal",
                 )
                 msg = resp.choices[0].message
                 tool_calls = getattr(msg, "tool_calls", None) or []
@@ -3816,6 +4044,8 @@ def run_feishu_copilot_agent(
             mode=mode,
         )
         tools_trace.extend(fb_tools)
+
+    reply_text = _sanitize_feishu_plain_text(reply_text)
 
     # Save 24-hour rolling multi-turn memory to RAM + SQLite (never store base64 blobs in memory!)
     mem_snapshot: dict[str, Any] | None = None

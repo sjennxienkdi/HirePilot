@@ -104,10 +104,22 @@ def _resume_parse_cache_key(raw_resume_text: str) -> str:
     return f"{model_tag}:{digest}"
 
 
+def _slice_preserve_ends(text: str, *, max_chars: int = 18000, tail_chars: int = 5000) -> str:
+    """Keep long resumes/JDs intact up to `max_chars`; if longer, preserve BOTH head and tail
+    so end-of-document Education/Awards sections are never silently truncated."""
+    raw = text or ""
+    if len(raw) <= max_chars:
+        return raw
+    marker = "\n...[中间过长内容已省略，以下保留文末关键信息]...\n"
+    safe_tail = min(tail_chars, max(1000, max_chars // 3))
+    head_len = max(1000, max_chars - safe_tail - len(marker))
+    return f"{raw[:head_len]}{marker}{raw[-safe_tail:]}"
+
+
 def _run_parse_resume_uncached(raw_resume: str, filename: str) -> tuple[dict[str, Any], HarnessStepTrace]:
     from backend.agents.local_intelligence import enrich_parsed_resume_dict
 
-    user_prompt = f"<resume_text>\n{raw_resume[:7500]}\n</resume_text>"
+    user_prompt = f"<resume_text>\n{_slice_preserve_ends(raw_resume, max_chars=18000, tail_chars=5000)}\n</resume_text>"
     parsed, trace = llm_gateway.invoke_structured(
         node_name="parse_resume_agent",
         schema_cls=ParsedResume,
@@ -158,7 +170,7 @@ def parse_job_description(
 ) -> tuple[ParsedJD, HarnessStepTrace]:
     """Parse raw JD text into structured ParsedJD contract via Harness LLM Gateway."""
     user_prompt = (
-        f"<job_description>\n{raw_jd_text[:6000]}\n</job_description>\n"
+        f"<job_description>\n{_slice_preserve_ends(raw_jd_text, max_chars=12000, tail_chars=3000)}\n</job_description>\n"
         + (f"提示岗位标题：{title_hint}\n" if title_hint else "")
         + (f"提示所属部门：{department_hint}\n" if department_hint else "")
     )
@@ -500,13 +512,44 @@ def _node_match_and_score(state: ScreeningState) -> ScreeningState:
         "</objective_fact_audit>\n\n"
     )
 
+    resume_digest = {
+        "name": resume.name,
+        "location": resume.location,
+        "current_title": resume.current_title,
+        "years_experience": resume.years_experience,
+        "education_level": resume.education_level,
+        "education": [e.model_dump() for e in resume.education[:3]],
+        "skills": resume.skills[:30],
+        "work_experience": [
+            {
+                "company": w.company,
+                "role": w.role,
+                "duration": w.duration,
+                "tech_stack": w.tech_stack[:8],
+            }
+            for w in resume.work_experience[:5]
+        ],
+        "projects": [
+            {
+                "name": p.name,
+                "role": p.role,
+                "duration": p.duration,
+                "tech_stack": p.tech_stack[:8],
+                "quantified_impact": p.quantified_impact,
+            }
+            for p in resume.projects[:6]
+        ],
+        "certifications_and_awards": resume.certifications_and_awards[:6],
+        "links": resume.links[:4],
+    }
+
     user_prompt = (
         f"<job_description_structured>\n{json.dumps(jd.model_dump(), ensure_ascii=False)}\n</job_description_structured>\n\n"
-        f"<resume_structured>\n{json.dumps(resume.model_dump(), ensure_ascii=False)}\n</resume_structured>\n\n"
+        f"<resume_structured_digest>\n{json.dumps(resume_digest, ensure_ascii=False)}\n</resume_structured_digest>\n\n"
         + fact_audit_xml
         + f"<rag_top_evidence_chunks>\n" + "\n---\n".join(rag_chunks) + "\n</rag_top_evidence_chunks>\n\n"
         + (f"{calibration_memory}\n\n" if calibration_memory else "")
-        + f"<resume_text>\n{raw_resume[:7500]}\n</resume_text>"
+        + f"<resume_text>\n{_slice_preserve_ends(raw_resume, max_chars=18000, tail_chars=5000)}\n</resume_text>"
     )
 
     raw_eval, llm_trace = llm_gateway.invoke_structured(

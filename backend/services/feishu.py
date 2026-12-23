@@ -100,7 +100,7 @@ _CALENDAR_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="feish
 _BOOKING_DOC_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="feishu-booking-doc")
 _FREEBUSY_CACHE_LOCK = threading.Lock()
 _FREEBUSY_CACHE: dict[tuple[str, int, int, int, str], tuple[float, dict[str, Any]]] = {}
-_FREEBUSY_CACHE_TTL_SECONDS = 5.0
+_FREEBUSY_CACHE_TTL_SECONDS = 30.0
 _CLIENT_LOCK = threading.Lock()
 _CLIENTS: dict[tuple[type, float], httpx.Client] = {}
 _CLIENT_STACK = ExitStack()
@@ -211,7 +211,7 @@ def _clip_card_text(text: str, max_len: int = 105) -> str:
 def _format_operator_display(operator: str) -> str:
     """Avoid displaying raw Feishu open_id strings like `ou_f76f...` in user-facing approval notes."""
     clean = (operator or "").strip()
-    if not clean or re.match(r"^(ou|on|oc|cli)_[a-zA-Z0-9]{8,}$", clean):
+    if not clean or re.match(r"^(ou|on|oc|cli)_[a-zA-Z0-9_-]{8,}$", clean):
         return "HR 招聘负责人"
     return clean
 
@@ -941,7 +941,7 @@ def build_jd_selection_card(
         {
             "tag": "markdown",
             "content": (
-                f"<font color='grey'>💡 可在上方下拉框选择目标岗位并确认，或回复「选第1个 / 按XX岗位筛」启动完整深度评估与 12 道自反思出题；"
+                f"<font color='grey'>💡 可在上方下拉框选择目标岗位并确认，或回复「选第1个 / 按XX岗位筛」启动深度评估与原文证据核验；"
                 f"若要投递新岗位，直接发 JD 给我即可新建。· 暂存编号：{pending.id}</font>"
             ),
         }
@@ -1630,6 +1630,7 @@ def build_screening_card(
     *,
     operator_note: str = "",
     questions_pending: bool = False,
+    doc_generating: bool = False,
 ) -> dict[str, Any]:
     """Build executive-grade Feishu Card JSON 2.0 for Scenario 1 screening approval.
 
@@ -1739,6 +1740,20 @@ def build_screening_card(
         doc_buttons.append(_make_url_button("📎 查看简历原件", resume_url, btn_type="default"))
     if doc_url:
         doc_buttons.append(_make_url_button("📄 打开真人面试题本", doc_url, btn_type="default"))
+    elif doc_generating:
+        doc_buttons.append(
+            _make_callback_button(
+                "⏳ 正在生成 12 题云文档...",
+                btn_type="default",
+                value={
+                    "action": "generate_doc",
+                    "candidate_id": candidate.id,
+                    "candidate_name": candidate.name,
+                    "decision_stage": "screening",
+                },
+                disabled=True,
+            )
+        )
     else:
         doc_buttons.append(
             _make_callback_button(
@@ -1762,18 +1777,26 @@ def build_screening_card(
         attachments_lines.append(f"📄 **真人直面题本**：[点击打开飞书云文档]({doc_url})")
 
     workbook_kpi_text = (
-        "⏳ 后台生成中（12题 · 完成后自动刷新）"
-        if questions_pending and question_count == 0
+        "⏳ 正在生成 12 题飞书云文档（完成后自动刷新）"
+        if doc_generating and not doc_url
         else (
-            "按需生成（跳过 AI 面时点下方生成）"
-            if question_count == 0
-            else f"已生成 {question_count} 题（含初面评分标准）"
+            "⏳ 后台生成中（12题 · 完成后自动刷新）"
+            if questions_pending and question_count == 0
+            else (
+                "按需生成（跳过 AI 面时点下方生成）"
+                if question_count == 0
+                else f"已生成 {question_count} 题（含初面评分标准）"
+            )
         )
     )
     eff_operator_note = operator_note or (
-        "⚡ **已极速返回初筛评估结论** · 12 道五段式定制题本与多维表格正在后台生成，完成后本卡片将自动刷新（现在即可直接推进/淘汰）。"
-        if questions_pending and question_count == 0
-        else ""
+        "⏳ **正在按需生成 12 道真人面试题本与飞书云文档**，完成后本卡片将自动更新为直达链接（通常需 10–25 秒）。"
+        if doc_generating and not doc_url
+        else (
+            "⚡ **已极速返回初筛评估结论** · 12 道五段式定制题本与多维表格正在后台生成，完成后本卡片将自动刷新（现在即可直接推进/淘汰）。"
+            if questions_pending and question_count == 0
+            else ""
+        )
     )
 
     elements: list[dict[str, Any]] = [
@@ -2126,6 +2149,7 @@ def _compute_quick_interview_slots(
     user_open_id: str = "",
     duration_minutes: int = 60,
     max_slots: int = 4,
+    target_date: str = "",
 ) -> list[dict[str, str]]:
     """Compute up to `max_slots` conflict-free upcoming interview slots for the interactive scheduling card."""
     slots: list[dict[str, str]] = []
@@ -2135,6 +2159,7 @@ def _compute_quick_interview_slots(
             user_open_id=user_open_id,
             days_ahead=4,
             slot_minutes=duration_minutes,
+            target_date=target_date,
         )
         for item in (fb.get("recommended_slots") or [])[:max_slots]:
             s_str = str(item.get("start") or "").strip()
@@ -2777,7 +2802,7 @@ def download_im_image(message_id: str, image_key: str) -> tuple[bytes, str]:
     """Download an image dropped into Feishu chat (`type=image`) and return `(raw_bytes, mime_type)`."""
     headers = {"Authorization": f"Bearer {_get_tenant_access_token()}"}
     url = f"https://open.feishu.cn/open-apis/im/v1/messages/{message_id.strip()}/resources/{image_key.strip()}"
-    with httpx.Client(timeout=30.0, trust_env=False) as client:
+    with _feishu_client(timeout=30.0) as client:
         r = client.get(url, headers=headers, params={"type": "image"})
         if r.status_code >= 400:
             raise RuntimeError(f"下载飞书图片失败 ({r.status_code}): {r.text[:240]}")
@@ -2955,7 +2980,7 @@ def _grant_drive_tenant_permission(
     headers = _feishu_headers()
     url = f"https://open.feishu.cn/open-apis/drive/v1/permissions/{file_token}/public"
     entities = ("tenant_readable", "tenant_editable") if prefer_readonly else ("tenant_editable", "tenant_readable")
-    with httpx.Client(timeout=10.0, trust_env=False) as client:
+    with _feishu_client(timeout=10.0) as client:
         for entity in entities:
             r = client.patch(
                 url,
@@ -2985,7 +3010,7 @@ def upload_resume_bytes_to_feishu_drive(file_name: str, raw_bytes: bytes) -> str
         headers = _feishu_headers()
         auth_only = {"Authorization": headers["Authorization"]} if "Authorization" in headers else {}
         app_key = settings.feishu_app_id.strip()
-        with httpx.Client(timeout=25.0, trust_env=False) as client:
+        with _feishu_client(timeout=25.0) as client:
             root_token = _DRIVE_ROOT_FOLDER_CACHE.get(app_key, "")
             if not root_token:
                 r_meta = client.get(
@@ -3052,6 +3077,56 @@ def ensure_candidate_feishu_resume_url(db: Session, candidate: Candidate) -> str
     return file_url
 
 
+def _pack_docx_markdown_chunks(markdown_content: str, max_chars: int = 3200) -> list[list[str]]:
+    """Split markdown on section headings and pack consecutive sections into ~3.2KB batches to cut Docx HTTP round-trips."""
+    sections = [s.strip() for s in re.split(r"\n(?=## |### |#### Q)", markdown_content) if s.strip()]
+    if not sections:
+        return []
+    groups: list[list[str]] = []
+    cur: list[str] = []
+    cur_len = 0
+    for sec in sections:
+        sec_len = len(sec)
+        if cur and (cur_len + sec_len + 2) > max_chars:
+            groups.append(cur)
+            cur = [sec]
+            cur_len = sec_len
+        else:
+            cur.append(sec)
+            cur_len += sec_len + (2 if cur_len else 0)
+    if cur:
+        groups.append(cur)
+    return groups
+
+
+def _insert_docx_markdown_piece(
+    client: httpx.Client,
+    headers: dict[str, str],
+    document_id: str,
+    md_piece: str,
+) -> tuple[bool, int]:
+    """Convert one markdown chunk via `blocks/convert` and insert into Docx root; returns `(ok, written_blocks)`."""
+    r_conv = client.post(
+        "https://open.feishu.cn/open-apis/docx/v1/documents/blocks/convert",
+        headers=headers,
+        json={"content_type": "markdown", "content": md_piece},
+    )
+    conv_data = r_conv.json() if r_conv.headers.get("content-type", "").startswith("application/json") else {}
+    first_ids = (conv_data.get("data") or {}).get("first_level_block_ids") or []
+    raw_blocks = (conv_data.get("data") or {}).get("blocks") or []
+    if r_conv.status_code < 400 and conv_data.get("code") == 0 and first_ids and raw_blocks:
+        clean_blocks = _strip_table_merge_info(raw_blocks)
+        r_ins = client.post(
+            f"https://open.feishu.cn/open-apis/docx/v1/documents/{document_id}/blocks/{document_id}/descendant",
+            headers=headers,
+            json={"children_id": first_ids, "descendants": clean_blocks, "index": -1},
+        )
+        ins_data = r_ins.json() if r_ins.headers.get("content-type", "").startswith("application/json") else {}
+        if r_ins.status_code < 400 and ins_data.get("code") == 0:
+            return True, len(first_ids)
+    return False, 0
+
+
 def create_custom_feishu_doc_via_openapi(
     db: Session,
     *,
@@ -3099,7 +3174,7 @@ def create_custom_feishu_doc_via_openapi(
 
     try:
         headers = _feishu_headers()
-        with httpx.Client(timeout=20.0, trust_env=False) as client:
+        with _feishu_client(timeout=20.0) as client:
             create_body: dict[str, Any] = {"title": title}
             if folder_token.strip():
                 create_body["folder_token"] = folder_token.strip()
@@ -3115,43 +3190,33 @@ def create_custom_feishu_doc_via_openapi(
             if not document_id:
                 raise RuntimeError(f"飞书未返回 document_id: {doc_resp}")
 
-            sections = [s.strip() for s in re.split(r"\n(?=## |### |#### Q)", markdown_content) if s.strip()]
+            chunk_groups = _pack_docx_markdown_chunks(markdown_content, max_chars=3200)
             written_blocks = 0
-            for sec in sections:
-                r_conv = client.post(
-                    "https://open.feishu.cn/open-apis/docx/v1/documents/blocks/convert",
-                    headers=headers,
-                    json={"content_type": "markdown", "content": sec},
-                )
-                conv_data = r_conv.json() if r_conv.headers.get("content-type", "").startswith("application/json") else {}
-                first_ids = (conv_data.get("data") or {}).get("first_level_block_ids") or []
-                raw_blocks = (conv_data.get("data") or {}).get("blocks") or []
-
-                inserted = False
-                if r_conv.status_code < 400 and conv_data.get("code") == 0 and first_ids and raw_blocks:
-                    clean_blocks = _strip_table_merge_info(raw_blocks)
-                    r_ins = client.post(
-                        f"https://open.feishu.cn/open-apis/docx/v1/documents/{document_id}/blocks/{document_id}/descendant",
-                        headers=headers,
-                        json={"children_id": first_ids, "descendants": clean_blocks, "index": -1},
-                    )
-                    ins_data = r_ins.json() if r_ins.headers.get("content-type", "").startswith("application/json") else {}
-                    if r_ins.status_code < 400 and ins_data.get("code") == 0:
-                        written_blocks += len(first_ids)
-                        inserted = True
-
-                if not inserted:
-                    plain_blocks = _markdown_to_plain_docx_blocks(sec)
-                    for i in range(0, len(plain_blocks), 40):
-                        batch = plain_blocks[i : i + 40]
-                        r_fb = client.post(
-                            f"https://open.feishu.cn/open-apis/docx/v1/documents/{document_id}/blocks/{document_id}/children",
-                            headers=headers,
-                            json={"children": batch, "index": -1},
-                        )
-                        fb_data = r_fb.json() if r_fb.headers.get("content-type", "").startswith("application/json") else {}
-                        if r_fb.status_code < 400 and fb_data.get("code") == 0:
-                            written_blocks += len(batch)
+            for group in chunk_groups:
+                packed_md = "\n\n".join(group)
+                ok_chunk, added = _insert_docx_markdown_piece(client, headers, document_id, packed_md)
+                if ok_chunk:
+                    written_blocks += added
+                    continue
+                # Fallback per section if a batched convert/descendant hit Feishu table/block limits
+                for sec in group:
+                    ok_sec = False
+                    if len(group) > 1:
+                        ok_sec, sec_added = _insert_docx_markdown_piece(client, headers, document_id, sec)
+                        if ok_sec:
+                            written_blocks += sec_added
+                    if not ok_sec:
+                        plain_blocks = _markdown_to_plain_docx_blocks(sec)
+                        for i in range(0, len(plain_blocks), 40):
+                            batch = plain_blocks[i : i + 40]
+                            r_fb = client.post(
+                                f"https://open.feishu.cn/open-apis/docx/v1/documents/{document_id}/blocks/{document_id}/children",
+                                headers=headers,
+                                json={"children": batch, "index": -1},
+                            )
+                            fb_data = r_fb.json() if r_fb.headers.get("content-type", "").startswith("application/json") else {}
+                            if r_fb.status_code < 400 and fb_data.get("code") == 0:
+                                written_blocks += len(batch)
 
         perm_res = _grant_drive_tenant_permission(document_id, file_type="docx")
         doc_url = f"https://feishu.cn/docx/{document_id}"
@@ -3579,7 +3644,7 @@ def delete_bitable_records(record_ids: list[str]) -> dict[str, Any]:
     table_id = settings.feishu_bitable_table_id.strip()
     try:
         headers = _feishu_headers()
-        with httpx.Client(timeout=20.0, trust_env=False) as client:
+        with _feishu_client(timeout=20.0) as client:
             deleted = _delete_bitable_records_with_client(client, headers, app_token, table_id, clean_ids)
         return {"ok": True, "deleted_count": deleted}
     except Exception as exc:
@@ -3638,7 +3703,7 @@ def ensure_bitable_fields(app_token: str, table_id: str, *, rename_default_prima
     existing_names: set[str] = set()
     created_fields: list[str] = []
 
-    with httpx.Client(timeout=15.0, trust_env=False) as client:
+    with _feishu_client(timeout=15.0) as client:
         r_list = client.get(base, headers=headers, params={"page_size": 100})
         data_list = r_list.json()
         if r_list.status_code >= 400 or data_list.get("code") != 0:
@@ -3708,7 +3773,7 @@ def bootstrap_bitable_table(
 
     try:
         headers = _feishu_headers()
-        with httpx.Client(timeout=20.0, trust_env=False) as client:
+        with _feishu_client(timeout=20.0) as client:
             if not target_app:
                 body: dict[str, Any] = {"name": name.strip() or "HirePilot AI · 智能招聘候选人中枢"}
                 if folder_token.strip():
@@ -3748,7 +3813,7 @@ def bootstrap_bitable_table(
         cleaned_blank_count = 0
         removed_default_fields: list[str] = []
         try:
-            with httpx.Client(timeout=20.0, trust_env=False) as client:
+            with _feishu_client(timeout=20.0) as client:
                 remote_recs = _list_bitable_records(client, headers, target_app, target_table)
                 blank_ids = [
                     str(r.get("record_id") or "")
@@ -3915,7 +3980,7 @@ def sync_candidate_to_bitable(
                     f"https://open.feishu.cn/open-apis/bitable/v1/apps/"
                     f"{app_token}/tables/{table_id}/records"
                 )
-                with httpx.Client(timeout=25.0, trust_env=False) as client:
+                with _feishu_client(timeout=25.0) as client:
                     ft, _uploaded_now = _ensure_candidate_bitable_attachment(client, headers, app_token, candidate)
                     if ft:
                         fields["简历附件"] = [{"file_token": ft}]
@@ -4163,7 +4228,7 @@ def sync_all_candidates_to_bitable(
     base_url = f"https://open.feishu.cn/open-apis/bitable/v1/apps/{app_token}/tables/{table_id}/records"
 
     try:
-        with httpx.Client(timeout=30.0, trust_env=False) as client:
+        with _feishu_client(timeout=30.0) as client:
             remote_recs = _list_bitable_records(client, headers, app_token, table_id)
 
             if clean_blank_and_duplicates:
@@ -4458,7 +4523,7 @@ def _upsert_candidates_batch_live(db: Session, candidates: list[Candidate], *, r
     try:
         headers = _feishu_headers()
         base_url = f"https://open.feishu.cn/open-apis/bitable/v1/apps/{app_token}/tables/{table_id}/records"
-        with httpx.Client(timeout=25.0, trust_env=False) as client:
+        with _feishu_client(timeout=25.0) as client:
             # Look up remote rows only if any candidate lacks a real record_id
             missing_id_cands = [c for c in candidates if not _is_real_bitable_record_id(c.feishu_record_id)]
             if missing_id_cands:
@@ -4730,7 +4795,7 @@ def _run_post_approval_background(
         if settings.is_feishu_app_configured:
             ensure_candidate_feishu_resume_url(db, cand)
 
-        if settings.feishu_auto_sync_bitable and settings.is_feishu_bitable_configured:
+        if action != "generate_doc" and settings.feishu_auto_sync_bitable and settings.is_feishu_bitable_configured:
             try:
                 status_label = PIPELINE_STATUS_LABELS.get(cand.pipeline_status, cand.pipeline_status)
                 sync_candidate_to_bitable(db, cand, jd, reason=f"飞书卡片审批->{status_label}")
@@ -4847,7 +4912,7 @@ def handle_card_callback(
         actor = _format_operator_display(operator)
         done_note = (
             f"✅ **已由 {actor} 确认投递岗位为「{target_jd.title}」**（{_now_cn_str()}）\n"
-            f"正在执行 LangGraph 深度评估、原文证据核验、12 道自反思出题与多维表格同步，结果卡片即将送达..."
+            f"正在执行 LangGraph 深度评估、原文证据核验与多维表格同步，结果卡片即将送达..."
         )
         updated_card = build_jd_selection_card(pend, ranked, operator_note=done_note)["card"]
 
@@ -4914,7 +4979,8 @@ def handle_card_callback(
         except Exception:
             pass
         parsed_jd_dict = json.loads(target_jd.parsed_json or "{}")
-        note = f"✅ **已由 {operator} 设为当前默认筛岗岗位**（{_now_cn_str()}）· 后续拖入简历将自动按此岗位直筛"
+        actor = _format_operator_display(operator)
+        note = f"✅ **已由 {actor} 设为当前默认筛岗岗位**（{_now_cn_str()}）· 后续拖入简历将自动按此岗位直筛"
         updated_card = build_jd_created_card(
             target_jd, parsed_jd_dict, top_talent=None, is_active=True, operator_note=note
         )["card"]
@@ -5141,6 +5207,7 @@ def handle_card_callback(
                         interviewer_name=_format_operator_display(operator),
                         organizer_open_id=raw_operator_open_id,
                         check_conflict=True,
+                        refresh_freebusy=(booking_mode != "quick_slot"),
                         auto_create_doc=True,
                         background_chat_id=open_chat_id or settings.feishu_default_chat_id,
                     )
@@ -5222,7 +5289,7 @@ def handle_card_callback(
                     },
                     daemon=True,
                 ).start()
-            return {
+            resp_payload: dict[str, Any] = {
                 "ok": True,
                 "candidate_id": cand.id,
                 "new_status": cand.pipeline_status,
@@ -5232,6 +5299,18 @@ def handle_card_callback(
                     "content": f"正在按需为「{cand.name}」生成 12 道真人面试题本并同步飞书云文档，完成后将自动刷新卡片！",
                 },
             }
+            if decision_stage != "interview":
+                eval_data = json.loads(cand.evaluation_json or "{}")
+                cur_qs = json.loads(cand.questions_json or "[]")
+                loading_card = build_screening_card(
+                    cand,
+                    jd,
+                    eval_data,
+                    len(cur_qs),
+                    doc_generating=True,
+                )["card"]
+                resp_payload["card"] = {"type": "raw", "data": loading_card}
+            return resp_payload
         doc_res = create_feishu_doc_via_openapi(db, candidate=cand, jd=jd, sync_bitable=False)
         return {
             "ok": True,
@@ -6046,6 +6125,7 @@ def create_feishu_interview_event(
     auto_create_doc: bool = True,
     notes: str = "",
     check_conflict: bool = True,
+    refresh_freebusy: bool = True,
     background_chat_id: str = "",
 ) -> dict[str, Any]:
     """Book a meeting. IM callers can receive a missing workbook separately in the same chat."""
@@ -6068,7 +6148,7 @@ def create_feishu_interview_event(
             db,
             user_open_id=organizer_open_id,
             days_ahead=max(3, (dt_start.date() - datetime.now(CN_TZ).date()).days + 1),
-            refresh=True,
+            refresh=refresh_freebusy,
         )
         if not fb.get("ok"):
             return fb

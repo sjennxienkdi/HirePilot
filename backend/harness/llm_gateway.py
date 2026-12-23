@@ -13,10 +13,13 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 import time
 from datetime import datetime, timezone
-from typing import Callable, TypeVar
+from typing import Any, Callable, TypeVar
+from urllib.parse import urlparse
 
+import httpx
 from openai import OpenAI
 from pydantic import BaseModel, ValidationError
 
@@ -28,6 +31,19 @@ T = TypeVar("T", bound=BaseModel)
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _compact_json_schema(node: Any) -> Any:
+    """Recursively strip verbose Pydantic `title` keys from JSON schemas to reduce LLM prompt tokens."""
+    if isinstance(node, dict):
+        return {
+            k: _compact_json_schema(v)
+            for k, v in node.items()
+            if k != "title"
+        }
+    if isinstance(node, list):
+        return [_compact_json_schema(item) for item in node]
+    return node
 
 
 def extract_json_payload(raw_text: str) -> str:
@@ -51,12 +67,68 @@ def extract_json_payload(raw_text: str) -> str:
 class HarnessLLMGateway:
     """Unified gateway governing all structured Agent calls."""
 
+    def __init__(self) -> None:
+        self._client_lock = threading.Lock()
+        self._client_cache: dict[tuple[str, str, float], OpenAI] = {}
+        self._no_reasoning_effort_models: set[tuple[str, str]] = set()
+
     def _build_client(self) -> OpenAI:
-        return OpenAI(
-            api_key=settings.llm_api_key,
-            base_url=settings.llm_base_url,
-            timeout=float(settings.llm_timeout),
-        )
+        key = (settings.llm_api_key, settings.llm_base_url, float(settings.llm_timeout))
+        with self._client_lock:
+            client = self._client_cache.get(key)
+            if client is None:
+                host = (urlparse(settings.llm_base_url or "").hostname or "").lower()
+                is_loopback = host in {"127.0.0.1", "localhost", "::1"}
+                kwargs: dict[str, Any] = {
+                    "api_key": settings.llm_api_key,
+                    "base_url": settings.llm_base_url,
+                    "timeout": float(settings.llm_timeout),
+                }
+                if is_loopback:
+                    kwargs["http_client"] = httpx.Client(
+                        timeout=float(settings.llm_timeout),
+                        trust_env=False,
+                        limits=httpx.Limits(keepalive_expiry=60),
+                    )
+                client = OpenAI(**kwargs)
+                if len(self._client_cache) >= 8:
+                    self._client_cache.clear()
+                self._client_cache[key] = client
+            return client
+
+    def chat_completions_create(
+        self,
+        client: Any,
+        *,
+        reasoning_effort: str | None = "none",
+        **kwargs: Any,
+    ) -> Any:
+        """Invoke `client.chat.completions.create` with optional `reasoning_effort` and automatic fallback."""
+        model_name = str(kwargs.get("model") or settings.llm_model)
+        model_key = (settings.llm_base_url, model_name)
+        call_kwargs = dict(kwargs)
+        sent_reasoning = False
+        if reasoning_effort is not None and model_key not in self._no_reasoning_effort_models:
+            call_kwargs["reasoning_effort"] = reasoning_effort
+            sent_reasoning = True
+        try:
+            return client.chat.completions.create(**call_kwargs)
+        except Exception as exc:
+            if sent_reasoning:
+                err_low = str(exc).lower()
+                if (
+                    isinstance(exc, TypeError)
+                    or "reasoning_effort" in err_low
+                    or "unsupported" in err_low
+                    or "unknown parameter" in err_low
+                    or "unrecognized" in err_low
+                    or "invalid" in err_low
+                    or "400" in err_low
+                ):
+                    self._no_reasoning_effort_models.add(model_key)
+                    call_kwargs.pop("reasoning_effort", None)
+                    return client.chat.completions.create(**call_kwargs)
+            raise
 
     def test_connection(self) -> dict[str, object]:
         """Verify live LLM API connectivity from Settings UI."""
@@ -65,7 +137,8 @@ class HarnessLLMGateway:
         started = time.perf_counter()
         try:
             client = self._build_client()
-            resp = client.chat.completions.create(
+            resp = self.chat_completions_create(
+                client,
                 model=settings.llm_model,
                 messages=[{"role": "user", "content": "请回复 OK"}],
                 max_tokens=16,
@@ -90,6 +163,7 @@ class HarnessLLMGateway:
         user_prompt: str,
         demo_builder: Callable[[], T],
         temperature: float | None = None,
+        reasoning_effort: str | None = "none",
     ) -> tuple[T, HarnessStepTrace]:
         """Run an LLM node with strict Pydantic schema enforcement and self-healing retries."""
         started = time.perf_counter()
@@ -110,7 +184,8 @@ class HarnessLLMGateway:
             )
             return validated, trace
 
-        schema_json = json.dumps(schema_cls.model_json_schema(), ensure_ascii=False)
+        compact_schema = _compact_json_schema(schema_cls.model_json_schema())
+        schema_json = json.dumps(compact_schema, ensure_ascii=False, separators=(",", ":"))
         full_system = (
             f"{system_prompt}\n\n"
             f"【输出格式强制契约】你必须严格输出一个合法的 JSON 对象，完全符合以下 JSON Schema：\n"
@@ -141,11 +216,19 @@ class HarnessLLMGateway:
                     kwargs["response_format"] = {"type": "json_object"}
 
                 try:
-                    resp = client.chat.completions.create(**kwargs)  # type: ignore[arg-type]
+                    resp = self.chat_completions_create(
+                        client,
+                        reasoning_effort=reasoning_effort,
+                        **kwargs,
+                    )
                 except Exception:
                     if "response_format" in kwargs:
                         kwargs.pop("response_format", None)
-                        resp = client.chat.completions.create(**kwargs)  # type: ignore[arg-type]
+                        resp = self.chat_completions_create(
+                            client,
+                            reasoning_effort=reasoning_effort,
+                            **kwargs,
+                        )
                     else:
                         raise
                 raw_content = resp.choices[0].message.content or ""

@@ -44,8 +44,8 @@
    - 面试结束后自动输出 **5 维能力评估报告（附轮次证据引用、亮点、风险与复试建议）** 与 **完整面试逐字文字稿**；
    - **🔥 一轮 AI 面反哺二面真人复试闭环**：当一轮 AI 初面推荐进入真人复试时，系统自动结合「简历 + JD + 一轮 AI 面真实问答暴露的短板/异常核实点 + 真题库 RAG」，定向生成 **10 道《真人复试建议面试题》**（明确避开初面已问透的基础题，每题附带「一轮 AI 面依据」、考察点、难度与 5/3/1 评分标准），直接展示在报告页并同步写入飞书文字稿云文档与审批卡片！
 
-### 加分项（核心主线）：飞书企业级深度融合（零公网 IP 长连接 + 37 工具自然语言 Agent）
-1. **纯 Agent-First 飞书私聊自然语言助手（37 工具 ReAct + 多模态 + 24 小时持久化记忆）**（[feishu_agent.py](backend/agents/feishu_agent.py)）：
+### 加分项（核心主线）：飞书企业级深度融合（零公网 IP 长连接 + 38 工具自然语言 Agent）
+1. **纯 Agent-First 飞书私聊自然语言助手（38 工具 ReAct + 多模态 + 24 小时持久化记忆）**（[feishu_agent.py](backend/agents/feishu_agent.py)）：
    - 通过官方 `lark-oapi` **WebSocket 长连接**（[feishu_ws.py](backend/services/feishu_ws.py)），无需公网 IP 或域名即可在飞书机器人私聊/群聊实时收发文本、PDF/Word 简历、JD 截图与卡片回调（内置 3 次飞书官方 `uuid` 幂等超时重试）；
    - **24 小时 SQLite 持久化多轮记忆 + 极速按需初筛**：单窗口私聊记忆（对话历史 + 最近操作岗位/候选人/卡片类型指针）持久化落盘 `feishu_chat_memories` 表、服务重启零失忆；丢简历弹选岗卡片时后台并发预解析单飞缓存 + 并行上传云盘原件，默认按需出题（约 20+ 秒直出初筛审批卡片，跳过 AI 面时点击卡片按钮再按需生成 12 题云文档）；
    - HR 直接丢一份 JD → 自动解析建岗并弹 **Card 2.0 表单卡片**设定硬性初筛门槛（支持随时自然语言让 Agent 调用 `push_jd_card` 重发）；丢一份简历未定岗位 → 弹 **Card 2.0 下拉选岗卡片**展示各在招岗位初估匹配度；日常直接用自然语言让 Agent 查进度、加必问题、出报告、改表格、查日历忙闲、约飞书视频会议、沉淀组织招聘偏好记忆。
@@ -75,7 +75,7 @@ graph TB
 
     A1[编排层 · 场景一 证据打分与五段式自反思]
     A2[编排层 · 场景二 动态追问与异常核实与复试题]
-    A3[编排层 · 飞书 37 工具 ReAct Agent]
+    A3[编排层 · 飞书 38 工具 ReAct Agent]
     H[治理层 · Harness 强契约与自愈重试与防通胀]
 
     LLM[底座层 · 多模型网关 DeepSeek、Qwen、Demo]
@@ -131,7 +131,7 @@ sequenceDiagram
 
     HR->>FS: 发送岗位 JD 并设硬性门槛
     FS->>API: WebSocket 实时事件推送
-    API->>LG: 37工具 ReAct Agent 解析建岗落库
+    API->>LG: 38工具 ReAct Agent 解析建岗落库
     API-->>FS: 返回 Card 2.0 门槛表单卡片
 
     HR->>FS: 拖入候选人简历 PDF 或 Word
@@ -139,7 +139,7 @@ sequenceDiagram
     API-->>FS: 推送下拉选岗卡片
     HR->>FS: 确认目标岗位
     API->>LG: 场景一证据链核验与防通胀打分
-    API-->>FS: 24.5秒极速出初筛卡并后台补全12题
+    API-->>FS: 极速直出初筛审批卡（12题按需触发）
     API-->>FS: 原地更新 22 列多维表格状态
 
     HR->>FS: 补充关注点并发起 AI 初面
@@ -223,10 +223,10 @@ HirePilot-AI/
 | **Prompt 与 Harness** | `templates.py`、`llm_gateway.py`、`grounding.py` | **9 套版本化 Prompt（`v1.0`–`v3.7`）** + 5 大拟人面试官；多模型网关、JSON 清洗自愈重试、原文逐字核验与防通胀护栏 |
 | **场景一智能体** | `backend/agents/screening_graph.py` | 简历解析并发预热单飞缓存、跨行业 JD 客观事实审计、五维证据链打分、12 题五段式出题与 Critic 自反思回路 |
 | **场景二智能体** | `backend/agents/interview_graph.py` | 动态五段式自适应追问 + 真题库 RAG 检索、HR/技术关注点融入、4 重异常礼貌核实护栏、报告证据门槛与 **10 道真人复试推荐题生成** |
-| **飞书 Copilot 与降级** | `feishu_agent.py`、`local_intelligence.py` | 飞书 37 工具多模态 ReAct Agent + 无损附件句柄 + 24 小时 SQLite 持久化多轮记忆；免 API Key 高保真本地确定性降级引擎 |
+| **飞书 Copilot 与降级** | `feishu_agent.py`、`local_intelligence.py` | 飞书 38 工具多模态 ReAct Agent + 无损附件句柄 + 24 小时 SQLite 持久化多轮记忆；免 API Key 高保真本地确定性降级引擎 |
 | **业务与协同服务** | `workbook.py`、`hard_filter.py`、`asr.py`、`tts.py`、`interview_invite.py`、`feishu.py`、`feishu_ws.py`、`flywheel.py`、`lifecycle.py`、`question_bank.py`、`lark_cli.py` | 五段式规划与自定义必问题、硬性门槛过滤、16kHz WAV 服务端 ASR + Edge TTS、免登录候选人门户、Card 2.0/22 列多维表格/云文档/VC 约面、WS 长连接、HR 校准飞轮与 90 天人才库治理 |
 | **前端 SPA** | `frontend/src/views/`、`components/`、`utils/audioRecorder.ts` | HR 工作台（总览 / 智能筛选 / AI 模拟面试只读回放与复试题库 / 飞书协同中心 / 模型与 Prompt）、候选人独立面试门户与零依赖 WAV 录音器 |
-| **文档与测试** | `docs/*.md`、`tests/test_hirepilot.py` | 交付物 4（Prompt 设计）、交付物 5（9 大难点复盘）、演示分镜、飞书接入指南与 **47 项端到端自动化回归测试** |
+| **文档与测试** | `docs/*.md`、`tests/test_hirepilot.py` | 交付物 4（Prompt 设计）、交付物 5（9 大难点复盘）、演示分镜、飞书接入指南与 **49 项端到端自动化回归测试** |
 
 ---
 
@@ -292,7 +292,7 @@ uv run python run.py
 
 为满足任务书全部交付与评审维度要求，核心工程沉淀如下：
 
-- 📘 **[交付物 4 · Prompt 工程与 Agent Harness 稳定性设计文档](docs/PROMPT_ENGINEERING.md)**：系统拆解 9 套版本化 Prompt（`v1.0`–`v3.7`，含基于一轮 AI 初面表现生成真人复试题的 `second_round_question_generator`）与 37 工具飞书 ReAct 系统提示词的演化思路、防注入隔离、跨行业防通胀评分校准、Critic 自反思回路与高精准异常核实护栏。
+- 📘 **[交付物 4 · Prompt 工程与 Agent Harness 稳定性设计文档](docs/PROMPT_ENGINEERING.md)**：系统拆解 9 套版本化 Prompt（`v1.0`–`v3.7`，含基于一轮 AI 初面表现生成真人复试题的 `second_round_question_generator`）与 38 工具飞书 ReAct 系统提示词的演化思路、防注入隔离、跨行业防通胀评分校准、Critic 自反思回路与高精准异常核实护栏。
 - 🛠️ **[交付物 5 · 核心技术挑战与工程解决方案](docs/CHALLENGES_AND_SOLUTIONS.md)**：深度复盘真实开发与实测中攻克的 **9 大工程痛点**（含评分拍马屁通胀、飞书深度解析提速 5.3 倍两阶段原地刷新、国内浏览器 STT 静默失效、题本与 AI 面试脱节及 LLM 抢占必问题优先级、漏洞核实误触防审讯、飞书 WS 与 Card 2.0 栅格/表格排版、多维表格原地维护、中文复杂 PDF 乱序/扫描件、Docker 与企业级安全边界）。
 - 🚀 **[飞书企业自建应用 5 分钟真机接入指南](docs/FEISHU_SETUP_GUIDE.md)**：零公网 IP 跑通 WebSocket 长连接、私聊自然语言 Agent、Card 2.0 交互表单与 22 列多维表格一键建表。
 - 🎬 **[3 分钟高分演示视频分镜脚本](docs/DEMO_SCRIPT.md)**：完整串联飞书私聊建岗/筛简历/加必问题 → Web 证据链与结构化档案 → 独立语音 AI 初面与漏洞礼貌核实 → 逐字文字稿/飞书视频会议/多维表格闭环。
@@ -307,9 +307,9 @@ uv run python run.py
 uv run pytest -v
 ```
 
-当前共包含 **47 项自动化回归测试**，完整覆盖：
+当前共包含 **49 项自动化回归测试**，完整覆盖：
 1. **文档解析与结构化档案**：PDF 视觉坐标重排 / Word 表格提取 / 扫描件拦截 / 完整结构化简历字段与分组技能自动补全；
 2. **Harness 防幻觉与跨行业防通胀评分**：JSON 清洗与校验自愈、原文精确/4-gram 核验、0–10 全链路分数统一、JD 驱动多学科客观事实审计（CS/AI、理工交叉、硬件、设计、商科等无偏见防拍马屁校准）、五维权重零 LLM 即时重算；
 3. **场景一与硬性筛选**：每岗位结构化硬门槛（年限/学历/985·211/技能）持久化与一键淘汰、按需触发 12 题五段式定制题本 + Critic 自反思、HR/技术自定义必问题 CRUD 且严格优先于 AI 题、并发 SSE + ROI 按需出题、HR 校准数据飞轮；
 4. **场景二 AI 模拟面试官与复试反哺闭环**：5 大拟真人设、五段式动态追问 + 真题库 RAG（去重与难度自适应）、HR/技术特别关注点自然融入、高精准 `clear`-only 明显矛盾/常识错误礼貌核实（4 重防误触护栏 + 弹性轮次 `+1`）、一轮推荐复试后自动基于对话表现生成 10 道真人复试推荐题、证据不足拦截与续面、独立候选人免登录门户隐私隔离、16kHz WAV 服务端 ASR 路由、完整面试逐字文字稿导出与云文档渲染；
-5. **飞书深度融合、24 小时持久化记忆与安全门禁**：Card 2.0 加权栅格与表单回调、37 工具自然语言 Agent（含 `push_jd_card` 与 24 小时 SQLite 跨重启持久化记忆）、并发预解析单飞缓存、IM 3 次幂等超时重试、22 列多维表格原地维护与仅在招岗位同步、Docx 表格降级干净排版、日历忙闲与 VC 视频会议约面、岗位关闭/人才库 90 天过期治理、以及回环绑定 / `API_ACCESS_TOKEN` / `ALLOW_LOCAL_DOCKER_NO_AUTH` 桥接安全门禁 / 回调验签测试。
+5. **飞书深度融合、24 小时持久化记忆与安全门禁**：Card 2.0 加权栅格与表单回调、38 工具自然语言 Agent（含 `push_jd_card` 与 24 小时 SQLite 跨重启持久化记忆）、并发预解析单飞缓存、IM 3 次幂等超时重试、22 列多维表格原地维护与仅在招岗位同步、Docx 表格降级干净排版、日历忙闲与 VC 视频会议约面、岗位关闭/人才库 90 天过期治理、以及回环绑定 / `API_ACCESS_TOKEN` / `ALLOW_LOCAL_DOCKER_NO_AUTH` 桥接安全门禁 / 回调验签测试。

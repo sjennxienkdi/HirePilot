@@ -50,7 +50,7 @@
 
 ---
 
-## 挑战五：飞书机器人从“死板关键词路由”升级为“多模态 37 工具自然语言 Agent”与零公网 IP 实时交互
+## 挑战五：飞书机器人从“死板关键词路由”升级为“多模态 38 工具自然语言 Agent”与零公网 IP 实时交互
 
 - **现象与根因**：
   1. 传统 HTTP Webhook 要求配置公网域名、HTTPS 与公网穿透，本地或内网部署门槛极高，且飞书要求卡片回调必须在 **3 秒 SLA** 内返回；
@@ -58,7 +58,7 @@
   3. 飞书 Card JSON 2.0 一行塞 5 个按钮会导致文字被截断成 `推进终...`、`淘...`；飞书云文档和私聊直接丢原始 Markdown `|---|---|` 表格也会渲染成密密麻麻的竖线乱码。
 - **工程解决方案**：
   1. **官方 `lark-oapi` WebSocket 长连接 + 3 秒 SLA 异步解耦**（[feishu_ws.py](../backend/services/feishu_ws.py)）：零公网 IP 即可实时接收私聊/群聊消息、下载简历与图片附件并响应卡片回调；卡片按钮点击在 `<100ms` 内返回 `toast` 与刷新后的卡片，耗时的云文档生成、多维表格同步与 VC 建会交由后台线程池异步执行并回写；
-  2. **纯 Agent-First 37 工具 ReAct 架构 + 无损附件句柄 + 原生视觉**（[feishu_agent.py](../backend/agents/feishu_agent.py)）：将全部招聘能力封装为 36 个 OpenAI Tool Calling 工具；超长文件/文本先落内存附件库仅向 LLM 传递 `att_xxx` 短句柄；图片与图文混排消息直连模型原生 Vision 识别；
+  2. **纯 Agent-First 38 工具 ReAct 架构 + 无损附件句柄 + 原生视觉**（[feishu_agent.py](../backend/agents/feishu_agent.py)）：将全部招聘能力封装为 38 个 OpenAI Tool Calling 工具；超长文件/文本先落内存附件库仅向 LLM 传递 `att_xxx` 短句柄；图片与图文混排消息直连模型原生 Vision 识别；
   3. **Card 2.0 表单交互、加权按钮栅格与 Docx 干净降级**（[feishu.py](../backend/services/feishu.py)）：硬性门槛与多岗确认升级为原生 Card 2.0 `form` 下拉选框；所有卡片按钮经 `_wrap_buttons_rows` 按文字长度动态分配 1–3 列 `width: "fill"` 栅格；云文档降级写入器自动将 Markdown 表格转换为清晰结构化条目列表，彻底告别竖线乱码。
 
 ---
